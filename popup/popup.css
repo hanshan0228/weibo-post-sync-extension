@@ -1133,6 +1133,8 @@ input:checked + .slider:before {
   font-size: 12px;
   transition: all 0.16s ease;
   box-shadow: var(--shadow-xs);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .sched-item-card:hover, .task-item-card:hover, .ledger-item-card:hover {
@@ -1227,15 +1229,28 @@ input:checked + .slider:before {
 .sched-card-header, .task-card-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.task-card-header {
+  flex-wrap: nowrap;
 }
 
 .sched-card-left-meta, .task-card-left-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.task-card-actions {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .sched-acct-name {
@@ -1247,6 +1262,9 @@ input:checked + .slider:before {
   padding: 1px 7px;
   border-radius: 5px;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sched-sub-meta {
@@ -1258,6 +1276,13 @@ input:checked + .slider:before {
   border-radius: 5px;
   font-weight: 500;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sched-sub-meta.is-doc-name {
+  max-width: 165px;
 }
 
 .sched-sub-meta.is-img {
@@ -1341,6 +1366,7 @@ input:checked + .slider:before {
   padding-top: 7px;
   border-top: 1px dashed rgba(28, 25, 23, 0.1);
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .sched-card-tags {
@@ -1350,6 +1376,8 @@ input:checked + .slider:before {
   font-size: 11px;
   color: var(--text-sub);
   flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
 }
 
 .sched-mode-dot {
@@ -1388,6 +1416,8 @@ input:checked + .slider:before {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  margin-left: auto;
+  flex-wrap: wrap;
 }
 
 .sched-btn-clean {
@@ -1426,10 +1456,24 @@ input:checked + .slider:before {
 /* ── 过滤工具栏 (严禁下拉框挤压左侧芯片！) ── */
 .filter-toolbar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 8px;
+}
+.sched-doc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+.sched-doc-toolbar .ui-select {
+  max-width: 200px;
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 
 /* ── 多文档筛选芯片条 ── */

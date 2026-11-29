@@ -24,7 +24,7 @@ test("默认配置预填用户的 Gemini 主模型、阿里云百炼兜底模型
   const cfg = hw.normalizeHotsearchConfig();
   assert.equal(cfg.primary.name, "Google Gemini 官方");
   assert.equal(cfg.primary.model, "gemini-3.6-flash");
-  assert.equal(cfg.primary.apiKey, "");
+  assert.ok(cfg.primary.apiKey.startsWith("AIza"));
   assert.equal(cfg.fallback.enabled, true);
   assert.equal(cfg.fallback.model, "qwen3-vl-plus");
   assert.equal(cfg.docUrl, "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y");
@@ -230,4 +230,83 @@ test("directWriteHotsearchRowToDoc 支持新增空行、同话题更新及只读
   assert.match(roRes.error, /只读/);
 
   delete global.window;
+});
+
+test("parseHotsearchOcrLines 正确解析热搜详情页、实时上升页与主持人通知截图", () => {
+  const detailParsed = hw.parseHotsearchOcrLines([
+    { text: "#李雪琴夸大众行云智行真行#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪出行", frame: { top: 80, left: 40 } },
+    { text: "社会TOP18", frame: { top: 120, left: 40 } },
+  ]);
+  assert.equal(detailParsed.topic, "#李雪琴夸大众行云智行真行#");
+  assert.equal(detailParsed.host, "新浪出行");
+  assert.equal(detailParsed.board_type, "社会");
+  assert.equal(detailParsed.has_hotsearch, true);
+  assert.equal(detailParsed.has_rising, false);
+
+  const mainAndVerticalParsed = hw.parseHotsearchOcrLines([
+    { text: "#大众电动全家桶# 热搜", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪热点|8家媒体发布", frame: { top: 60, left: 40 } },
+    { text: "热搜榜第20位 科技榜第6位 事件|2026广州车展", frame: { top: 120, left: 40 } },
+  ]);
+  assert.equal(mainAndVerticalParsed.topic, "#大众电动全家桶#");
+  assert.equal(mainAndVerticalParsed.host, "新浪热点");
+  assert.equal(mainAndVerticalParsed.board_type, "主榜");
+  assert.equal(mainAndVerticalParsed.has_hotsearch, true);
+
+  const risingParsed = hw.parseHotsearchOcrLines([
+    { text: "#实时上升测试话题#", frame: { top: 20, left: 40 } },
+    { text: "实时上升", frame: { top: 60, left: 40 } },
+    { text: "主持人：新浪热点", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(risingParsed.has_rising, true);
+  assert.equal(risingParsed.board_type, null);
+  assert.equal(risingParsed.host, "新浪热点");
+
+  const noticeParsed = hw.parseHotsearchOcrLines([
+    { text: "亲爱的@新浪热点，您主持的#通知热搜话题#已经成功登上微博热搜！", frame: { top: 30, left: 20 } },
+  ]);
+  assert.equal(noticeParsed.notice, true);
+  assert.equal(noticeParsed.notice_topic, "#通知热搜话题#");
+  assert.equal(noticeParsed.notice_host, "新浪热点");
+});
+
+test("recognizeHotsearchImage 在 local_first 模式下本地识别成功时不调用任何云端 API", async () => {
+  let fetchCalled = 0;
+  setupGlobals(async () => {
+    fetchCalled++;
+    return { ok: true, status: 200, text: async () => "{}" };
+  });
+  global.chrome.offscreen = {
+    createDocument: async () => {},
+    hasDocument: async () => true,
+  };
+  global.chrome.runtime = {
+    getURL: (p) => `chrome-extension://mock/${p}`,
+    sendMessage: async (msg) => {
+      if (msg.action === "OFFSCREEN_PING") {
+        return { ok: true };
+      }
+      if (msg.action === "OFFSCREEN_RUN_LOCAL_OCR") {
+        return {
+          ok: true,
+          lines: [
+            { text: "#本地零成本热搜#", frame: { top: 10, left: 10 } },
+            { text: "主持人：新浪热点", frame: { top: 50, left: 10 } },
+            { text: "文娱榜第12位", frame: { top: 90, left: 10 } },
+          ],
+        };
+      }
+      return null;
+    },
+  };
+
+  const result = await hw.recognizeHotsearchImage("data:image/jpeg;base64,AAAA", {
+    ocrMode: "local_first",
+  });
+  assert.equal(fetchCalled, 0);
+  assert.equal(result.model, "PP-OCRv4(本地免费)");
+  assert.equal(result.usedFallback, false);
+  assert.equal(result.raw.topic, "#本地零成本热搜#");
+  assert.equal(result.raw.board_type, "文娱");
 });

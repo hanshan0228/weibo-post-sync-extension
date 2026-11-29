@@ -77,3 +77,39 @@ test('无调试器时安全阻断，不执行注入', async () => {
   assert.equal(result.ok, false);
   assert.equal(injected, false);
 });
+test('公式栏不可读时在单元格地址与快照一致下改用复制核验，有异值仍阻断', async () => {
+  let documentPayload = payload();
+  let copiedText = '';
+  let writes = 0;
+  context.inspectDingTalkSheetState = async () => ({ currentAddr: 'C2', activeSheetTitle: '模拟表', formulaReadable: false, formulaValue: '' });
+  context.fetchDingTalkDocumentPayloadInTab = async () => documentPayload;
+  context.dingTalkPointerAllowed = async () => false;
+  context.armDingTalkCopyCapture = async () => {};
+  context.readDingTalkCopyCapture = async () => copiedText;
+  context.chrome.scripting = { executeScript: async () => [] };
+  context.chrome.debugger = {
+    attach: async () => {}, detach: async () => {},
+    sendCommand: async (_target, method, params) => {
+      if (method === 'Input.insertText' && params.text === link) { writes++; copiedText = link; documentPayload = payload(link); }
+    },
+  };
+  const realTimeout = context.setTimeout;
+  context.setTimeout = (fn) => { fn(); return 0; };
+  try {
+    let result = await context.writeDingTalkCellInTab(1, 'C2', link, 's1', { snapshot });
+    assert.equal(result.ok, true);
+    assert.equal(writes, 1);
+    copiedText = '已有其他文本';
+    documentPayload = payload();
+    result = await context.writeDingTalkCellInTab(1, 'C2', link, 's1', { snapshot });
+    assert.equal(result.ok, false);
+    assert.equal(writes, 1);
+
+    // 单子表且DOM未读出activeSheetTitle时，自动按唯一sheetsMeta确认子表并允许写入
+    copiedText = '';
+    context.inspectDingTalkSheetState = async () => ({ currentAddr: 'C2', activeSheetTitle: '', formulaReadable: true, formulaValue: writes > 1 ? link : '' });
+    result = await context.writeDingTalkCellInTab(1, 'C2', link, 's1', { snapshot });
+    assert.equal(result.ok, true);
+    assert.equal(writes, 2);
+  } finally { context.setTimeout = realTimeout; delete context.chrome.debugger; }
+});

@@ -343,6 +343,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const schedQueueCount = document.getElementById("schedQueueCount");
   const schedFilterChips = document.querySelectorAll("#schedFilterChips .filter-chip, #schedFilterChips .sched-filter-chip");
   const schedDocFilter = document.getElementById("schedDocFilter");
+  const btnOpenSchedDoc = document.getElementById("btnOpenSchedDoc");
+  const btnClearSchedDoc = document.getElementById("btnClearSchedDoc");
   const schedSearchInput = document.getElementById("schedSearchInput");
   const schedSelectAllCb = document.getElementById("schedSelectAllCb");
   const btnSchedInvertSelect = document.getElementById("btnSchedInvertSelect");
@@ -574,7 +576,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (stored.cachedScannedAt && cacheAgeMs >= 24 * 60 * 60 * 1000) {
         chrome.storage.local.set({ cachedScannedTasks: [], cachedScannedAt: 0 });
       } else {
-        scannedTasks = stored.cachedScannedTasks;
+        scannedTasks = stored.cachedScannedTasks.map(enrichScannedTaskPoll);
         renderScanWriteColBanner(stored.cachedDocLinkCols || {});
         renderTaskList(scannedTasks);
         if (taskCountBadge && stored.cachedScannedAt) {
@@ -920,7 +922,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (resp && resp.ok) {
-        scannedTasks = resp.tasks || [];
+        scannedTasks = (resp.tasks || []).map(enrichScannedTaskPoll);
         const docTitles = resp.docTitles || {};
         let slotsTitleUpdated = false;
         docSlots.forEach((s) => {
@@ -948,6 +950,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           content: t.content,
           time: t.time,
           imgUrls: Array.isArray(t.imgUrls) ? t.imgUrls.slice(0, 9) : [],
+          poll: t.poll || null,
           repostUrl: t.repostUrl,
           commentOriginal: t.commentOriginal,
         }));
@@ -1251,6 +1254,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       const cellHint = t.targetCell ? ` · ${escapeHtml(t.targetCell)}` : "";
       const charCountTag = `<span class="sched-sub-meta">${String(t.content || "").length}字</span>`;
+      const pollTag = t.poll && Array.isArray(t.poll.options) && t.poll.options.length >= 2
+        ? `<span class="sched-sub-meta is-poll" title="${escapeHtml(`投票标题：${t.poll.title || "参与投票"}\n选项：${t.poll.options.join(" / ")}`)}">📊 投票(${t.poll.options.length}项)</span>`
+        : "";
       const timeHint = t.time ? `<span class="sched-sub-meta">⏰ ${escapeHtml(t.time)}</span>` : "";
       const imgList = Array.isArray(t.imgUrls) ? t.imgUrls.filter(Boolean).slice(0, 9) : [];
       const imgHint = imgList.length > 0
@@ -1271,20 +1277,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       card.innerHTML = `
         <input type="checkbox" class="task-item-cb" data-task-index="${index}" ${isSelected ? "checked" : ""} style="margin-top: 3px;">
         <div class="sched-card-body">
-          <div class="sched-card-header">
-            <div class="sched-card-left-meta">
-              <span class="sched-acct-name">👤 ${escapeHtml(t.account || "默认账号")}</span>
-              <span class="sched-sub-meta">${escapeHtml(docName)} · 行 ${t.row}${cellHint}</span>
+          <div class="sched-card-header task-card-header">
+            <div class="sched-card-left-meta task-card-left-meta">
+              <span class="sched-acct-name" title="${escapeHtml(t.account || "默认账号")}">👤 ${escapeHtml(t.account || "默认账号")}</span>
+              <span class="sched-sub-meta is-doc-name" title="${escapeHtml(docName)}">📄 ${escapeHtml(docName)}</span>
+              <span class="sched-sub-meta">行 ${t.row}${cellHint}</span>
+              ${pollTag}
               ${charCountTag}
               ${imgHint}
               ${timeHint}
               ${scheduledBadge}
             </div>
-            <div class="sched-card-actions">
+            <div class="sched-card-actions task-card-actions">
               <button type="button" class="btn-xs btn-outline danger-text task-delete-btn" data-task-index="${index}" title="从待发清单中删除此条">🗑️ 删除</button>
             </div>
           </div>
-          <div class="sched-card-content" title="点击展开/收起全文">${escapeHtml(t.content)}</div>
+          <div class="sched-card-content" title="${escapeHtml(t.content)}">${escapeHtml(t.content)}</div>
           ${thumbsHtml}
         </div>
       `;
@@ -1315,10 +1323,6 @@ document.addEventListener("DOMContentLoaded", async () => {
           updateDryRunUI(dryRunToggle.checked);
         }
       });
-    });
-
-    taskListContainer.querySelectorAll(".sched-card-content").forEach((el) => {
-      el.addEventListener("click", () => el.classList.toggle("is-expanded"));
     });
 
     taskListContainer.querySelectorAll(".task-delete-btn").forEach((btn) => {
@@ -1461,25 +1465,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     const isDryRun = !!dryRunToggle?.checked;
-    const newSchedTasks = [];
+    let newSchedTasks = [];
     try {
-      for (const item of selected) {
-        let fireTimestamp = 0;
-        let fireTimeStr = "";
-        if (item.time) {
-          const parsed = parseTableTime(item.time);
-          fireTimestamp = parsed.ts;
-          fireTimeStr = parsed.text;
-        } else {
-          fireTimestamp = Date.now() + 15 * 60 * 1000;
-          fireTimeStr = new Date(fireTimestamp).toLocaleTimeString();
-        }
-        newSchedTasks.push(Object.assign({}, item, {
-          dryRun: isDryRun,
-          fireAtTimestamp: fireTimestamp,
-          fireAtTime: fireTimeStr,
-        }));
-      }
+      newSchedTasks = buildScheduledTasksFromTableSelection(selected, { isDryRun });
     } catch (err) {
       appendLog(`加入定时失败: ${err.message}`, "error");
       return;
@@ -1599,31 +1587,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
-    const newSchedTasks = [];
+    let newSchedTasks = [];
     try {
-      for (let idx = 0; idx < selected.length; idx++) {
-        const item = selected[idx];
-        let fireTimestamp = 0;
-        let fireTimeStr = "";
-
-        if (mode === "custom" && customScheduleTime.value) {
-          fireTimestamp = staggerEnabled ? (baseCustomTs + idx * staggerStepMs) : baseCustomTs;
-          fireTimeStr = formatDateTimeLocal(new Date(fireTimestamp)).replace("T", " ");
-        } else if (item.time) {
-          const parsed = parseTableTime(item.time);
-          fireTimestamp = parsed.ts;
-          fireTimeStr = parsed.text;
-        } else {
-          fireTimestamp = Date.now() + 15 * 60 * 1000;
-          fireTimeStr = new Date(fireTimestamp).toLocaleTimeString();
-        }
-
-        newSchedTasks.push(Object.assign({}, item, {
-          dryRun: isDryRun,
-          fireAtTimestamp: fireTimestamp,
-          fireAtTime: fireTimeStr,
-        }));
-      }
+      newSchedTasks = buildScheduledTasksFromTableSelection(selected, {
+        isDryRun,
+        mode,
+        customTimeValue: customScheduleTime?.value || "",
+        baseCustomTs,
+        staggerEnabled,
+        staggerStepMs,
+      });
     } catch (err) {
       appendLog(`加入定时失败: ${err.message}`, "error");
       return;
@@ -1647,15 +1620,92 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  function parseTableTime(timeStr) {
-    const raw = String(timeStr || "")
+  function buildScheduledTasksFromTableSelection(selected, options = {}) {
+    const {
+      isDryRun = false,
+      mode = "table",
+      customTimeValue = "",
+      baseCustomTs = 0,
+      staggerEnabled = false,
+      staggerStepMs = 5 * 60 * 1000,
+    } = options;
+
+    if (mode === "custom" && customTimeValue) {
+      return selected.map((item, idx) => {
+        const fireTimestamp = staggerEnabled ? (baseCustomTs + idx * staggerStepMs) : baseCustomTs;
+        const fireTimeStr = formatDateTimeLocal(new Date(fireTimestamp)).replace("T", " ");
+        return Object.assign({}, item, {
+          dryRun: isDryRun,
+          fireAtTimestamp: fireTimestamp,
+          fireAtTime: fireTimeStr,
+        });
+      });
+    }
+
+    const nowMs = Date.now();
+    const parsedItems = selected.map((item) => ({
+      item,
+      parsed: item.time ? parseTableTime(item.time) : null,
+    }));
+
+    // 将落在同一时间区间的任务按先后顺序均匀错峰分布到区间 [effectiveStart, endTs) 内
+    const rangeGroups = new Map();
+    for (const entry of parsedItems) {
+      if (entry.parsed?.isRange) {
+        const key = `${entry.parsed.startTs}_${entry.parsed.endTs}`;
+        if (!rangeGroups.has(key)) rangeGroups.set(key, []);
+        rangeGroups.get(key).push(entry);
+      }
+    }
+
+    const rangeAssignments = new Map();
+    for (const entries of rangeGroups.values()) {
+      const { startTs, endTs } = entries[0].parsed;
+      const effectiveStart = (nowMs > startTs && nowMs <= endTs) ? nowMs : startTs;
+      const count = entries.length;
+      entries.forEach((entry, idxInGroup) => {
+        const fireTimestamp = (count > 1 && endTs > effectiveStart)
+          ? Math.round(effectiveStart + ((endTs - effectiveStart) * idxInGroup) / count)
+          : effectiveStart;
+        rangeAssignments.set(entry, {
+          fireTimestamp,
+          fireTimeStr: new Date(fireTimestamp).toLocaleString(),
+        });
+      });
+    }
+
+    return parsedItems.map((entry) => {
+      let fireTimestamp = 0;
+      let fireTimeStr = "";
+      if (entry.parsed?.isRange) {
+        const assigned = rangeAssignments.get(entry);
+        fireTimestamp = assigned.fireTimestamp;
+        fireTimeStr = assigned.fireTimeStr;
+      } else if (entry.parsed) {
+        fireTimestamp = entry.parsed.ts;
+        fireTimeStr = entry.parsed.text;
+      } else {
+        fireTimestamp = nowMs + 15 * 60 * 1000;
+        fireTimeStr = new Date(fireTimestamp).toLocaleTimeString();
+      }
+      return Object.assign({}, entry.item, {
+        dryRun: isDryRun,
+        fireAtTimestamp: fireTimestamp,
+        fireAtTime: fireTimeStr,
+      });
+    });
+  }
+
+  function normalizeTimeText(timeStr) {
+    return String(timeStr || "")
       .replace(/：/g, ":")
+      .replace(/(\d{1,2})[点时]半/g, (_, h) => `${h}:30`)
       .replace(/(\d{1,2})[点时](\d{1,2})?分?/g, (_, h, min) => `${h}:${String(min || "00").padStart(2, "0")}`)
       .trim();
-    const now = new Date();
+  }
 
-    // 1. 尝试识别包含日期的完整格式 (如 2026-11-12 18:30 或 11/12 18:30)
-    const fullDateMatch = raw.match(/(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  function parseSingleDateTimePart(part, now, rawForError) {
+    const fullDateMatch = part.match(/(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (fullDateMatch) {
       const year = fullDateMatch[1] ? parseInt(fullDateMatch[1], 10) : now.getFullYear();
       const month = parseInt(fullDateMatch[2], 10) - 1;
@@ -1665,49 +1715,109 @@ document.addEventListener("DOMContentLoaded", async () => {
       const sec = fullDateMatch[6] ? parseInt(fullDateMatch[6], 10) : 0;
       const target = new Date(year, month, day, hour, minute, sec, 0);
       if (target.getFullYear() !== year || target.getMonth() !== month || target.getDate() !== day || hour > 23 || minute > 59 || sec > 59) {
-        throw new Error(`日期或时间无效: ${raw}`);
+        throw new Error(`日期或时间无效: ${rawForError}`);
       }
-      return { ts: target.getTime(), text: target.toLocaleString() };
+      return { kind: "full", year, month, day, hour, minute, sec, ts: target.getTime() };
     }
 
-    // 2. 只有“12日 18:30”这种没写月份的日期。不能退化成今天的 18:30。
-    const dayOnly = raw.match(/(?:^|[^\d])(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const dayOnly = part.match(/(?:^|[^\d])(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (dayOnly) {
       const day = parseInt(dayOnly[1], 10);
       const hour = parseInt(dayOnly[2], 10);
       const minute = parseInt(dayOnly[3], 10);
       const sec = dayOnly[4] ? parseInt(dayOnly[4], 10) : 0;
-      if (day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 59) throw new Error(`日期或时间无效: ${raw}`);
-      let target = new Date(now.getFullYear(), now.getMonth(), day, hour, minute, sec, 0);
-      if (target.getDate() !== day) throw new Error(`日期或时间无效: ${raw}`);
-      if (target.getTime() < now.getTime() - 30 * 60 * 1000) {
-        target = new Date(now.getFullYear(), now.getMonth() + 1, day, hour, minute, sec, 0);
-        if (target.getDate() !== day) throw new Error(`日期或时间无效: ${raw}`);
-      }
-      return { ts: target.getTime(), text: target.toLocaleString() };
+      if (day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 59) throw new Error(`日期或时间无效: ${rawForError}`);
+      const target = new Date(now.getFullYear(), now.getMonth(), day, hour, minute, sec, 0);
+      if (target.getDate() !== day) throw new Error(`日期或时间无效: ${rawForError}`);
+      return { kind: "day", day, hour, minute, sec, ts: target.getTime() };
     }
 
-    // 3. 尝试仅时间格式 (如 18:30 或 18:30:00)
-    const m = raw.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const m = part.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (m) {
       const hour = Number(m[1]);
       const minute = Number(m[2]);
       const second = Number(m[3] || 0);
-      if (hour > 23 || minute > 59 || second > 59) throw new Error(`时间无效: ${raw}`);
-      const target = new Date();
+      if (hour > 23 || minute > 59 || second > 59) throw new Error(`时间无效: ${rawForError}`);
+      const target = new Date(now.getTime());
       target.setHours(hour, minute, second, 0);
-      // 容错：若刚过去 30 分钟内（用户刚过整点才点加入定时），保留在今天立即触发，绝不误推迟到明天！
-      if (target.getTime() < now.getTime() - 30 * 60 * 1000) {
-        target.setDate(target.getDate() + 1);
+      return { kind: "time", hour, minute, sec: second, ts: target.getTime() };
+    }
+
+    if (/(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}|\d{1,2}日/.test(part)) {
+      throw new Error(`日期缺少具体时刻，无法排程: ${rawForError}`);
+    }
+    return null;
+  }
+
+  function parseTableTime(timeStr) {
+    const raw = normalizeTimeText(timeStr);
+    const now = new Date();
+    const nowMs = now.getTime();
+    const graceMs = 30 * 60 * 1000;
+
+    // 拆分时间区间（如 14:05-14:30、14:05~14:30、14:05至14:30、2026-11-27 14:05-14:30）
+    const rangeParts = raw
+      .split(/(?:\s*(?:[~～至到—–]|->|—>)\s*|\s+-\s+|(?<=\d{1,2}:\d{2}(?::\d{2})?)\s*-\s*(?=\d{1,2}:))/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (rangeParts.length === 2) {
+      const startPart = parseSingleDateTimePart(rangeParts[0], now, raw);
+      const endPart = parseSingleDateTimePart(rangeParts[1], now, raw);
+      if (!startPart || !endPart) {
+        throw new Error(`时间区间格式无效: ${raw}`);
       }
-      return { ts: target.getTime(), text: target.toLocaleString() };
+
+      let startTs = startPart.ts;
+      let endTs = endPart.ts;
+      if (startPart.kind !== "time" && endPart.kind === "time") {
+        const anchoredEnd = new Date(startTs);
+        anchoredEnd.setHours(endPart.hour, endPart.minute, endPart.sec, 0);
+        endTs = anchoredEnd.getTime();
+      }
+
+      if (startPart.kind === "time" && endPart.kind === "time") {
+        if (endTs < startTs) endTs += 24 * 60 * 60 * 1000;
+        if (endTs < nowMs - graceMs) {
+          startTs += 24 * 60 * 60 * 1000;
+          endTs += 24 * 60 * 60 * 1000;
+        }
+      } else if (startPart.kind === "day") {
+        if (endTs < startTs) {
+          if (endPart.kind === "time") endTs += 24 * 60 * 60 * 1000;
+          else throw new Error(`时间区间无效: ${raw}`);
+        }
+        if (endTs < nowMs - graceMs) {
+          const nextStart = new Date(now.getFullYear(), now.getMonth() + 1, startPart.day, startPart.hour, startPart.minute, startPart.sec, 0);
+          if (nextStart.getDate() !== startPart.day) throw new Error(`日期或时间无效: ${raw}`);
+          const spanMs = endTs - startTs;
+          startTs = nextStart.getTime();
+          endTs = startTs + spanMs;
+        }
+      } else if (endTs < startTs) {
+        throw new Error(`时间区间无效: ${raw}`);
+      }
+
+      const effectiveTs = (nowMs > startTs && nowMs <= endTs) ? nowMs : startTs;
+      return { ts: effectiveTs, startTs, endTs, isRange: true, text: new Date(effectiveTs).toLocaleString() };
     }
 
-    if (/(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}|\d{1,2}日/.test(raw)) {
-      throw new Error(`日期缺少具体时刻，无法排程: ${raw}`);
+    const single = parseSingleDateTimePart(raw, now, raw);
+    if (single) {
+      let ts = single.ts;
+      if (single.kind === "day" && ts < nowMs - graceMs) {
+        const rolled = new Date(now.getFullYear(), now.getMonth() + 1, single.day, single.hour, single.minute, single.sec, 0);
+        if (rolled.getDate() !== single.day) throw new Error(`日期或时间无效: ${raw}`);
+        ts = rolled.getTime();
+      } else if (single.kind === "time" && ts < nowMs - graceMs) {
+        const rolled = new Date(ts);
+        rolled.setDate(rolled.getDate() + 1);
+        ts = rolled.getTime();
+      }
+      return { ts, text: new Date(ts).toLocaleString() };
     }
 
-    const fallback = Date.now() + 15 * 60 * 1000;
+    const fallback = nowMs + 15 * 60 * 1000;
     return { ts: fallback, text: new Date(fallback).toLocaleTimeString() };
   }
 
@@ -1727,6 +1837,55 @@ document.addEventListener("DOMContentLoaded", async () => {
     schedDocFilter.addEventListener("change", (e) => {
       currentSchedDoc = e.target.value || "all";
       refreshScheduleQueue();
+    });
+  }
+
+  if (btnOpenSchedDoc) {
+    btnOpenSchedDoc.addEventListener("click", () => {
+      const targetUrl = sanitizeHttpUrl(currentSchedDoc !== "all" ? currentSchedDoc : "");
+      if (!targetUrl) return;
+      if (chrome?.tabs?.create) {
+        chrome.tabs.create({ url: targetUrl });
+      } else {
+        window.open(targetUrl, "_blank", "noopener,noreferrer");
+      }
+    });
+  }
+
+  if (btnClearSchedDoc) {
+    btnClearSchedDoc.addEventListener("click", async () => {
+      if (currentSchedDoc === "all") return;
+      const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+      const docTasks = scheduledTasks.filter((t) => String(t?.docUrl || "").trim() === currentSchedDoc);
+      const deletable = docTasks.filter((t) => t.status !== "firing");
+      if (!deletable.length) {
+        appendLog(docTasks.length ? "当前文档的任务正在发布中，暂不能清理" : "当前筛选文档下没有可清理的定时任务", "warn");
+        return;
+      }
+      const docName = deletable[0]?.docName || "当前文档";
+      const firingCount = docTasks.length - deletable.length;
+      const tip = firingCount > 0 ? `\n（将跳过 ${firingCount} 条正在发布中的任务）` : "";
+      if (!confirm(`确认清理「${docName}」下的 ${deletable.length} 条定时任务吗？${tip}`)) return;
+
+      btnClearSchedDoc.disabled = true;
+      try {
+        const resp = await chrome.runtime.sendMessage({
+          action: "BATCH_CANCEL_SCHEDULE",
+          taskIds: deletable.map((t) => t.id),
+        });
+        if (resp && resp.ok) {
+          deletable.forEach((t) => selectedSchedIds.delete(t.id));
+          if (firingCount === 0) currentSchedDoc = "all";
+          appendLog(`已清理「${docName}」的 ${deletable.length} 条定时任务`, "success");
+          refreshScheduleQueue();
+        } else {
+          appendLog(`清理文档定时失败: ${resp?.error || "未知异常"}`, "error");
+        }
+      } catch (err) {
+        appendLog(`清理文档定时异常: ${err.message}`, "error");
+      } finally {
+        btnClearSchedDoc.disabled = false;
+      }
     });
   }
 
@@ -2034,6 +2193,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         currentSchedDoc = "all";
       }
       schedDocFilter.value = currentSchedDoc;
+      if (btnOpenSchedDoc) {
+        const activeDocUrl = currentSchedDoc !== "all" ? sanitizeHttpUrl(currentSchedDoc) : "";
+        btnOpenSchedDoc.style.display = activeDocUrl ? "inline-flex" : "none";
+      }
+      if (btnClearSchedDoc) {
+        btnClearSchedDoc.style.display = currentSchedDoc !== "all" && docMap.has(currentSchedDoc) ? "inline-flex" : "none";
+      }
     }
 
     // 过滤任务并按紧迫度排序：发布中 -> 异常 -> 待触发（时间升序） -> 已完成（时间降序）
@@ -2106,6 +2272,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const pollMeta = t.poll ? `<span class="sched-sub-meta is-poll">📊 投票</span>` : "";
       const safeTaskId = escapeHtml(t.id);
       const safePostUrl = sanitizeHttpUrl(t.postUrl);
+      const safeDocUrl = sanitizeHttpUrl(t.docUrl);
       const schedImgList = Array.isArray(t.imgUrls) ? t.imgUrls.filter(Boolean).slice(0, 9) : [];
       const imgMeta = schedImgList.length > 0
         ? `<span class="sched-sub-meta is-img btn-sched-img-preview" data-id="${safeTaskId}" title="点击放大预览全部配图">🖼️ ${schedImgList.length}图</span>`
@@ -2150,8 +2317,12 @@ document.addEventListener("DOMContentLoaded", async () => {
 
           <div class="sched-card-footer">
             <div class="sched-card-tags">
-              <span class="sched-sub-meta">📄 ${escapeHtml(docName)}${rowHint}${cellHint}</span>
-              <span class="sched-mode-dot ${t.dryRun !== false ? "is-dry" : "is-live"}">${t.dryRun !== false ? "演练" : "实盘"}</span>
+              ${safeDocUrl
+                ? `<a href="${escapeHtml(safeDocUrl)}" target="_blank" rel="noopener noreferrer" class="sched-sub-meta sched-doc-link" title="打开原文档: ${escapeHtml(safeDocUrl)}" style="color:var(--primary);text-decoration:none;font-weight:500;">📄 ${escapeHtml(docName)} ↗</a>`
+                : `<span class="sched-sub-meta" title="${escapeHtml(docName)}">📄 ${escapeHtml(docName)}</span>`}
+              ${t.dryRun !== false
+                ? `<span class="sched-mode-dot is-dry">演练</span>`
+                : `<span class="sched-sub-meta">📍 写入 ${escapeHtml(t.targetCell && t.targetCell !== "-" ? t.targetCell : "无")}</span>`}
               ${safePostUrl ? `<a href="${escapeHtml(safePostUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600;">🔗 微博直链 ↗</a>` : ""}
             </div>
             <div class="sched-card-actions">
@@ -3773,14 +3944,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     return null;
   }
 
+  function parseSmallAccountCountToken(token) {
+    const raw = String(token || "").trim();
+    if (!raw) return 0;
+    if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10) || 0;
+    const digitMap = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    if (raw === "十") return 10;
+    if (raw.includes("十")) {
+      const [tensPart, onesPart] = raw.split("十");
+      const tens = tensPart ? (digitMap[tensPart] ?? 0) : 1;
+      const ones = onesPart ? (digitMap[onesPart] ?? 0) : 0;
+      return tens > 0 ? tens * 10 + ones : 0;
+    }
+    if (raw.length === 1 && digitMap[raw] !== undefined) {
+      return digitMap[raw];
+    }
+    return 0;
+  }
+
   function extractAccountsFromLine(line, aliases) {
     const text = normalizeUnicodeSpaces(line);
     const found = [];
+    const numPat = "(?:\\d+|[一二两三四五六七八九十]+)";
     const hasSmallAccountsOnly =
-      /(?:\d+\s*(?:个)?\s*小号|(?:其他所有|全部)\s*小号)/.test(text) &&
+      new RegExp(`(?:${numPat}\\s*(?:个)?\\s*小号|(?:其他所有|全部)\\s*小号)`).test(text) &&
       !/大号/.test(text) &&
-      !/[+＋]\s*(?:\d+\s*(?:个)?|其他所有|全部)?\s*小号/.test(text) &&
-      !/(?:和|与|跟|及|加上|带着|以及|还有|另外)\s*(?:\d+\s*(?:个)?|其他所有|全部)?\s*小号/.test(text);
+      !new RegExp(`[+＋]\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text) &&
+      !new RegExp(`(?:和|与|跟|及|加上|带着|以及|还有|另外)\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text);
 
     // 1. 先按最长完整账号/别名匹配（支持 "@BOOM 视频" 这类中间带空格的账号写法），并按文本出现顺序排列
     const { map, keysSorted } = buildKnownAccountLookup(aliases);
@@ -3834,8 +4024,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (!found.includes(n)) found.push(n);
       }
     } else {
-      const smallMatch = text.match(/(\d+)\s*(?:个)?\s*小号/);
-      const smallCount = smallMatch ? Number.parseInt(smallMatch[1], 10) || 0 : 0;
+      const smallMatch = text.match(/(\d+|[一二两三四五六七八九十]+)\s*(?:个)?\s*小号/);
+      const smallCount = smallMatch ? parseSmallAccountCountToken(smallMatch[1]) : 0;
       if (smallCount > 0 && pool.length > 0) {
         const shuffled = [...pool];
         for (let i = shuffled.length - 1; i > 0; i--) {
@@ -3877,7 +4067,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     residue = residue
       .replace(/@\s*[^\s、，,：:]+/g, (m) => (hasAccountHint && /值班$/.test(m) ? " " : m))
-      .replace(/[+＋]?\s*\d+\s*(?:个)?\s*小号/g, " ")
+      .replace(/[+＋]?\s*(?:\d+|[一二两三四五六七八九十]+)\s*(?:个)?\s*小号/g, " ")
       .replace(/[+＋]?\s*(?:其他所有|全部)?\s*小号/g, " ")
       .replace(/[+＋]?\s*大号/g, " ")
       .replace(/\b\d+\b/g, " ")
@@ -4064,6 +4254,28 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     return null;
+  }
+
+  function enrichScannedTaskPoll(task) {
+    if (!task || task.poll || task.repostUrl) return task;
+    const lines = normalizeUnicodeSpaces(String(task.content || ""))
+      .replace(/[\u2028\u2029\u000b]/g, "\n")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const detected = detectPollFromLines(lines, false);
+    if (!detected || !Array.isArray(detected.options) || detected.options.length < 2) {
+      return task;
+    }
+    return {
+      ...task,
+      content: detected.cleanContent || task.content,
+      poll: {
+        title: detected.title || "参与投票",
+        options: detected.options,
+        days: detected.days || 30,
+      },
+    };
   }
 
   async function parseBatchTaskText(rawText) {
@@ -5241,9 +5453,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     const pill = document.getElementById("hsModelSummaryPill");
     const docText = document.getElementById("hsDocSummaryText");
     if (pill) {
-      const pModel = cfg?.primary?.model || "未配置模型";
-      const fb = cfg?.fallback?.enabled && cfg?.fallback?.model ? ` · 兜底 ${cfg.fallback.model}` : "";
-      pill.textContent = `${pModel}${fb}`;
+      const mode = cfg?.ocrMode || "local_first";
+      if (mode === "local_only") {
+        pill.textContent = "🔒 仅本地离线 OCR (0费用)";
+      } else if (mode === "local_first") {
+        pill.textContent = "🏠 本地 OCR 优先 (PP-OCRv4)";
+      } else {
+        const pModel = cfg?.primary?.model || "未配置模型";
+        const fb = cfg?.fallback?.enabled && cfg?.fallback?.model ? ` · 兜底 ${cfg.fallback.model}` : "";
+        pill.textContent = `${pModel}${fb}`;
+      }
     }
     if (docText) {
       const url = cfg?.docUrl || "";
@@ -5259,6 +5478,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const el = document.getElementById(id);
       if (el) el.value = val ?? "";
     };
+    setVal("hsOcrMode", cfg.ocrMode || "local_first");
     setVal("hsPrimaryName", cfg.primary?.name || "");
     setVal("hsPrimaryBase", cfg.primary?.apiBase || "");
     setVal("hsPrimaryKey", cfg.primary?.apiKey || "");
@@ -5284,6 +5504,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     return {
       docUrl: getVal("hsDocUrl"),
       sheetId: getVal("hsSheetId"),
+      ocrMode: getVal("hsOcrMode") || "local_first",
       businessDefault: Boolean(document.getElementById("hsBusinessToggle")?.checked),
       primary: {
         name: getVal("hsPrimaryName"),

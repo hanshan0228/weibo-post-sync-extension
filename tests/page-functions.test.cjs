@@ -428,7 +428,7 @@ test('手动指定回写列 forceLinkCol=true 时优先于模糊表头匹配', (
   assert.equal(result.tasks[0].targetCell, 'H2');
 });
 
-test('以实际微博链接所在列为主，手动指定仅在无实际链接和明确表头时兜底', () => {
+test('明确表头列（如含链接/回写）优先于已有链接推断，手动指定仅在无明确表头和已有链接时兜底', () => {
   const rows = [
     ['时间', '账号', '文案', '', '回写', '', '', ''],
     ['10:00', '账号A', '已发布文案', '', 'https://weibo.com/123/Done', '', '', ''],
@@ -438,10 +438,70 @@ test('以实际微博链接所在列为主，手动指定仅在无实际链接�
   const result = c.directExtractDocTasks('wanted', 'H', '', false, true);
   assert.equal(result.ok, true);
   assert.equal(result.linkColLetterUsed, 'E');
-  assert.equal(result.linkColSource, '已有链接推断');
+  assert.equal(result.linkColSource, '表头: 回写');
   assert.equal(result.tasks.length, 1);
   assert.equal(result.tasks[0].account, '账号B');
   assert.equal(result.tasks[0].targetCell, 'E3');
+});
+
+test('G列残留旧微博链接时，表头含“链接”的H列仍优先作为写回列且不漏抓行', () => {
+  const rows = [
+    ['时间', '账号', '文案', '', '', '', '备注', '微博链接'],
+    ['10:00', '新浪热点', '第6行待发文案', '', '', '', 'https://weibo.com/123/OldLink', ''],
+  ];
+  const c = load({ window: { SpreadsheetApp: spreadsheet(rows) } });
+  const result = c.directExtractDocTasks('wanted', 'H', '', false, false);
+  assert.equal(result.ok, true);
+  assert.equal(result.linkColLetterUsed, 'H');
+  assert.equal(result.linkColSource, '表头: 微博链接');
+  assert.equal(result.tasks.length, 1);
+  assert.equal(result.tasks[0].targetCell, 'H2');
+});
+
+test('腾讯文档单元格含循环引用图片对象或工作表浮动图片时仍可完整识别', () => {
+  const circularCell = { image: { url: 'https://docimg5.docs.qq.com/image/cell_mock.png' } };
+  circularCell.self = circularCell;
+  const rows = [
+    ['时间', '账号', '文案', '配图', '微博链接'],
+    ['10:00', '新浪热点', '带图测试文案', circularCell, ''],
+  ];
+  const app = spreadsheet(rows);
+  app.workbook.worksheetManager.sheetList[0].getImages = () => ([
+    { getUrl: () => 'https://docimg5.docs.qq.com/image/float_mock.png', getAnchorCell: () => ({ getRow: () => 1 }) },
+  ]);
+  const c = load({ window: { SpreadsheetApp: app } });
+  const result = c.directExtractDocTasks('wanted', 'E', '', false, false);
+  assert.equal(result.ok, true);
+  assert.equal(result.tasks.length, 1);
+  assert.deepEqual([...result.tasks[0].imgUrls], [
+    'https://docimg5.docs.qq.com/image/cell_mock.png',
+    'https://docimg5.docs.qq.com/image/float_mock.png',
+  ]);
+});
+
+test('腾讯文档单元格 drive:// 图片附件优先匹配页面已加载的带签名 drive.docs.qq.com 原图地址', () => {
+  const objKey = 'ec70aa20260541d9b6742454c939484a';
+  const signedFull = `https://drive.docs.qq.com/${objKey}?sign=abc&ts=123`;
+  const signedThumb = `https://drive.docs.qq.com/${objKey}?sign=def&ts=123&imageMogr2/thumbnail/400x300`;
+  const attachCell = {
+    getCellHyperlinksInfo: () => ({
+      hyperlinksInfo: [{ hyperlink: { url: `drive://${objKey}/1.jpg?size=244896` } }],
+    }),
+  };
+  const rows = [
+    ['时间', '账号', '文案', '配图', '微博链接'],
+    ['10:00', '新浪热点', '附件图测试文案', attachCell, ''],
+  ];
+  const app = spreadsheet(rows);
+  const c = load({
+    window: { SpreadsheetApp: app },
+    performance: {
+      getEntriesByType: () => [{ name: signedThumb }, { name: signedFull }],
+    },
+  });
+  const result = c.directExtractDocTasks('wanted', 'E', '', false, false);
+  assert.equal(result.ok, true);
+  assert.deepEqual([...result.tasks[0].imgUrls], [signedFull]);
 });
 
 test('原文链接和视频链接不会压过精确的链接回写列', () => {
@@ -481,6 +541,20 @@ test('选中更优表头时，未出现的配图和时间列不可残留旧行�
   const result = c.directExtractDocTasks('wanted', 'E', '');
   assert.equal(result.tasks[0].time, '');
   assert.equal(result.tasks[0].materialCol, '');
+});
+
+test('腾讯文档时间列合并单元格向下继承时间区间', () => {
+  const rows = [
+    ['发布时间', '账号名称', '文案brief', '文案', '素材', '链接', '是否已投粉'],
+    ['15:00-15:15', '冲浪新知', '', '文案一', '', '', ''],
+    ['', '数码头条', '', '文案二', '', '', ''],
+    ['', '满贯人生', '', '文案三', '', '', ''],
+  ];
+  const c = load({ window: { SpreadsheetApp: spreadsheet(rows) } });
+  const result = c.directExtractDocTasks('', 'F', '');
+  assert.equal(result.ok, true);
+  assert.equal(result.tasks.length, 3);
+  assert.deepEqual(Array.from(result.tasks, (t) => t.time), ['15:00-15:15', '15:00-15:15', '15:00-15:15']);
 });
 
 test('无回写编辑器时不得报告成功', async () => {
@@ -757,6 +831,48 @@ test('即使账号正文相同，发布时间早于本次提交也不能恢复',
   const c = load({window:{__weiboSyncSubmission:{account:'Mock账号',content:'目标正文',submitted:true,startedAt:1000000}},
     document:{body:{},querySelectorAll:()=>[row],addEventListener(){},removeEventListener(){}}});
   assert.equal((await c.directRecoverPublishedWeiboUrl('Mock账号','目标正文')).ok, false);
+});
+
+test('微博列表仅展示分钟精度时间时，同一分钟内的发布记录可正常恢复而上一分钟仍拦截', async () => {
+  const baseMin = 960_000;
+  const startedAt = baseMin + 35_000;
+  const fmt = (ms) => {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const makeRow = (timeText, postUrl) => ({
+    innerText: `民生温度计 目标正文 ${timeText}`,
+    innerHTML: `<a href="${postUrl}">${postUrl}</a>`,
+    closest: () => null,
+    querySelector: (sel) => (sel.includes('a[href') ? { href: postUrl } : null),
+    querySelectorAll: () => [{ innerText: '民生温度计' }, { innerText: '目标正文' }, { innerText: timeText }],
+    getAttribute: () => null,
+  });
+  const headerCell = { innerText: '发布账号' };
+  const cOld = load({
+    window: { __weiboSyncSubmission: { account: '民生温度计', content: '目标正文', submitted: true, startedAt } },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => (sel.includes('thead') ? [headerCell] : [makeRow(fmt(baseMin - 60000), 'https://weibo.com/123456/OLDMIN')]),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  assert.equal((await cOld.directRecoverPublishedWeiboUrl('民生温度计', '目标正文')).ok, false);
+
+  const cSame = load({
+    window: { __weiboSyncSubmission: { account: '民生温度计', content: '目标正文', submitted: true, startedAt } },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => (sel.includes('thead') ? [headerCell] : [makeRow(fmt(baseMin), 'https://weibo.com/123456/SAMEMIN')]),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const resSame = await cSame.directRecoverPublishedWeiboUrl('民生温度计', '目标正文');
+  assert.equal(resSame.ok, true, resSame.error);
+  assert.equal(resSame.postUrl, 'https://weibo.com/123456/SAMEMIN');
 });
 
 test('跳转到wb-list导致window上下文丢失时，可通过sessionStorage.__weiboSyncSubmission成功恢复回执链接', async () => {
@@ -1078,6 +1194,110 @@ test('通道B在存在展开按钮与多投票容器时优先选取4项完整DOM
     '6-7分，中规中矩吧',
     '5分以下，感觉一般般',
   ]);
+});
+
+test('独立投票页提取过滤导航与票数噪音，并优先使用结构化选项节点', () => {
+  const cFallback = load({
+    document: {
+      body: {
+        innerText: [
+          '首页',
+          '发现',
+          '@测试博主',
+          '关注',
+          '微博投票',
+          '你更喜欢哪一个？',
+          '单选',
+          '最多可选1项',
+          '选项一',
+          '120票',
+          '60%',
+          '选项二 80票 40%',
+          '分享',
+          '微博客服',
+          '京ICP备12002058号',
+        ].join('\n'),
+      },
+    },
+  });
+  const resFallback = cFallback.directExtractVotePageOptions('');
+  assert.equal(resFallback.ok, true);
+  assert.equal(resFallback.pollTitle, '你更喜欢哪一个？');
+  assert.deepEqual([...resFallback.pollOptions], ['选项一', '选项二']);
+
+  const cStructured = load({
+    document: {
+      body: { innerText: '首页\n杂乱文本1\n杂乱文本2' },
+      querySelector: (sel) => (sel.includes('vote-title') ? { innerText: '结构化标题？' } : null),
+      querySelectorAll: (sel) =>
+        sel.includes('vote-option')
+          ? [{ innerText: '结构化选项A 55%' }, { innerText: '结构化选项B 45票' }]
+          : [],
+    },
+  });
+  const resStructured = cStructured.directExtractVotePageOptions('');
+  assert.equal(resStructured.ok, true);
+  assert.equal(resStructured.pollTitle, '结构化标题？');
+  assert.deepEqual([...resStructured.pollOptions], ['结构化选项A', '结构化选项B']);
+
+  const cSectioned = load({
+    document: {
+      body: {
+        innerText: [
+          '新浪热点',
+          '参与人数',
+          '【微互动：你经常去咖啡馆吗？',
+          '投票选项(单选)',
+          '经常去',
+          '偶尔去',
+          '基本不去',
+        ].join('\n'),
+      },
+    },
+  });
+  const resSectioned = cSectioned.directExtractVotePageOptions('【微互动：你经常去咖啡馆吗？');
+  assert.equal(resSectioned.ok, true);
+  assert.equal(resSectioned.pollTitle, '【微互动：你经常去咖啡馆吗？');
+  assert.deepEqual([...resSectioned.pollOptions], ['经常去', '偶尔去', '基本不去']);
+});
+
+test('通道B优先保留接口正文且过滤嵌套父节点与UI噪音选项', async () => {
+  const childA = { innerText: '真实选项A', textContent: '真实选项A', contains: () => false };
+  const childB = { innerText: '真实选项B', textContent: '真实选项B', contains: () => false };
+  const parentWrap = {
+    innerText: '真实选项A\n45%',
+    textContent: '真实选项A\n45%',
+    contains: (other) => other === childA,
+  };
+  const noiseEls = [
+    { innerText: '单选', textContent: '单选', contains: () => false },
+    { innerText: '45%', textContent: '45%', contains: () => false },
+    { innerText: '123票', textContent: '123票', contains: () => false },
+    { innerText: '分享', textContent: '分享', contains: () => false },
+  ];
+  const c = load({
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        text_raw: '接口干净正文？ https://t.cn/MOCK',
+      }),
+    }),
+    document: {
+      body: { innerHTML: '' },
+      querySelector: () => ({ innerText: '杂乱DOM整卡正文', textContent: '杂乱DOM整卡正文' }),
+      querySelectorAll: (sel) => {
+        if (!sel.includes('vote')) return [];
+        return [{
+          querySelector: () => null,
+          querySelectorAll: (q) => (q.includes('button, [role="button"], a, span, div') ? [] : [parentWrap, childA, childB, ...noiseEls]),
+        }];
+      },
+    },
+  });
+  const res = await c.directExtractPollFromWeiboPage(['51234567890']);
+  assert.equal(res.ok, true);
+  assert.equal(res.content, '接口干净正文？');
+  assert.deepEqual([...res.pollOptions], ['真实选项A', '真实选项B']);
 });
 
 test('投票弹窗存在无placeholder或readonly下拉框时不得冒充选项3，必须点击添加选项并填满全部3项', async () => {
@@ -1906,6 +2126,134 @@ test('directPostToWeiboPlatform遇到延迟关闭的二次确认弹窗时只点�
   assert.equal(res.ok, true, res.error);
   assert.equal(confirmClicks, 1);
 });
+
+test('directPostToWeiboPlatform 支持斜杠分隔的单行多账号（瑞峰财经/新浪出行）同时勾选并返回各自链接', async () => {
+  const vis = () => ({ width: 80, height: 24 });
+  const makeCheckbox = (name) => {
+    const cb = {
+      checked: false,
+      classList: { contains: () => false },
+      innerText: name,
+      textContent: name,
+      offsetParent: {},
+      getBoundingClientRect: vis,
+      getClientRects: () => [vis()],
+      querySelector: (s) => (s.includes('input') ? cb : null),
+      closest: () => cb,
+      scrollIntoView() {},
+      click() { cb.checked = !cb.checked; },
+      dispatchEvent() {},
+    };
+    return cb;
+  };
+  const acct1 = makeCheckbox('瑞峰财经');
+  const acct2 = makeCheckbox('新浪出行');
+  const textarea = {
+    value: '',
+    offsetParent: {},
+    getBoundingClientRect: () => ({ width: 200, height: 80 }),
+    getClientRects: () => [{ width: 200, height: 80 }],
+    focus() {},
+    dispatchEvent() {},
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    offsetParent: {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() {},
+  };
+  const modeRadio = {
+    innerText: '定时同步',
+    classList: { contains: () => false },
+    offsetParent: {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acct1, acct2];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('.publish_model_item') || sel.includes('.weibo-link-item')) {
+          return [
+            { querySelector: (s) => (s.includes('nickname') ? { innerText: '瑞峰财经' } : { href: 'https://weibo.com/111111/SLASH1' }) },
+            { querySelector: (s) => (s.includes('nickname') ? { innerText: '新浪出行' } : { href: 'https://weibo.com/222222/SLASH2' }) },
+          ];
+        }
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '瑞峰财经/新浪出行', content: '斜杠多账号演练/发博正文' }, false);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(acct1.checked, true);
+  assert.equal(acct2.checked, true);
+  assert.equal(res.postUrlsByAccount['瑞峰财经'], 'https://weibo.com/111111/SLASH1');
+  assert.equal(res.postUrlsByAccount['新浪出行'], 'https://weibo.com/222222/SLASH2');
+});
+
+test('directWriteCellToDoc 支持多行微博链接写回同一单元格并拆分为多段超链接', async () => {
+  let storedVal = '';
+  let capturedPayload = null;
+  const multiVal = 'https://weibo.com/111111/A1\nhttps://weibo.com/222222/B2';
+  const sheet = {
+    getSheetId: () => '3r8plo',
+    getIsInitialized: () => true,
+    getCellDataAtPosition: (r, col) => {
+      if (r === 13 && col === 0) return { v: '瑞峰财经/新浪出行' };
+      if (r === 13 && col === 1) return { v: '同格多链正文' };
+      if (r === 13 && col === 7) return { v: storedVal };
+      return null;
+    },
+  };
+  const c = load({
+    window: {
+      SpreadsheetApp: {
+        workbook: { worksheetManager: { sheetList: [sheet] } },
+        e2eTools: { getCellEditValue: (_wb, _r, _col, _sid, cell) => cell?.v || '' },
+        behaviorApi: {
+          cellApi: {
+            setSingleValue: async (payload) => {
+              capturedPayload = payload;
+              storedVal = payload.text;
+              return { ok: true };
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const snap = { sheetId: '3r8plo', row: 14, headerRow: 1, accountCol: 0, contentCol: 1, linkCol: 7, account: '瑞峰财经/新浪出行', content: '同格多链正文', link: '' };
+  const res = await c.directWriteCellToDoc('H14', multiVal, '3r8plo', snap);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(capturedPayload.text, multiVal);
+  assert.equal(capturedPayload.richString.r.length, 2);
+  assert.equal(capturedPayload.richString.r[0].hyperlink.url, 'https://weibo.com/111111/A1');
+  assert.equal(capturedPayload.richString.r[1].hyperlink.url, 'https://weibo.com/222222/B2');
+});
+
 
 
 

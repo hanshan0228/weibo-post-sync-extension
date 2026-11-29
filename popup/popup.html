@@ -149,9 +149,13 @@
             <span class="filter-chip" data-filter="done">已完成 (0)</span>
             <span class="filter-chip" data-filter="all">全部 (0)</span>
           </div>
-          <select id="schedDocFilter" class="ui-select" title="按来源文档筛选">
-            <option value="all">全部来源文档</option>
-          </select>
+          <div class="sched-doc-toolbar">
+            <select id="schedDocFilter" class="ui-select" title="按来源文档筛选">
+              <option value="all">全部来源文档</option>
+            </select>
+            <button type="button" id="btnOpenSchedDoc" class="btn-xs btn-outline" style="display:none;white-space:nowrap;" title="在新标签页打开当前筛选的文档">🔗 打开文档</button>
+            <button type="button" id="btnClearSchedDoc" class="btn-xs btn-outline danger-text" style="display:none;white-space:nowrap;" title="立即清理当前筛选文档的定时任务">🧹 清理该文档</button>
+          </div>
         </div>
 
         <div style="margin-bottom: 8px;">
@@ -533,7 +537,18 @@
         <!-- 可折叠自定义模型与文档配置面板 -->
         <div id="hsConfigDrawer" class="hs-config-drawer" style="display: none;">
           <div class="notice-banner info" style="margin-bottom: 8px;">
-            <span>💡 已预填默认识图大模型与目标表格；任何人都可以在下方修改并保存自己的 API Key、模型或表格地址</span>
+            <span>💡 已内置本地离线 PaddleOCR（PP-OCRv4，0 费用免翻墙）；也可按需切换或配置云端视觉大模型</span>
+          </div>
+
+          <div class="hs-config-group">
+            <div class="hs-config-group-title">识图引擎模式</div>
+            <div class="hs-field">
+              <select id="hsOcrMode" class="ui-select" style="width: 100%;">
+                <option value="local_first">🏠 本地离线 OCR 优先（PP-OCRv4 免费，未识别完整再走云端）</option>
+                <option value="local_only">🔒 仅本地离线 OCR（绝对 0 费用，不调用外部 API）</option>
+                <option value="cloud_only">☁️ 仅云端视觉大模型</option>
+              </select>
+            </div>
           </div>
 
           <div class="hs-config-group">

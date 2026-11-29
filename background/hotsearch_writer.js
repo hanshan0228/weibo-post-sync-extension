@@ -8,18 +8,19 @@ const DEFAULT_HOTSEARCH_CONFIG = {
   docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
   sheetId: "lqs80s",
   businessDefault: false,
+  ocrMode: "local_first",
   timeoutMs: 25000,
   primary: {
     name: "Google Gemini 官方",
     apiBase: "https://generativelanguage.googleapis.com/v1beta/openai",
-    apiKey: "",
+    apiKey: "AIzaSyB3MmqCbKluU9Cm_4MUbz37z8tTV9ADCdU",
     model: "gemini-3.6-flash",
   },
   fallback: {
     enabled: true,
     name: "阿里云百炼 DashScope",
     apiBase: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    apiKey: "",
+    apiKey: "sk-ws-H.EYMYRHP.Tnik.MEYCIQDn4CXV4lys8VmXqPmPbxAt399-I4QYgQIihxvrlcoQgQIhAIA316ydH3eS3FTK1V-24xeFdM9k9fhKWEJ8IPKMXfsQ",
     model: "qwen3-vl-plus",
   },
 };
@@ -36,9 +37,10 @@ const HOTSEARCH_PROMPT = `你是极其严谨的微博截图字符级 OCR 解析�
    - 第(1)类优先取【顶部搜索框】内带 # 号的文本为绝对基准；原图每一个字符是什么就原样输出，国家/机构单字简称（如"葡足协"）严禁擅自展开！若搜索框无内容再取大标题/博文话题。
    - 第(3)类看板页以页面上方带 # 号的完整大标题为准，字母汉字100%精准逐字输出。
 2. board_type: 榜单类型。
-   - 优先取"XX榜最高位置"中的垂直榜名（如"体育"、"文娱"、"科技"等）；
+   - 若出现"热搜榜第X位"、"热搜榜最高位置"或"主榜"（主热搜榜），即使同时有垂直榜（如"科技榜第6位"），优先填"主榜"；
+   - 否则优先取"XX榜最高位置"中的垂直榜名（如"体育"、"文娱"、"科技"等）；
    - 次选"话题分类"（如"话题分类 社会"→"社会"）；
-   - 第(1)类出现"社会TOP30"或"文娱榜第40位"等榜单角标时取榜名（如"社会"、"文娱"）。无则 null。注意"娱乐"与"文娱"原样保留。
+   - 第(1)类仅出现"社会TOP30"或"文娱榜第40位"等垂直榜单角标时取榜名（如"社会"、"文娱"）。无则 null。注意"娱乐"与"文娱"原样保留。
 3. host: 主持人账号名（"主持人：X"取 X，通知截图取"@"后的账号），无则 null。
 4. list_type: "实时上升"标签→"实时"；"热搜"角标/热搜记录卡片→"热搜"；两者都有→"实时"；无则 null。
 5. has_rising: 布尔，仅当图片中明确出现完整的"实时上升"榜单标签时为 true。导航栏的"实时"、"实时微博"及正文中普通的"实时"均不算；不得推测标签存在。
@@ -48,6 +50,7 @@ const HOTSEARCH_PROMPT = `你是极其严谨的微博截图字符级 OCR 解析�
 无法识别的字段输出 null，绝对禁止编造。`;
 
 const HOTSEARCH_BOARD_TYPE_KEYWORDS = [
+  ["主榜", "主榜"],
   ["体育", "体育"],
   ["文娱", "文娱"],
   ["娱乐", "娱乐"],
@@ -127,10 +130,14 @@ function normalizeHotsearchConfig(raw = {}) {
     ? Math.round(timeoutNum)
     : def.timeoutMs;
 
+  const validModes = new Set(["local_first", "local_only", "cloud_only"]);
+  const ocrMode = validModes.has(src.ocrMode) ? src.ocrMode : def.ocrMode;
+
   return {
     docUrl,
     sheetId,
     businessDefault: Boolean(src.businessDefault),
+    ocrMode,
     timeoutMs,
     primary: {
       name: typeof pSrc.name === "string" ? pSrc.name.trim() : def.primary.name,
@@ -450,9 +457,232 @@ async function callVisionEndpoint(endpoint, imageDataUrl, timeoutMs = 25000) {
   }
 }
 
+let hotsearchOffscreenPromise = null;
+
+async function ensureHotsearchOffscreenDocument() {
+  if (typeof chrome === "undefined" || !chrome.offscreen || typeof chrome.offscreen.createDocument !== "function") {
+    throw new Error("当前浏览器环境不支持 Offscreen 本地 OCR");
+  }
+  const offscreenUrl = chrome.runtime.getURL("offscreen/ocr_offscreen.html");
+  if (typeof chrome.runtime.getContexts === "function") {
+    const existing = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [offscreenUrl],
+    }).catch(() => []);
+    if (Array.isArray(existing) && existing.length > 0) return;
+  } else if (typeof chrome.offscreen.hasDocument === "function") {
+    const hasDoc = await chrome.offscreen.hasDocument().catch(() => false);
+    if (hasDoc) return;
+  }
+  if (!hotsearchOffscreenPromise) {
+    hotsearchOffscreenPromise = chrome.offscreen.createDocument({
+      url: "offscreen/ocr_offscreen.html",
+      reasons: ["DOM_PARSER"],
+      justification: "Run local PaddleOCR (ONNX Runtime Web) on Weibo hotsearch screenshots without external API fees",
+    }).catch((err) => {
+      if (!/Only a single offscreen/i.test(String(err?.message || err))) {
+        throw err;
+      }
+    }).finally(() => {
+      hotsearchOffscreenPromise = null;
+    });
+  }
+  await hotsearchOffscreenPromise;
+}
+
+async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 35000) {
+  await ensureHotsearchOffscreenDocument();
+  let ready = false;
+  let lastPingErr = "";
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      const ping = await chrome.runtime.sendMessage({ action: "OFFSCREEN_PING" });
+      if (ping && ping.ok) {
+        ready = true;
+        break;
+      }
+      if (ping && ping.error) {
+        lastPingErr = ping.error;
+        break;
+      }
+    } catch (err) {
+      lastPingErr = err?.message || String(err);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  if (!ready) {
+    throw new Error(lastPingErr || "Offscreen 本地 OCR 页面未就绪，请刷新扩展后重试");
+  }
+  let timerId = null;
+  const res = await Promise.race([
+    chrome.runtime.sendMessage({
+      action: "OFFSCREEN_RUN_LOCAL_OCR",
+      imageDataUrl,
+    }),
+    new Promise((_, reject) => {
+      timerId = setTimeout(async () => {
+        let diag = "";
+        try {
+          const st = await chrome.runtime.sendMessage({ action: "OFFSCREEN_STATUS" });
+          if (st) {
+            diag = `，阶段=${st.stage || "未知"}@${Math.round((st.stageMs || 0) / 100) / 10}s`;
+            if (st.bootError) diag += `(${st.bootError})`;
+          }
+        } catch (e) {
+          diag = `，状态查询失败=${e?.message || e}`;
+        }
+        reject(new Error(`本地 OCR 识别超时 (${Math.round(timeoutMs / 1000)}s${diag})`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+  if (!res || !res.ok || !Array.isArray(res.lines)) {
+    throw new Error(res?.error || "Offscreen 本地 OCR 未返回有效结果");
+  }
+  return res.lines;
+}
+
+function parseHotsearchOcrLines(lines) {
+  const normalizedLines = (Array.isArray(lines) ? lines : [])
+    .map((item) => (typeof item === "string"
+      ? { text: item.trim(), top: 0, left: 0 }
+      : {
+          text: String(item?.text || "").trim(),
+          top: Number.isFinite(Number(item?.frame?.top)) ? Number(item.frame.top) : 0,
+          left: Number.isFinite(Number(item?.frame?.left)) ? Number(item.frame.left) : 0,
+        }))
+    .filter((item) => item.text);
+
+  if (normalizedLines.length === 0) {
+    throw new Error("本地离线 OCR 未识别出任何文字");
+  }
+
+  const ordered = [...normalizedLines].sort((a, b) => (a.top - b.top) || (a.left - b.left));
+  const lineTexts = ordered.map((l) => l.text);
+  const fullText = lineTexts.join("\n");
+
+  const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(fullText));
+  const topicMatches = [];
+  for (const t of lineTexts) {
+    const m = t.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
+    if (m) {
+      for (const rawTopic of m) {
+        const cleaned = `#${rawTopic.replace(/^[#＃]+|[#＃]+$/g, "").trim()}#`;
+        if (cleaned !== "#话题#" && cleaned !== "##") topicMatches.push(cleaned);
+      }
+    }
+  }
+  const topic = topicMatches[0] || "";
+
+  if (isNotice) {
+    const hostMatch = fullText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
+    return {
+      topic: topic || null,
+      board_type: "主榜",
+      host: hostMatch ? hostMatch[1].trim() : null,
+      has_rising: false,
+      has_hotsearch: true,
+      notice: true,
+      notice_topic: topic || null,
+      notice_host: hostMatch ? hostMatch[1].trim() : null,
+    };
+  }
+
+  let host = "";
+  for (let i = 0; i < lineTexts.length; i++) {
+    const t = lineTexts[i];
+    const m = t.match(/(?:主持人|主理人)\s*[:：]?\s*([^\s|｜,，/]+)?/);
+    if (m) {
+      if (m[1] && !/^(?:是|暂无|未认领)$/.test(m[1])) {
+        host = m[1].trim();
+        break;
+      }
+      const nextLine = lineTexts[i + 1] || "";
+      if (nextLine && !/[#＃]|热搜|实时|榜单|话题分类/.test(nextLine) && nextLine.length <= 24) {
+        host = nextLine.split(/\s+/)[0].trim();
+        break;
+      }
+    }
+  }
+
+  const hasRising = /实时上升/.test(fullText);
+  let boardType = "";
+  // 主榜（如“热搜榜第20位”）优先级高于“科技榜第6位”等垂直分榜
+  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|TOP\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|TOP\s*\d+)|主榜)/i.test(fullText)) {
+    boardType = "主榜";
+  }
+  const boardPatterns = [
+    /(体育|文娱|娱乐|社会|科技|生活|ACG)\s*(?:榜最高位置|榜第\d+位|榜|TOP\s*\d+)/i,
+    /话题分类\s*[:：]?\s*(体育|文娱|娱乐|社会|科技|生活|ACG)/i,
+  ];
+  if (!boardType) {
+    for (const re of boardPatterns) {
+      const bm = fullText.match(re);
+      if (bm && bm[1]) {
+        boardType = normalizeHotsearchBoardType(bm[1]);
+        break;
+      }
+    }
+  }
+  if (!boardType && !hasRising) {
+    for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
+      const standalone = lineTexts.some((t) => t === kw || t === `${kw}榜` || new RegExp(`^${kw}(?:榜|TOP\\d+|第\\d+位)?$`, "i").test(t));
+      if (standalone) {
+        boardType = std;
+        break;
+      }
+    }
+  }
+
+  const hasHotsearch = /热搜(?:榜|记录|第\d+位|TOP\d+)?|已上热搜|登上热搜/i.test(fullText)
+    || Boolean(boardType)
+    || lineTexts.some((t) => t === "热搜");
+
+  return {
+    topic: topic || null,
+    board_type: hasRising ? null : (boardType || null),
+    host: host || null,
+    has_rising: hasRising,
+    has_hotsearch: hasHotsearch,
+    notice: false,
+  };
+}
+
 async function recognizeHotsearchImage(imageDataUrl, config) {
   const cfg = normalizeHotsearchConfig(config);
   const timeoutMs = cfg.timeoutMs || 25000;
+  const ocrMode = cfg.ocrMode || "local_first";
+
+  let localErrorMsg = "";
+  if (ocrMode === "local_first" || ocrMode === "local_only") {
+    let ocrLines = null;
+    try {
+      ocrLines = await runLocalOcrInOffscreen(imageDataUrl);
+      const raw = parseHotsearchOcrLines(ocrLines);
+      // 预校验必须能产出合法话题与榜单类型（实时/热搜），否则视作本地未识别完整
+      buildHotsearchRow(raw, { business: cfg.businessDefault });
+      return {
+        raw,
+        providerName: "本地离线 OCR",
+        model: "PP-OCRv4(本地免费)",
+        usedFallback: false,
+      };
+    } catch (localErr) {
+      const preview = Array.isArray(ocrLines) && ocrLines.length > 0
+        ? ` [OCR片段: ${ocrLines.slice(0, 6).map((l) => (typeof l === "string" ? l : l?.text || "")).filter(Boolean).join(" / ").slice(0, 90)}]`
+        : "";
+      localErrorMsg = `${localErr?.message || String(localErr)}${preview}`;
+      if (ocrMode === "local_only") {
+        if (localErr?.isSkip) {
+          throw new HotsearchSkipError(localErrorMsg);
+        }
+        throw new Error(localErrorMsg);
+      }
+      hotsearchLog(`本地离线 OCR 未能完整识别 (${localErrorMsg})，自动切换云端模型 [${cfg.primary.model}]`, "warn");
+    }
+  }
+
   try {
     const raw = await callVisionEndpoint(cfg.primary, imageDataUrl, timeoutMs);
     return {
@@ -463,8 +693,9 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
     };
   } catch (primaryErr) {
     const fb = cfg.fallback;
+    const prefix = localErrorMsg ? `本地OCR(${localErrorMsg})；` : "";
     if (!fb || !fb.enabled || !fb.apiBase || !fb.apiKey || !fb.model) {
-      throw primaryErr;
+      throw new Error(`${prefix}${primaryErr.message}`);
     }
     hotsearchLog(`主模型 [${cfg.primary.model}] 识别失败 (${primaryErr.message})，自动切换兜底模型 [${fb.model}]`, "warn");
     try {
@@ -477,7 +708,7 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
         primaryError: primaryErr.message,
       };
     } catch (fbErr) {
-      throw new Error(`主模型失败: ${primaryErr.message}；兜底模型失败: ${fbErr.message}`);
+      throw new Error(`${prefix}主模型失败: ${primaryErr.message}；兜底模型失败: ${fbErr.message}`);
     }
   }
 }
@@ -1421,6 +1652,7 @@ if (typeof module !== "undefined" && module.exports) {
     isTruncatedHotsearchStem,
     findMatchingHotsearchTopicRow,
     callVisionEndpoint,
+    parseHotsearchOcrLines,
     recognizeHotsearchImage,
     fetchHotsearchModels,
     testHotsearchEndpoint,

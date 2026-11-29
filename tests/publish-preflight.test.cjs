@@ -43,3 +43,20 @@ test('群发逐行检查，纯文本任务不依赖文档', async () => {
   await assert.rejects(c.verifyCurrentDocumentTasks({ id: 1 }, [item(), second], x => x));
   await c.verifyCurrentDocumentTasks(null, [{ task: { targetCell: '-' } }], x => x);
 });
+
+test('扫表识别的投票任务按writeSnapshot.content核验文档一致性', async () => {
+  const rawCell = '你经常去咖啡馆吗？\nA. 经常去\nB. 偶尔去';
+  const snapshot = { sheetId: 'mock-sheet', row: 3, content: rawCell, account: '虚构账号', accountCol: 0 };
+  const c = setup([{ ...original, content: rawCell, writeSnapshot: snapshot }]);
+  const pollItem = item();
+  pollItem.task = {
+    ...original,
+    content: '你经常去咖啡馆吗？',
+    poll: { title: '你经常去咖啡馆吗？', options: ['经常去', '偶尔去'], days: 30 },
+    writeSnapshot: snapshot,
+  };
+  await c.verifyCurrentDocumentTasks({ id: 1 }, [pollItem], (x) => x);
+
+  const cChanged = setup([{ ...original, content: '文档已被他人修改', writeSnapshot: snapshot }]);
+  await assert.rejects(cChanged.verifyCurrentDocumentTasks({ id: 1 }, [pollItem], (x) => x));
+});

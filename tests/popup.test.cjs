@@ -441,6 +441,45 @@ test('日期与时刻越界会报错，而不是自动滚动成另一日期', as
   assert.equal(new Date(dayOnly.ts).getMinutes(), 15);
 });
 
+test('支持解析时间区间并在同一区间多条任务加入定时时自动均匀错峰', async () => {
+  const app = await loadPopup();
+  const { api } = app;
+
+  const range1 = api.parseTableTime('2099-11-27 14:05-14:30');
+  assert.equal(range1.isRange, true);
+  assert.equal(new Date(range1.startTs).getHours(), 14);
+  assert.equal(new Date(range1.startTs).getMinutes(), 5);
+  assert.equal(new Date(range1.endTs).getHours(), 14);
+  assert.equal(new Date(range1.endTs).getMinutes(), 30);
+
+  const range2 = api.parseTableTime('15点半~16点');
+  assert.equal(range2.isRange, true);
+  assert.equal(new Date(range2.startTs).getHours(), 15);
+  assert.equal(new Date(range2.startTs).getMinutes(), 30);
+  assert.equal(new Date(range2.endTs).getHours(), 16);
+  assert.equal(new Date(range2.endTs).getMinutes(), 0);
+
+  assert.throws(() => api.parseTableTime('2099-11-27 15:00-14:00'), /时间区间无效/);
+
+  // 模拟扫描结果中 3 条同处于 2099-11-27 15:00-15:15 区间的任务点击定时发布
+  app.api.setScannedTasks([
+    { row: 2, account: '冲浪新知', content: '文案1', time: '2099-11-27 15:00-15:15', targetCell: 'F2' },
+    { row: 3, account: '数码头条', content: '文案2', time: '2099-11-27 15:00-15:15', targetCell: 'F3' },
+    { row: 4, account: '满贯人生', content: '文案3', time: '2099-11-27 15:00-15:15', targetCell: 'F4' },
+  ]);
+  app.elements.get('taskListContainer').querySelectorAll = (sel) => (
+    sel === '.task-item-cb:checked'
+      ? [{ dataset: { taskIndex: '0' } }, { dataset: { taskIndex: '1' } }, { dataset: { taskIndex: '2' } }]
+      : []
+  );
+  await app.elements.get('btnAddToSchedule').click();
+  const addMsg = app.sent.find((m) => m.action === 'ADD_SCHEDULE_TASKS');
+  assert.ok(addMsg, '应发送 ADD_SCHEDULE_TASKS');
+  assert.equal(addMsg.tasks.length, 3);
+  const mins = Array.from(addMsg.tasks, (t) => new Date(t.fireAtTimestamp).getMinutes());
+  assert.deepEqual(mins, [0, 5, 10]);
+});
+
 test('定时完成列表准确区分演练、投票草稿与回写失败', async () => {
   const app = await loadPopup();
   const base = Date.now();
@@ -455,6 +494,50 @@ test('定时完成列表准确区分演练、投票草稿与回写失败', async
   assert.match(cards[0].innerHTML, /演练完成/);
   assert.match(cards[1].innerHTML, /待人工发送/);
   assert.match(cards[2].innerHTML, /回写失败/);
+});
+
+test('定时管理卡片与筛选栏支持直接打开来源文档链接', async () => {
+  const app = await loadPopup();
+  const base = Date.now() + 60000;
+  app.storage.scheduledTasks = [
+    {
+      id: 'with-doc',
+      status: 'pending',
+      account: '测试账号',
+      content: '带文档链接任务',
+      docName: '腾讯排期表',
+      docUrl: 'https://docs.qq.com/sheet/DVkdxU1RPeFRsWEtw?tab=3r8plo',
+      fireAtTimestamp: base,
+    },
+    {
+      id: 'no-doc',
+      status: 'pending',
+      account: '测试账号2',
+      content: '任务解析无链接',
+      docName: '任务解析',
+      fireAtTimestamp: base + 1000,
+    },
+  ];
+  await app.api.refreshScheduleQueue();
+  const cards = app.elements.get('schedListContainer').children;
+  assert.match(cards[0].innerHTML, /href="https:\/\/docs\.qq\.com\/sheet\/DVkdxU1RPeFRsWEtw\?tab=3r8plo"[^>]*>📄 腾讯排期表 ↗<\/a>/);
+  assert.doesNotMatch(cards[1].innerHTML, /sched-doc-link/);
+
+  const docFilter = app.elements.get('schedDocFilter');
+  const openBtn = app.elements.get('btnOpenSchedDoc');
+  const clearBtn = app.elements.get('btnClearSchedDoc');
+  assert.equal(openBtn.style.display, 'none');
+  assert.equal(clearBtn.style.display, 'none');
+  docFilter.value = 'https://docs.qq.com/sheet/DVkdxU1RPeFRsWEtw?tab=3r8plo';
+  await docFilter.emit('change');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(openBtn.style.display, 'inline-flex');
+  assert.equal(clearBtn.style.display, 'inline-flex');
+
+  await clearBtn.click();
+  const cancelMsg = app.sent.find((m) => m.action === 'BATCH_CANCEL_SCHEDULE');
+  assert.ok(cancelMsg);
+  assert.deepEqual(Array.from(cancelMsg.taskIds), ['with-doc']);
 });
 
 test('批次摘要不会将演练与已装配投票计入真实发布', async () => {
@@ -1623,6 +1706,88 @@ test('大号+全部小号或N个小号解析时自动排除新浪军事', async 
 
   const tasksExplicit = await app.api.parseBatchTaskText('@新浪军事\n显式指定军事正文');
   assert.deepEqual(Array.from(tasksExplicit, (t) => t.account), ['新浪军事']);
+});
+
+test('支持中文数字“四个小号”派单解析并保留完整正文', async () => {
+  const app = await loadPopup({
+    cachedPlatformAccounts: ['新浪热点', '新浪军事', '微资讯', '瑞峰财经', '微天下', '微博热点', '新浪手机'],
+  });
+  const input = [
+    '#郎平说60岁不能叫老人#朱婷中国女排第一次夺冠已经10年了，当郎平和朱婷坐在一起，同时谈起自己的第一个世界冠军：一次是1981年，一次是2015年。#热浪之外#http://t.cn/AXz31juG',
+    '',
+    '\u2005@新浪热点值班\u2005辛苦老师发四个小号~',
+  ].join('\n');
+  const tasks = await app.api.parseBatchTaskText(input);
+  assert.equal(tasks.length, 4);
+  assert.ok(tasks.every((t) => t.account !== '新浪热点' && t.account !== '新浪军事'));
+  assert.ok(tasks.every((t) => t.content.includes('#郎平说60岁不能叫老人#') && t.content.includes('http://t.cn/AXz31juG')));
+});
+
+test('待发任务清单扫表结果复用任务解析规则自动识别投票并保留写回快照', async () => {
+  const pollContent = '你经常去咖啡馆吗？#话题#\nA. 经常去\nB. 偶尔去\nC. 基本不去';
+  const normalContent = '普通测试正文\n不含投票选项';
+  const app = await loadPopup({
+    docPresets: [{ id: 'doc1', name: '测试文档', url: 'https://docs.qq.com/sheet/MOCK', linkCol: 'H' }],
+  }, {
+    SCAN_DOC_TASKS: {
+      ok: true,
+      tasks: [
+        {
+          docId: 'doc1', docName: '测试文档', docUrl: 'https://docs.qq.com/sheet/MOCK',
+          targetSheetId: 's1', row: 2, targetCell: 'H2',
+          account: '新浪热点', content: pollContent,
+          writeSnapshot: { content: pollContent, account: '新浪热点', row: 2 },
+        },
+        {
+          docId: 'doc1', docName: '测试文档', docUrl: 'https://docs.qq.com/sheet/MOCK',
+          targetSheetId: 's1', row: 3, targetCell: 'H3',
+          account: '微资讯', content: normalContent,
+          writeSnapshot: { content: normalContent, account: '微资讯', row: 3 },
+        },
+      ],
+    },
+  });
+
+  await app.elements.get('btnScanTasks').emit('click');
+  const cards = app.elements.get('taskListContainer').children;
+  assert.equal(cards.length, 2);
+  assert.ok(cards[0].innerHTML.includes('📊 投票(3项)'));
+  assert.ok(!cards[0].innerHTML.includes('A. 经常去'));
+  assert.ok(!cards[1].innerHTML.includes('📊 投票'));
+  assert.ok(cards[1].innerHTML.includes('普通测试正文'));
+  const selected = app.api.getSelectedTasks();
+  assert.equal(selected[0].poll.options.length, 3);
+  assert.equal(selected[0].writeSnapshot.content, pollContent);
+});
+
+test('云文档单元格含软换行符（\\u000b/\\u2028）的投票文案在扫描时也能自动识别为投票任务', async () => {
+  const softContent = [
+    '#李雪琴说这样式儿的才叫真行#从城市通勤到高速远行，从复杂路况到停车入位，好的智能辅助驾驶，不只是功能丰富，更要自然、易用，能融入每个人的日常节奏。大众行云智行关注人与科技的默契，让新手开得更从容，也让熟练驾驶者多一份安心。大众行云智行智能辅助驾驶，哪项体验最让你心动？',
+    '城市通勤：拥堵路段，驾驶更从容',
+    '高速出行：长途旅程，驾驶更省心',
+    '停车泊车：复杂车位，也能轻松应对',
+    '乘坐舒适：智能与底盘配合，旅途更平稳',
+  ].join('\u000b');
+
+  const app = await loadPopup({
+    docPresets: [{ id: 'doc1', name: '测试文档', url: 'https://docs.qq.com/sheet/MOCK', linkCol: 'H' }],
+  }, {
+    SCAN_DOC_TASKS: {
+      ok: true,
+      tasks: [{
+        docId: 'doc1', docName: '测试文档', docUrl: 'https://docs.qq.com/sheet/MOCK',
+        targetSheetId: 's1', row: 2, targetCell: 'H2',
+        account: '新浪出行', content: softContent,
+        writeSnapshot: { content: softContent, account: '新浪出行', row: 2 },
+      }],
+    },
+  });
+
+  await app.elements.get('btnScanTasks').emit('click');
+  const selected = app.api.getSelectedTasks();
+  assert.equal(selected[0].poll?.options?.length, 4);
+  assert.equal(selected[0].poll?.options?.[0], '城市通勤：拥堵路段，驾驶更从容');
+  assert.equal(selected[0].poll?.options?.[3], '乘坐舒适：智能与底盘配合，旅途更平稳');
 });
 
 
