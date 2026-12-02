@@ -20,8 +20,9 @@ setupGlobals();
 
 const hw = require(path.join(__dirname, "..", "background", "hotsearch_writer.js"));
 
-test("默认配置预填用户的 Gemini 主模型、阿里云百炼兜底模型与目标腾讯文档", () => {
+test("默认配置默认启用仅本地离线 OCR，并预填模型与目标腾讯文档", () => {
   const cfg = hw.normalizeHotsearchConfig();
+  assert.equal(cfg.ocrMode, "local_only");
   assert.equal(cfg.primary.name, "Google Gemini 官方");
   assert.equal(cfg.primary.model, "gemini-3.6-flash");
   assert.ok(cfg.primary.apiKey.startsWith("AIza"));
@@ -124,6 +125,7 @@ test("recognizeHotsearchImage 主模型失败时自动切换兜底模型", async
   });
 
   const result = await hw.recognizeHotsearchImage("data:image/jpeg;base64,AAAA", {
+    ocrMode: "cloud_only",
     primary: {
       name: "Google Gemini 官方",
       apiBase: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -309,4 +311,54 @@ test("recognizeHotsearchImage 在 local_first 模式下本地识别成功时不�
   assert.equal(result.usedFallback, false);
   assert.equal(result.raw.topic, "#本地零成本热搜#");
   assert.equal(result.raw.board_type, "文娱");
+});
+
+test("parseHotsearchOcrLines 支持折行话题、折行通知、扩展垂直榜单与 T0P 容错", () => {
+  // 1. 顶部搜索框截断 + 下方两行折行完整话题 + 扩展垂直榜（财经）
+  const wrappedDetail = hw.parseHotsearchOcrLines([
+    { text: "#这是一个很长的微博热搜话题词测试..", frame: { top: 20, left: 40 } },
+    { text: "#这是一个很长的微博热搜", frame: { top: 80, left: 20 } },
+    { text: "话题词测试完整标题#", frame: { top: 110, left: 20 } },
+    { text: "热搜 财经榜第8位", frame: { top: 150, left: 20 } },
+    { text: "主持人：新浪财经", frame: { top: 190, left: 20 } },
+  ]);
+  assert.equal(wrappedDetail.topic, "#这是一个很长的微博热搜话题词测试完整标题#");
+  assert.equal(wrappedDetail.board_type, "财经");
+  assert.equal(wrappedDetail.host, "新浪财经");
+  assert.equal(wrappedDetail.has_hotsearch, true);
+
+  // 2. 折行主持人通知（话题与“热搜”均跨行断开）
+  const wrappedNotice = hw.parseHotsearchOcrLines([
+    { text: "亲爱的@新浪热点，您主持的#周末", frame: { top: 30, left: 20 } },
+    { text: "一起去露营#已经成功登上微博热", frame: { top: 60, left: 20 } },
+    { text: "搜！快去管理话题吧。", frame: { top: 90, left: 20 } },
+  ]);
+  assert.equal(wrappedNotice.notice, true);
+  assert.equal(wrappedNotice.notice_topic, "#周末一起去露营#");
+  assert.equal(wrappedNotice.notice_host, "新浪热点");
+
+  // 3. T0P 误识容错 + 仅左 # 截断兜底 + 导航栏“实时”不误判实时上升
+  const fallbackTopic = hw.parseHotsearchOcrLines([
+    { text: "#单边井号截断测试", frame: { top: 20, left: 40 } },
+    { text: "社会T0P18", frame: { top: 80, left: 20 } },
+    { text: "综合 实时 热门", frame: { top: 120, left: 20 } },
+  ]);
+  assert.equal(fallbackTopic.topic, "#单边井号截断测试#");
+  assert.equal(fallbackTopic.board_type, "社会");
+  assert.equal(fallbackTopic.has_rising, false);
+  assert.equal(fallbackTopic.has_hotsearch, true);
+});
+
+test("默认配置 (local_only) 下即使本地 OCR 失败也绝不调用外部云端 API", async () => {
+  let fetchCalled = 0;
+  setupGlobals(async () => {
+    fetchCalled++;
+    return { ok: true, status: 200, text: async () => "{}" };
+  });
+  delete global.chrome.offscreen;
+  await assert.rejects(
+    () => hw.recognizeHotsearchImage("data:image/jpeg;base64,AAAA"),
+    /Offscreen/
+  );
+  assert.equal(fetchCalled, 0);
 });

@@ -439,6 +439,13 @@ test('日期与时刻越界会报错，而不是自动滚动成另一日期', as
   assert.equal(new Date(dayOnly.ts).getDate(), 28);
   assert.equal(new Date(dayOnly.ts).getHours(), 9);
   assert.equal(new Date(dayOnly.ts).getMinutes(), 15);
+  const pmCn = api.parseTableTime('下午 2:05');
+  assert.equal(new Date(pmCn.ts).getHours(), 14);
+  assert.equal(new Date(pmCn.ts).getMinutes(), 5);
+  const pmEn = api.parseTableTime('2:05 PM');
+  assert.equal(new Date(pmEn.ts).getHours(), 14);
+  assert.equal(new Date(pmEn.ts).getMinutes(), 5);
+  assert.throws(() => api.parseTableTime('=A3+TIME(0,5,0)'), /时间公式/);
 });
 
 test('支持解析时间区间并在同一区间多条任务加入定时时自动均匀错峰', async () => {
@@ -487,13 +494,16 @@ test('定时完成列表准确区分演练、投票草稿与回写失败', async
     { id: 'dry', status: 'done', content: '演练', dryRun: true, fireAtTimestamp: base + 3000 },
     { id: 'poll', status: 'done', content: '投票', dryRun: false, preparedOnly: true, fireAtTimestamp: base + 2000 },
     { id: 'failed-write', status: 'done', content: '实盘', dryRun: false, writeBackError: '无权限', fireAtTimestamp: base + 1000 },
+    { id: 'pending-receipt', status: 'done', content: '待核对', dryRun: false, submittedWithoutReceipt: true, postUrl: '', writeBackError: '已提交但缺少回执，请人工核对，禁止自动重发', fireAtTimestamp: base + 500 },
   ];
   await app.schedFilterChips.find((c) => c.dataset.filter === 'done').click();
   await new Promise((r) => setImmediate(r));
   const cards = app.elements.get('schedListContainer').children;
   assert.match(cards[0].innerHTML, /演练完成/);
   assert.match(cards[1].innerHTML, /待人工发送/);
-  assert.match(cards[2].innerHTML, /回写失败/);
+  assert.match(cards[2].innerHTML, /发布成功（回写失败）/);
+  assert.match(cards[3].innerHTML, /待核对回执/);
+  assert.match(cards[3].innerHTML, /⚠ 待核对:/);
 });
 
 test('定时管理卡片与筛选栏支持直接打开来源文档链接', async () => {

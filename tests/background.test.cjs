@@ -1183,6 +1183,7 @@ test('合并群发批次个别账号缺回执时先落盘其余账号台账再�
   const missing = h.data.publishLedger.find((item) => item.resolvedAccount === '虚构小号2');
   assert.equal(missing.postUrl, '');
   assert.equal(missing.submittedWithoutReceipt, true);
+  assert.equal(missing.writeBackError, '已提交但缺少回执，请人工核对，禁止自动重发');
   for (const acct of accounts) {
     assert.ok(h.data.__publishClaims__[`post::${acct}::缺回执批次正文`], `账号 ${acct} 的锁不应被提前释放`);
   }

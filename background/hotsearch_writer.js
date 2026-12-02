@@ -8,7 +8,7 @@ const DEFAULT_HOTSEARCH_CONFIG = {
   docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
   sheetId: "lqs80s",
   businessDefault: false,
-  ocrMode: "local_first",
+  ocrMode: "local_only",
   timeoutMs: 25000,
   primary: {
     name: "Google Gemini 官方",
@@ -58,6 +58,30 @@ const HOTSEARCH_BOARD_TYPE_KEYWORDS = [
   ["科技", "科技"],
   ["生活", "生活"],
   ["ACG", "ACG"],
+  ["财经", "财经"],
+  ["游戏", "游戏"],
+  ["汽车", "汽车"],
+  ["数码", "数码"],
+  ["电影", "电影"],
+  ["剧集", "剧集"],
+  ["综艺", "综艺"],
+  ["音乐", "音乐"],
+  ["动漫", "动漫"],
+  ["军事", "军事"],
+  ["健康", "健康"],
+  ["旅游", "旅游"],
+  ["美食", "美食"],
+  ["时尚", "时尚"],
+  ["美妆", "美妆"],
+  ["搞笑", "搞笑"],
+  ["校园", "校园"],
+  ["育儿", "育儿"],
+  ["母婴", "母婴"],
+  ["房产", "房产"],
+  ["知识", "知识"],
+  ["公益", "公益"],
+  ["电竞", "电竞"],
+  ["政务", "政务"],
 ];
 
 const HOTSEARCH_NOTICE_PATTERNS = [
@@ -490,11 +514,11 @@ async function ensureHotsearchOffscreenDocument() {
   await hotsearchOffscreenPromise;
 }
 
-async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 35000) {
+async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 60000) {
   await ensureHotsearchOffscreenDocument();
   let ready = false;
   let lastPingErr = "";
-  for (let attempt = 0; attempt < 25; attempt++) {
+  for (let attempt = 0; attempt < 50; attempt++) {
     try {
       const ping = await chrome.runtime.sendMessage({ action: "OFFSCREEN_PING" });
       if (ping && ping.ok) {
@@ -543,6 +567,57 @@ async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 35000) {
   return res.lines;
 }
 
+function extractHotsearchTopicsFromLines(lineTexts) {
+  const closed = [];
+  const pushTopic = (raw) => {
+    const cleaned = `#${String(raw || "").replace(/^[#＃]+|[#＃]+$/g, "").replace(/\s+/g, "")}#`;
+    if (cleaned !== "#话题#" && cleaned !== "##" && cleaned.length >= 3) {
+      closed.push(cleaned);
+    }
+  };
+
+  for (const t of lineTexts) {
+    const m = t.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
+    if (m) m.forEach(pushTopic);
+  }
+  if (closed.length > 0) return closed;
+
+  // 处理长话题或通知截图中跨行折断的 #...#
+  for (let i = 0; i < lineTexts.length; i++) {
+    const line = lineTexts[i];
+    const hashCount = (line.match(/[#＃]/g) || []).length;
+    if (hashCount % 2 === 1) {
+      let merged = line;
+      for (let j = i + 1; j < Math.min(lineTexts.length, i + 3); j++) {
+        const nextLine = lineTexts[j];
+        if (/^[#＃]/.test(nextLine)) break;
+        merged += nextLine;
+        const m = merged.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
+        if (m) {
+          m.forEach(pushTopic);
+          break;
+        }
+      }
+      if (closed.length > 0) return closed;
+    }
+  }
+
+  // 兜底：若顶部搜索框/标题行仅识别出左 #（如截断词或右 # 漏检），取首条非占位话题
+  const headLimit = Math.min(lineTexts.length, 6);
+  for (let i = 0; i < headLimit; i++) {
+    const m = lineTexts[i].match(/[#＃]([^#＃\r\n]{2,60})/);
+    if (m && m[1]) {
+      const candidate = m[1].split(/\s+(?:热搜|实时上升|阅读|讨论|主持人|T[O0]P\s*\d+|第\s*\d+\s*位)/i)[0].trim();
+      if (candidate.length >= 2 && candidate !== "话题") {
+        pushTopic(candidate);
+        if (closed.length > 0) return closed;
+      }
+    }
+  }
+
+  return closed;
+}
+
 function parseHotsearchOcrLines(lines) {
   const normalizedLines = (Array.isArray(lines) ? lines : [])
     .map((item) => (typeof item === "string"
@@ -561,22 +636,15 @@ function parseHotsearchOcrLines(lines) {
   const ordered = [...normalizedLines].sort((a, b) => (a.top - b.top) || (a.left - b.left));
   const lineTexts = ordered.map((l) => l.text);
   const fullText = lineTexts.join("\n");
+  const compactText = lineTexts.join("");
 
-  const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(fullText));
-  const topicMatches = [];
-  for (const t of lineTexts) {
-    const m = t.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
-    if (m) {
-      for (const rawTopic of m) {
-        const cleaned = `#${rawTopic.replace(/^[#＃]+|[#＃]+$/g, "").trim()}#`;
-        if (cleaned !== "#话题#" && cleaned !== "##") topicMatches.push(cleaned);
-      }
-    }
-  }
+  const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(fullText) || re.test(compactText));
+  const topicMatches = extractHotsearchTopicsFromLines(lineTexts);
   const topic = topicMatches[0] || "";
 
   if (isNotice) {
-    const hostMatch = fullText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
+    const hostMatch = fullText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/)
+      || compactText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
     return {
       topic: topic || null,
       board_type: "主榜",
@@ -609,16 +677,20 @@ function parseHotsearchOcrLines(lines) {
   const hasRising = /实时上升/.test(fullText);
   let boardType = "";
   // 主榜（如“热搜榜第20位”）优先级高于“科技榜第6位”等垂直分榜
-  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|TOP\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|TOP\s*\d+)|主榜)/i.test(fullText)) {
+  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|T[O0]P\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|T[O0]P\s*\d+)|主榜)/i.test(fullText)) {
     boardType = "主榜";
   }
+  const verticalBoardGroup = HOTSEARCH_BOARD_TYPE_KEYWORDS
+    .filter(([kw]) => kw !== "主榜")
+    .map(([kw]) => kw)
+    .join("|");
   const boardPatterns = [
-    /(体育|文娱|娱乐|社会|科技|生活|ACG)\s*(?:榜最高位置|榜第\d+位|榜|TOP\s*\d+)/i,
-    /话题分类\s*[:：]?\s*(体育|文娱|娱乐|社会|科技|生活|ACG)/i,
+    new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|T[O0]P\\s*\\d+)`, "i"),
+    new RegExp(`话题分类\\s*[:：]?\\s*(${verticalBoardGroup})`, "i"),
   ];
   if (!boardType) {
     for (const re of boardPatterns) {
-      const bm = fullText.match(re);
+      const bm = fullText.match(re) || compactText.match(re);
       if (bm && bm[1]) {
         boardType = normalizeHotsearchBoardType(bm[1]);
         break;
@@ -627,7 +699,7 @@ function parseHotsearchOcrLines(lines) {
   }
   if (!boardType && !hasRising) {
     for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
-      const standalone = lineTexts.some((t) => t === kw || t === `${kw}榜` || new RegExp(`^${kw}(?:榜|TOP\\d+|第\\d+位)?$`, "i").test(t));
+      const standalone = lineTexts.some((t) => t === kw || t === `${kw}榜` || new RegExp(`^${kw}(?:榜|T[O0]P\\s*\\d+|第\\s*\\d+\\s*位)?$`, "i").test(t));
       if (standalone) {
         boardType = std;
         break;
@@ -635,7 +707,8 @@ function parseHotsearchOcrLines(lines) {
     }
   }
 
-  const hasHotsearch = /热搜(?:榜|记录|第\d+位|TOP\d+)?|已上热搜|登上热搜/i.test(fullText)
+  const hasHotsearch = /热搜(?:榜|记录|第\s*\d+\s*位|T[O0]P\s*\d+)?|已上热搜|登上热搜/i.test(fullText)
+    || /登上微博热搜|登上热搜|已上热搜|热搜榜/.test(compactText)
     || Boolean(boardType)
     || lineTexts.some((t) => t === "热搜");
 
@@ -652,7 +725,7 @@ function parseHotsearchOcrLines(lines) {
 async function recognizeHotsearchImage(imageDataUrl, config) {
   const cfg = normalizeHotsearchConfig(config);
   const timeoutMs = cfg.timeoutMs || 25000;
-  const ocrMode = cfg.ocrMode || "local_first";
+  const ocrMode = cfg.ocrMode || "local_only";
 
   let localErrorMsg = "";
   if (ocrMode === "local_first" || ocrMode === "local_only") {

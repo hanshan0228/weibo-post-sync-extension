@@ -936,12 +936,239 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             continue;
           }
 
+          const formatTimeSerial = (value, forceZero = false) => {
+            if (!Number.isFinite(value)) return "";
+            if (value === 0 && !forceZero) return "";
+            const pad = (x) => String(x).padStart(2, "0");
+            if (value >= 0 && value < 20000) {
+              const frac = ((value % 1) + 1) % 1;
+              const totalSeconds = Math.round(frac * 86400) % 86400;
+              const h = Math.floor(totalSeconds / 3600);
+              const m = Math.floor((totalSeconds % 3600) / 60);
+              const s = totalSeconds % 60;
+              return s > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(h)}:${pad(m)}`;
+            }
+            if (value >= 20000 && value < 80000) {
+              const ms = Math.round((value - 25569) * 86400 * 1000);
+              const d = new Date(ms);
+              if (Number.isFinite(d.getTime())) {
+                const base = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+                return d.getUTCSeconds() > 0 ? `${base}:${pad(d.getUTCSeconds())}` : base;
+              }
+            }
+            return "";
+          };
+
+          const parseTimeStrToSerial = (str) => {
+            const raw = String(str || "").trim();
+            if (!raw) return NaN;
+            if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) return Number(raw);
+            const norm = raw.replace(/：/g, ":").trim();
+            const full = norm.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+            if (full) {
+              const ms = Date.UTC(+full[1], +full[2] - 1, +full[3], +full[4], +full[5], +(full[6] || 0));
+              return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+            }
+            const dateOnly = norm.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/);
+            if (dateOnly) {
+              const ms = Date.UTC(+dateOnly[1], +dateOnly[2] - 1, +dateOnly[3], 0, 0, 0);
+              return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+            }
+            const mdTime = norm.match(/^(\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+            if (mdTime) {
+              const y = new Date().getFullYear();
+              const ms = Date.UTC(y, +mdTime[1] - 1, +mdTime[2], +mdTime[3], +mdTime[4], +(mdTime[5] || 0));
+              return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+            }
+            const hm = norm.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+            if (hm) {
+              return (+hm[1] * 3600 + +hm[2] * 60 + +(hm[3] || 0)) / 86400;
+            }
+            return NaN;
+          };
+
+          const readCellRawForTime = (rr, cc) => {
+            if (rr < 0 || cc < 0 || rr >= rowCount || cc >= colCount) return { display: "", formula: "", serial: NaN };
+            const cell = target.getCellDataAtPosition(rr, cc);
+            if (cell === null || cell === undefined) return { display: "", formula: "", serial: NaN };
+            const candidates = [];
+            const pushStr = (v) => {
+              if (typeof v === "string") {
+                const s = v.trim();
+                if (s) candidates.push(s);
+              }
+            };
+            const pushVal = (v) => {
+              if (typeof v === "number" && Number.isFinite(v)) {
+                candidates.push(v);
+              } else {
+                pushStr(v);
+              }
+            };
+            try { if (typeof tools.getCellDisplayValue === "function") pushVal(tools.getCellDisplayValue(wb, rr, cc, sid, cell)); } catch (_) {}
+            try { if (typeof tools.getCellFormattedValue === "function") pushVal(tools.getCellFormattedValue(wb, rr, cc, sid, cell)); } catch (_) {}
+            try { if (typeof tools.getCellShowValue === "function") pushVal(tools.getCellShowValue(wb, rr, cc, sid, cell)); } catch (_) {}
+            if (typeof cell === "object") {
+              try { if (typeof cell.getFormattedValue === "function") pushVal(cell.getFormattedValue()); } catch (_) {}
+              try { if (typeof cell.getDisplayValue === "function") pushVal(cell.getDisplayValue()); } catch (_) {}
+              for (const k of ["formattedValue", "m", "displayValue", "showValue", "calcValue", "result", "text", "v", "value"]) {
+                pushVal(cell[k]);
+              }
+            } else {
+              pushVal(cell);
+            }
+            try { pushVal(tools.getCellEditValue(wb, rr, cc, sid, cell)); } catch (_) {}
+            if (typeof cell === "object") {
+              pushStr(cell.formula);
+              pushStr(cell.f);
+            }
+
+            let formula = "";
+            let serial = NaN;
+            for (const item of candidates) {
+              if (typeof item === "number") {
+                if (!Number.isFinite(serial)) serial = item;
+                const formatted = formatTimeSerial(item, false);
+                if (formatted) return { display: formatted, formula: "", serial: item };
+                continue;
+              }
+              if (item.startsWith("=")) {
+                if (!formula) formula = item;
+                continue;
+              }
+              if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(item)) {
+                const num = Number(item);
+                const formatted = formatTimeSerial(num, false);
+                if (formatted) return { display: formatted, formula: "", serial: num };
+              }
+              return { display: item, formula: "", serial: parseTimeStrToSerial(item) };
+            }
+            return { display: "", formula, serial };
+          };
+
+          const evalTimeFormula = (formulaStr, visited = new Set()) => {
+            const src = String(formulaStr || "").trim().replace(/^=+/, "");
+            if (!src) return NaN;
+            let pos = 0;
+            const skipWs = () => { while (pos < src.length && /\s/.test(src[pos])) pos++; };
+            const parseExpr = () => {
+              let left = parseTerm();
+              while (true) {
+                skipWs();
+                const ch = src[pos];
+                if (ch === "+" || ch === "-") {
+                  pos++;
+                  const right = parseTerm();
+                  left = ch === "+" ? left + right : left - right;
+                } else break;
+              }
+              return left;
+            };
+            const parseTerm = () => {
+              let left = parseUnary();
+              while (true) {
+                skipWs();
+                const ch = src[pos];
+                if (ch === "*" || ch === "/") {
+                  pos++;
+                  const right = parseUnary();
+                  left = ch === "*" ? left * right : (right === 0 ? NaN : left / right);
+                } else break;
+              }
+              return left;
+            };
+            const parseUnary = () => {
+              skipWs();
+              if (src[pos] === "+") { pos++; return parseUnary(); }
+              if (src[pos] === "-") { pos++; return -parseUnary(); }
+              return parsePrimary();
+            };
+            const parsePrimary = () => {
+              skipWs();
+              if (src[pos] === "(") {
+                pos++;
+                const val = parseExpr();
+                skipWs();
+                if (src[pos] === ")") pos++;
+                return val;
+              }
+              if (src[pos] === '"' || src[pos] === "'") {
+                const q = src[pos++];
+                let out = "";
+                while (pos < src.length && src[pos] !== q) out += src[pos++];
+                if (src[pos] === q) pos++;
+                return out;
+              }
+              const numM = src.slice(pos).match(/^(?:\d+\.?\d*|\.\d+)/);
+              if (numM) {
+                pos += numM[0].length;
+                return Number(numM[0]);
+              }
+              const fnM = src.slice(pos).match(/^([A-Za-z_][A-Za-z0-9_.]*)\s*\(/);
+              if (fnM) {
+                const fn = fnM[1].toUpperCase();
+                pos += fnM[0].length;
+                const args = [];
+                skipWs();
+                if (src[pos] !== ")") {
+                  while (pos < src.length) {
+                    args.push(parseExpr());
+                    skipWs();
+                    if (src[pos] === ",") { pos++; continue; }
+                    if (src[pos] === ")") break;
+                    break;
+                  }
+                }
+                if (src[pos] === ")") pos++;
+                const numArg = (i, def = 0) => (args[i] === undefined ? def : Number(args[i]));
+                if (fn === "TIME") return (numArg(0) * 3600 + numArg(1) * 60 + numArg(2)) / 86400;
+                if (fn === "DATE") return (Date.UTC(numArg(0), numArg(1) - 1, numArg(2)) - Date.UTC(1899, 11, 30)) / 86400000;
+                if (fn === "TODAY") {
+                  const n = new Date();
+                  return (Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) - Date.UTC(1899, 11, 30)) / 86400000;
+                }
+                if (fn === "NOW") {
+                  const n = new Date();
+                  return (Date.UTC(n.getFullYear(), n.getMonth(), n.getDate(), n.getHours(), n.getMinutes(), n.getSeconds()) - Date.UTC(1899, 11, 30)) / 86400000;
+                }
+                if (fn === "TIMEVALUE" || fn === "DATEVALUE") return parseTimeStrToSerial(args[0]);
+                if (fn === "HOUR") return Math.floor((((numArg(0) % 1) + 1) % 1) * 24 + 1e-9) % 24;
+                if (fn === "MINUTE") return Math.floor((((numArg(0) % 1) + 1) % 1) * 1440 + 1e-9) % 60;
+                if (fn === "SECOND") return Math.round((((numArg(0) % 1) + 1) % 1) * 86400) % 60;
+                if (fn === "TEXT") return numArg(0);
+                return NaN;
+              }
+              const refM = src.slice(pos).match(/^(?:(?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
+              if (refM) {
+                pos += refM[0].length;
+                const rc = refM[1].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
+                if (!rc) return NaN;
+                const refCol = Array.from(rc[1].toUpperCase()).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+                const refRow = parseInt(rc[2], 10) - 1;
+                const key = `${refRow}:${refCol}`;
+                if (visited.has(key)) return NaN;
+                visited.add(key);
+                const info = readCellRawForTime(refRow, refCol);
+                if (info.display) return Number.isFinite(info.serial) ? info.serial : parseTimeStrToSerial(info.display);
+                if (info.formula) return evalTimeFormula(info.formula, visited);
+                return info.serial;
+              }
+              return NaN;
+            };
+            const val = parseExpr();
+            skipWs();
+            return pos === src.length && typeof val === "number" && Number.isFinite(val) ? val : NaN;
+          };
+
           let timeVal = "";
           if (timeCol !== -1) {
-            const tCell = target.getCellDataAtPosition(r, timeCol);
-            try {
-              timeVal = (tools.getCellEditValue(wb, r, timeCol, sid, tCell) || "").toString().trim();
-            } catch (_) {}
+            const info = readCellRawForTime(r, timeCol);
+            if (info.display) {
+              timeVal = info.display;
+            } else if (info.formula) {
+              const serial = evalTimeFormula(info.formula, new Set([`${r}:${timeCol}`]));
+              timeVal = Number.isFinite(serial) ? formatTimeSerial(serial, true) : info.formula;
+            }
             if (timeVal) carriedTime = timeVal;
             else timeVal = carriedTime;
           }
@@ -1961,6 +2188,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           sessionStorage.setItem("__weiboPostedFingerprints", JSON.stringify(prunedFp));
           sessionStorage.setItem("__weiboSyncSubmission", JSON.stringify(window.__weiboSyncSubmission));
         }
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("__weiboSyncSubmission", JSON.stringify(window.__weiboSyncSubmission));
+        }
         const submitPayload = JSON.stringify({
           submitToken: task.__submitToken || "",
           syncJobId: task.__syncJobId || "",
@@ -2002,7 +2232,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
             nick = /^https?:\/\//i.test(prevLine.trim()) ? "" : prevLine.trim();
           }
           nick = nick.replace(/[:：\s、,，]+$/g, "").trim();
-          entries.push({ nick, normNick: norm(nick), url });
+          entries.push({ nick, normNick: norm(nick), baseNormNick: norm(stripParens(nick)), url });
         }
         return entries;
       };
@@ -2013,10 +2243,11 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         const pushEntry = (nick, url) => {
           if (!url || previousUrls.has(url)) return;
           const cleanNick = String(nick || "").replace(/[:：\s]+$/g, "").trim();
+          const baseNickNorm = norm(stripParens(cleanNick));
           const key = `${norm(cleanNick)}::${url}`;
           if (seen.has(key) || (!cleanNick && entries.some((entry) => entry.url === url))) return;
           seen.add(key);
-          entries.push({ nick: cleanNick, normNick: norm(cleanNick), url });
+          entries.push({ nick: cleanNick, normNick: norm(cleanNick), baseNormNick: baseNickNorm, url });
         };
 
         // A. 结构化弹窗项：.publish_model_item / .weibo-link-item
@@ -2047,16 +2278,26 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         return entries;
       };
 
+      const entryMatchesSpec = (entry, spec) => {
+        if (!entry) return false;
+        const candidates = [entry.normNick, entry.baseNormNick].filter(Boolean);
+        if (!candidates.length) return false;
+        return candidates.some((n) => n === spec.norm || (spec.baseNorm && n === spec.baseNorm));
+      };
+
       const mapEntriesToTargets = (entries) => {
         const byAcct = {};
         const usedUrls = new Set();
         for (const spec of targetSpecs) {
-          const matches = entries.filter((e) => e.normNick && (e.normNick === spec.norm || (spec.baseNorm && e.normNick === spec.baseNorm)));
-          const match = matches.length === 1 && !usedUrls.has(matches[0].url) &&
-            new Set(entries.filter((entry) => entry.url === matches[0].url && entry.normNick).map((entry) => entry.normNick)).size === 1 ? matches[0] : null;
-          if (match) {
-            byAcct[spec.raw] = match.url;
-            usedUrls.add(match.url);
+          const matches = entries.filter((e) => entryMatchesSpec(e, spec));
+          const distinctUrls = Array.from(new Set(matches.map((m) => m.url).filter(Boolean)));
+          const matchedUrl = distinctUrls.length === 1 ? distinctUrls[0] : "";
+          const distinctOwners = matchedUrl
+            ? new Set(entries.filter((entry) => entry.url === matchedUrl && (entry.baseNormNick || entry.normNick)).map((entry) => entry.baseNormNick || entry.normNick))
+            : null;
+          if (matchedUrl && !usedUrls.has(matchedUrl) && distinctOwners && distinctOwners.size === 1) {
+            byAcct[spec.raw] = matchedUrl;
+            usedUrls.add(matchedUrl);
           }
         }
         if (targetSpecs.length === 1 && !byAcct[targetSpecs[0].raw] && entries.length === 1 && !entries[0].normNick) {
@@ -2101,27 +2342,38 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           }
         }
 
+        const mergeCollectedEntries = (base, incoming) => {
+          const out = [...base];
+          for (const entry of incoming) {
+            if (!out.some((m) => (m.normNick || "") === (entry.normNick || "") && m.url === entry.url)) {
+              out.push(entry);
+            }
+          }
+          return out;
+        };
         const currentEntries = collectEntriesFromResultModals();
         if (currentEntries.length > 0) {
-          extractedEntries = currentEntries;
-          postUrlsByAccount = mapEntriesToTargets(currentEntries);
-          extractedUrl = currentEntries[0].url;
+          extractedEntries = mergeCollectedEntries(extractedEntries, currentEntries);
+          postUrlsByAccount = mapEntriesToTargets(extractedEntries);
+          if (!extractedUrl) extractedUrl = extractedEntries[0].url;
           if (!isMultiTarget) break;
           const matchedAll = Object.keys(postUrlsByAccount).length >= targetSpecs.length;
           if (matchedAll) break;
-          const stillLoading = !!document.querySelector('.publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading');
+          const bodyTextNow = String((document.body && (document.body.innerText || document.body.textContent)) || "");
+          const stillLoading = !!document.querySelector('.publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading')
+            || /(?:正在发布|发布中|发送中)/.test(bodyTextNow);
           if (!stillLoading) {
-            if (currentEntries.length === lastEntriesCount) {
+            if (extractedEntries.length === lastEntriesCount) {
               multiSettlePolls++;
-              // 多账号部分结果先返回时留足 5 秒等待剩余账号渲染完成，避免提前截断漏掉最后一个账号
-              if (multiSettlePolls >= 10) break;
+              // 多账号部分结果先返回时留足 10 秒等待剩余账号渲染完成，避免提前截断关闭弹窗漏掉后续账号
+              if (multiSettlePolls >= 20) break;
             } else {
               multiSettlePolls = 0;
             }
           } else {
             multiSettlePolls = 0;
           }
-          lastEntriesCount = currentEntries.length;
+          lastEntriesCount = extractedEntries.length;
         }
 
         // 4. 检查当前弹窗文本与中间风险确认按钮
@@ -2145,15 +2397,15 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         for (const modal of modals) {
           const modalText = modal.innerText || modal.textContent || "";
           const modalVisible = isVisible(modal);
-          if (modalVisible && !extractedUrl) {
+          if (modalVisible && (!extractedUrl || (isMultiTarget && Object.keys(postUrlsByAccount).length < targetSpecs.length))) {
             const modalUrl = /发布成功|复制/.test(modalText) ? extractWeiboPostUrl(modalText) : "";
             if (modalUrl && !previousUrls.has(modalUrl)) {
               const parsedModalEntries = parseMultiLinkEntriesFromText(modalText);
               if (parsedModalEntries.length > 0) {
-                extractedEntries = parsedModalEntries;
-                postUrlsByAccount = mapEntriesToTargets(parsedModalEntries);
-                extractedUrl = parsedModalEntries[0].url;
-              } else {
+                extractedEntries = mergeCollectedEntries(extractedEntries, parsedModalEntries);
+                postUrlsByAccount = mapEntriesToTargets(extractedEntries);
+                if (!extractedUrl) extractedUrl = parsedModalEntries[0].url;
+              } else if (!extractedUrl) {
                 extractedUrl = modalUrl;
               }
               if (!isMultiTarget || Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
@@ -2186,6 +2438,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         }
 
         if (extractedUrl && !isMultiTarget) break;
+        if (isMultiTarget && Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
 
         if (poll >= maxPostPolls - 5 && maxPostPolls < 110 && document.querySelector('.publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading')) {
           maxPostPolls = Math.min(maxPostPolls + 10, 110);
@@ -3188,21 +3441,40 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
 
     try {
       const normalize = (text) => String(text || "").replace(/\s+/g, "").toLowerCase();
+      const normalizeAcct = (text) => String(text || "").replace(/\s+/g, "").trim().toLowerCase().replace(/[^0-9a-z一-鿿]/g, "");
+      const stripAcctParens = (text) => String(text || "").replace(/[（(].*?[）)]/g, "").trim();
       const account = normalize(targetAccount);
+      const accountKey = normalizeAcct(targetAccount);
+      const accountBaseKey = normalizeAcct(stripAcctParens(targetAccount));
+      const acctMatchesTarget = (candidate) => {
+        if (!candidate) return false;
+        if (normalize(candidate) === account) return true;
+        const k1 = normalizeAcct(candidate);
+        const k2 = normalizeAcct(stripAcctParens(candidate));
+        return Boolean(
+          (k1 && (k1 === accountKey || (accountBaseKey && k1 === accountBaseKey))) ||
+          (k2 && (k2 === accountKey || (accountBaseKey && k2 === accountBaseKey)))
+        );
+      };
       const content = normalize(targetContent);
       if (!content) return { ok: false, error: "缺少目标正文，无法核对回执归属" };
       let submission = window.__weiboSyncSubmission;
-      if (!submission && typeof sessionStorage !== "undefined") {
-        try {
-          const rawSub = sessionStorage.getItem("__weiboSyncSubmission");
-          if (rawSub) submission = JSON.parse(rawSub);
-        } catch (_) {}
+      if (!submission) {
+        const readSubFrom = (store) => {
+          if (!store) return null;
+          try {
+            const raw = store.getItem("__weiboSyncSubmission");
+            return raw ? JSON.parse(raw) : null;
+          } catch (_) { return null; }
+        };
+        submission = readSubFrom(typeof sessionStorage !== "undefined" ? sessionStorage : null)
+          || readSubFrom(typeof localStorage !== "undefined" ? localStorage : null);
       }
       const sameSubmission = submission && submission.submitted &&
-        [submission.account, ...(Array.isArray(submission.accounts) ? submission.accounts : [])].some((value) => normalize(value) === account) &&
+        [submission.account, ...(Array.isArray(submission.accounts) ? submission.accounts : [])].some((value) => acctMatchesTarget(value)) &&
         normalize(submission.content) === content;
       const previousUrls = new Set(submission?.previousUrls || []);
-      if (sameSubmission && (!Array.isArray(submission.accounts) || submission.accounts.length <= 1) && normalize(submission.account) === account && window.__clipCaptured) {
+      if (sameSubmission && (!Array.isArray(submission.accounts) || submission.accounts.length <= 1) && acctMatchesTarget(submission.account) && window.__clipCaptured) {
         const u = extractWeiboPostUrl(window.__clipCaptured, targetContent);
         if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, source: "本次提交剪贴板捕获" };
       }
@@ -3219,28 +3491,69 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
       let diagAccountHits = 0;
       let diagTimeHits = 0;
       let diagRowStatus = "";
+      const parseDialogTextEntries = (rawText) => {
+        const parsed = [];
+        if (!rawText) return parsed;
+        const text = String(rawText);
+        const urlRe = /https?:\/\/[^\s"'<>]+/g;
+        let m;
+        let cursor = 0;
+        while ((m = urlRe.exec(text)) !== null) {
+          const url = extractWeiboPostUrl(m[0], targetContent, false) || extractWeiboPostUrl(m[0], targetContent);
+          const prefix = text.slice(cursor, m.index);
+          cursor = m.index + m[0].length;
+          if (!url || previousUrls.has(url)) continue;
+          const segs = prefix.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          const nick = (segs.length ? segs[segs.length - 1] : "").replace(/[:：\s、,，]+$/g, "").trim();
+          const normNick = normalizeAcct(nick) || normalize(nick);
+          const baseNormNick = normalizeAcct(stripAcctParens(nick));
+          if (normNick || baseNormNick) parsed.push({ rawNick: nick, normNick, baseNormNick, url });
+        }
+        return parsed;
+      };
       const extractUrlFromWeiboLinksDialog = (requireNamed = false) => {
         const dialogs = Array.from(document.querySelectorAll('.weibo-links-dialog, .n-dialog, .n-modal, [role="dialog"]'));
         for (const dialog of dialogs) {
           const items = Array.from(dialog.querySelectorAll('.weibo-link-item, .publish_model_item'));
-          if (!items.length) continue;
           const entries = [];
+          const seenEntry = new Set();
+          const pushDlgEntry = (rawNick, url) => {
+            if (!url || previousUrls.has(url)) return;
+            const cleanNick = String(rawNick || "").replace(/[:：\s]+$/g, "").trim();
+            const normNick = normalizeAcct(cleanNick) || normalize(cleanNick);
+            const baseNormNick = normalizeAcct(stripAcctParens(cleanNick));
+            const key = `${normNick}::${url}`;
+            if (seenEntry.has(key)) return;
+            seenEntry.add(key);
+            entries.push({ rawNick: cleanNick, normNick, baseNormNick, url });
+          };
           for (const item of items) {
             const nickEl = item.querySelector('.nickname, .publish_model_nickname');
             const rawNick = String(nickEl ? (nickEl.innerText || nickEl.textContent || "") : "").replace(/[:：\s]+$/g, "");
-            const normNick = normalize(rawNick);
             const linkEl = item.querySelector('a.link, .link-wrapper a, .publish_model_link, a[href], .link');
             const rawLink = linkEl ? (linkEl.getAttribute?.("href") || linkEl.href || linkEl.innerText || linkEl.textContent || "") : (item.innerText || item.textContent || "");
             const url = extractWeiboPostUrl(rawLink, targetContent, false) || extractWeiboPostUrl(rawLink, targetContent);
-            if (url && !previousUrls.has(url)) {
-              entries.push({ normNick, url, item });
+            pushDlgEntry(rawNick, url);
+          }
+          if (window.__clipCaptured) {
+            for (const pe of parseDialogTextEntries(window.__clipCaptured)) {
+              pushDlgEntry(pe.rawNick, pe.url);
+            }
+          }
+          const dialogText = dialog.innerText || dialog.textContent || "";
+          if (dialogText) {
+            for (const pe of parseDialogTextEntries(dialogText)) {
+              pushDlgEntry(pe.rawNick, pe.url);
             }
           }
           if (!entries.length) continue;
           let matched = null;
           if (account) {
-            const exact = entries.filter((e) => e.normNick === account);
-            matched = exact.length === 1 ? exact[0] : (!requireNamed && entries.length === 1 && !entries[0].normNick && (!submission.accounts || submission.accounts.length <= 1) ? entries[0] : null);
+            const exact = entries.filter((e) => acctMatchesTarget(e.rawNick));
+            const uniqueMatchedUrls = Array.from(new Set(exact.map((e) => e.url).filter(Boolean)));
+            matched = uniqueMatchedUrls.length === 1
+              ? exact.find((e) => e.url === uniqueMatchedUrls[0])
+              : (!requireNamed && entries.length === 1 && !entries[0].normNick && (!submission.accounts || submission.accounts.length <= 1) ? entries[0] : null);
           } else if (entries.length === 1) {
             matched = entries[0];
           }
@@ -3250,7 +3563,7 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
             } catch (_) {}
             return {
               url: matched.url,
-              entries: entries.map(({ normNick, url }) => ({ normNick, url })),
+              entries: entries.map(({ normNick, baseNormNick, url }) => ({ normNick, baseNormNick, url })),
             };
           }
         }
@@ -3292,8 +3605,10 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
             const row = rows[rIdx];
             const cells = Array.from(row.querySelectorAll('td, [role="cell"], .n-data-table-td'));
             const rawCellTexts = cells.map((cell) => String(cell.getAttribute?.("title") || cell.innerText || cell.textContent || ""));
-            const cellTexts = rawCellTexts.map((t) => normalize(t));
-            const accountHit = cellTexts.some((ct) => ct === account);
+            const accountHit = rawCellTexts.some((t) =>
+              acctMatchesTarget(t)
+              || String(t || "").split(/[\r\n、,，/|;；]+/).some((part) => acctMatchesTarget(part.trim()))
+            );
             const contentHit = rawCellTexts.some((raw) => contentMatchesCell(raw));
             if (contentHit) diagContentHits++;
             if (accountHit) diagAccountHits++;
@@ -3303,15 +3618,21 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
             let rawTime = timeNode?.getAttribute?.("datetime") || timeNode?.getAttribute?.("data-publish-timestamp") || "";
             if (!rawTime) {
               for (const cell of cells) {
-                const m = String(cell.innerText || cell.textContent || "").match(/\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?/);
+                const cellStr = String(cell.innerText || cell.textContent || "");
+                const m = cellStr.match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)/);
                 if (m) {
-                  rawTime = m[0];
+                  rawTime = `${m[1]} ${m[2]}`;
+                  break;
+                }
+                const mNoYear = cellStr.match(/(?:^|[^\d])(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)/);
+                if (mNoYear) {
+                  rawTime = `${new Date().getFullYear()}-${mNoYear[1].padStart(2, "0")}-${mNoYear[2].padStart(2, "0")} ${mNoYear[3]}`;
                   break;
                 }
               }
             }
             const publishedAt = /^\d{10,13}$/.test(rawTime || "")
-              ? Number(rawTime) * (String(rawTime).length === 10 ? 1000 : 1) : Date.parse(rawTime || "");
+              ? Number(rawTime) * (String(rawTime).length === 10 ? 1000 : 1) : Date.parse(rawTime.replace(/\//g, "-") || "");
             const minutePrecision = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}$/.test(String(rawTime).trim());
             const minAllowedAt = minutePrecision ? (Math.floor(submission.startedAt / 60000) * 60000) : (submission.startedAt - 1000);
             if (!Number.isFinite(publishedAt) || publishedAt < minAllowedAt || publishedAt > Date.now() + 10000) continue;
@@ -3656,27 +3977,170 @@ function normalizeDingTalkTime(raw) {
   const value = Number(s);
   if (!Number.isFinite(value)) return s;
 
-  // 0 <= value < 1：Excel/钉钉纯时间序列号（如 0.736111111111111 -> 17:40:00）
-  if (value >= 0 && value < 1) {
-    const totalSeconds = Math.round(value * 86400) % 86400;
+  const pad = (x) => String(x).padStart(2, "0");
+  // 0 <= value < 20000：Excel/钉钉纯时间序列号（含跨日溢出如 1.00347）
+  if (value >= 0 && value < 20000) {
+    const frac = value < 1 ? value : (((value % 1) + 1) % 1);
+    const totalSeconds = Math.round(frac * 86400) % 86400;
     const hours = Math.floor(totalSeconds / 3600);
     const rem = totalSeconds % 3600;
     const minutes = Math.floor(rem / 60);
     const seconds = rem % 60;
-    const pad = (x) => String(x).padStart(2, "0");
     return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
   }
 
   // 20000 < value < 80000：Excel 含日期时间序列号
-  if (value > 20000 && value < 80000) {
+  if (value >= 20000 && value < 80000) {
     const ms = Math.round((value - 25569) * 86400 * 1000);
     const d = new Date(ms);
     if (Number.isFinite(d.getTime())) {
-      const pad = (x) => String(x).padStart(2, "0");
-      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+      const base = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+      return d.getUTCSeconds() > 0 ? `${base}:${pad(d.getUTCSeconds())}` : base;
     }
   }
   return s;
+}
+
+function parseSpreadsheetTimeToSerial(str) {
+  const raw = String(str || "").trim();
+  if (!raw) return NaN;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) return Number(raw);
+  const norm = raw.replace(/：/g, ":").trim();
+  const full = norm.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (full) {
+    const ms = Date.UTC(+full[1], +full[2] - 1, +full[3], +full[4], +full[5], +(full[6] || 0));
+    return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+  }
+  const dateOnly = norm.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/);
+  if (dateOnly) {
+    const ms = Date.UTC(+dateOnly[1], +dateOnly[2] - 1, +dateOnly[3], 0, 0, 0);
+    return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+  }
+  const mdTime = norm.match(/^(\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (mdTime) {
+    const y = new Date().getFullYear();
+    const ms = Date.UTC(y, +mdTime[1] - 1, +mdTime[2], +mdTime[3], +mdTime[4], +(mdTime[5] || 0));
+    return (ms - Date.UTC(1899, 11, 30)) / 86400000;
+  }
+  const hm = norm.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (hm) {
+    return (+hm[1] * 3600 + +hm[2] * 60 + +(hm[3] || 0)) / 86400;
+  }
+  return NaN;
+}
+
+function evaluateSpreadsheetTimeFormula(formulaStr, readCellStrFn, visited = new Set()) {
+  const src = String(formulaStr || "").trim().replace(/^=+/, "");
+  if (!src) return NaN;
+  let pos = 0;
+  const skipWs = () => { while (pos < src.length && /\s/.test(src[pos])) pos++; };
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (true) {
+      skipWs();
+      const ch = src[pos];
+      if (ch === "+" || ch === "-") {
+        pos++;
+        const right = parseTerm();
+        left = ch === "+" ? left + right : left - right;
+      } else break;
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parseUnary();
+    while (true) {
+      skipWs();
+      const ch = src[pos];
+      if (ch === "*" || ch === "/") {
+        pos++;
+        const right = parseUnary();
+        left = ch === "*" ? left * right : (right === 0 ? NaN : left / right);
+      } else break;
+    }
+    return left;
+  };
+  const parseUnary = () => {
+    skipWs();
+    if (src[pos] === "+") { pos++; return parseUnary(); }
+    if (src[pos] === "-") { pos++; return -parseUnary(); }
+    return parsePrimary();
+  };
+  const parsePrimary = () => {
+    skipWs();
+    if (src[pos] === "(") {
+      pos++;
+      const val = parseExpr();
+      skipWs();
+      if (src[pos] === ")") pos++;
+      return val;
+    }
+    if (src[pos] === '"' || src[pos] === "'") {
+      const q = src[pos++];
+      let out = "";
+      while (pos < src.length && src[pos] !== q) out += src[pos++];
+      if (src[pos] === q) pos++;
+      return out;
+    }
+    const numM = src.slice(pos).match(/^(?:\d+\.?\d*|\.\d+)/);
+    if (numM) {
+      pos += numM[0].length;
+      return Number(numM[0]);
+    }
+    const fnM = src.slice(pos).match(/^([A-Za-z_][A-Za-z0-9_.]*)\s*\(/);
+    if (fnM) {
+      const fn = fnM[1].toUpperCase();
+      pos += fnM[0].length;
+      const args = [];
+      skipWs();
+      if (src[pos] !== ")") {
+        while (pos < src.length) {
+          args.push(parseExpr());
+          skipWs();
+          if (src[pos] === ",") { pos++; continue; }
+          if (src[pos] === ")") break;
+          break;
+        }
+      }
+      if (src[pos] === ")") pos++;
+      const numArg = (i, def = 0) => (args[i] === undefined ? def : Number(args[i]));
+      if (fn === "TIME") return (numArg(0) * 3600 + numArg(1) * 60 + numArg(2)) / 86400;
+      if (fn === "DATE") return (Date.UTC(numArg(0), numArg(1) - 1, numArg(2)) - Date.UTC(1899, 11, 30)) / 86400000;
+      if (fn === "TODAY") {
+        const n = new Date();
+        return (Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) - Date.UTC(1899, 11, 30)) / 86400000;
+      }
+      if (fn === "NOW") {
+        const n = new Date();
+        return (Date.UTC(n.getFullYear(), n.getMonth(), n.getDate(), n.getHours(), n.getMinutes(), n.getSeconds()) - Date.UTC(1899, 11, 30)) / 86400000;
+      }
+      if (fn === "TIMEVALUE" || fn === "DATEVALUE") return parseSpreadsheetTimeToSerial(args[0]);
+      if (fn === "HOUR") return Math.floor((((numArg(0) % 1) + 1) % 1) * 24 + 1e-9) % 24;
+      if (fn === "MINUTE") return Math.floor((((numArg(0) % 1) + 1) % 1) * 1440 + 1e-9) % 60;
+      if (fn === "SECOND") return Math.round((((numArg(0) % 1) + 1) % 1) * 86400) % 60;
+      if (fn === "TEXT") return numArg(0);
+      return NaN;
+    }
+    const refM = src.slice(pos).match(/^(?:(?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
+    if (refM) {
+      pos += refM[0].length;
+      const rc = refM[1].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
+      if (!rc) return NaN;
+      const refCol = Array.from(rc[1].toUpperCase()).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+      const refRow1 = parseInt(rc[2], 10);
+      const key = `${refRow1}:${refCol}`;
+      if (visited.has(key)) return NaN;
+      visited.add(key);
+      const rawRef = String(readCellStrFn(refRow1, refCol) || "").trim();
+      if (!rawRef) return NaN;
+      if (rawRef.startsWith("=")) return evaluateSpreadsheetTimeFormula(rawRef, readCellStrFn, visited);
+      return parseSpreadsheetTimeToSerial(rawRef);
+    }
+    return NaN;
+  };
+  const val = parseExpr();
+  skipWs();
+  return pos === src.length && typeof val === "number" && Number.isFinite(val) ? val : NaN;
 }
 
 function extractDingTalkAslText(node) {
@@ -3730,8 +4194,25 @@ function extractDingTalkCellPayload(cell) {
   const linkObj = cell.link;
   const linkValue = linkObj && typeof linkObj === "object" ? String(linkObj.value || "").trim() : "";
 
+  const pickCalculatedDisplay = (obj) => {
+    if (!obj || typeof obj !== "object") return "";
+    for (const k of ["displayValue", "formattedValue", "m", "calcValue", "result", "v"]) {
+      const candidate = obj[k];
+      if (typeof candidate === "number" && Number.isFinite(candidate)) return String(candidate);
+      if (typeof candidate === "string" && candidate.trim() && !candidate.trim().startsWith("=")) {
+        return candidate.trim();
+      }
+    }
+    return "";
+  };
+
   if (typeof value === "string") {
-    return { text: value.trim(), link: linkValue, images: [] };
+    const trimmed = value.trim();
+    if (trimmed.startsWith("=")) {
+      const calc = pickCalculatedDisplay(cell);
+      if (calc) return { text: calc, link: linkValue, images: [] };
+    }
+    return { text: trimmed, link: linkValue, images: [] };
   }
   if (typeof value === "number" || typeof value === "boolean") {
     return { text: String(value), link: linkValue, images: [] };
@@ -3753,6 +4234,11 @@ function extractDingTalkCellPayload(cell) {
         link: linkValue,
         images: imgUrl ? [imgUrl] : [],
       };
+    }
+    const calc = pickCalculatedDisplay(value) || pickCalculatedDisplay(cell);
+    if (calc) return { text: calc, link: linkValue, images: [] };
+    if (typeof value.value === "string") {
+      return { text: value.value.trim(), link: linkValue, images: [] };
     }
   }
   return { text: String(value || "").trim(), link: linkValue, images: [] };
@@ -3969,6 +4455,24 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
     }
     if (accountCol === -1 || contentCol === -1 || linkCol === -1) return null;
 
+    const rowMapByNum = new Map();
+    for (let i = 0; i < matrix.length; i++) {
+      rowMapByNum.set(rowNumbers[i] || i + 1, matrix[i]);
+    }
+    const resolveDingTalkTime = (rawCellVal, rowNum1) => {
+      const s = String(rawCellVal === null || rawCellVal === undefined ? "" : rawCellVal).trim();
+      if (!s) return "";
+      if (s.startsWith("=")) {
+        const serial = evaluateSpreadsheetTimeFormula(
+          s,
+          (refRow1, refCol0) => rowMapByNum.get(refRow1)?.[refCol0] ?? "",
+          new Set([`${rowNum1}:${timeCol}`])
+        );
+        if (Number.isFinite(serial)) return normalizeDingTalkTime(serial);
+      }
+      return normalizeDingTalkTime(s);
+    };
+
     const tasks = [];
     let totalDataRows = 0;
     let skippedByTeam = 0;
@@ -3994,7 +4498,7 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
 
       const contentVal = String(row[contentCol] || "").trim();
       const linkVal = String(row[linkCol] || "").trim();
-      const rawTimeVal = timeCol !== -1 ? normalizeDingTalkTime(row[timeCol]) : "";
+      const rawTimeVal = timeCol !== -1 ? resolveDingTalkTime(row[timeCol], rowNum) : "";
       if (rawTimeVal) currentTime = rawTimeVal;
       const timeVal = rawTimeVal || currentTime;
       const rowImages = [];
@@ -6564,7 +7068,9 @@ async function startPipeline(config, reservation = null) {
                     docUrl: b.taskDocUrl, row: b.task.row, targetCell: b.task.targetCell,
                     targetSheetId: b.taskSheetId, account: b.task.account, resolvedAccount: acct,
                     fullContent: b.task.content, contentSummary: b.task.content.substring(0, 45),
-                    writeSnapshot: b.task.writeSnapshot, scheduleId: b.task.fromSchedule || String(b.task.id || "").startsWith("sched_") ? b.task.id : "", postUrl: "", mode: "真实发布", submittedWithoutReceipt: true,
+                    writeSnapshot: b.task.writeSnapshot, scheduleId: b.task.fromSchedule || String(b.task.id || "").startsWith("sched_") ? b.task.id : "", postUrl: "", mode: "真实发布",
+                    trigger: b.task.fromSchedule ? "定时触发" : "即时同步",
+                    submittedWithoutReceipt: true,
                     writeBackOk: false, writeBackError: "发布状态待确认，请人工核对，禁止自动重发",
                   });
                 });
@@ -6886,6 +7392,7 @@ async function startPipeline(config, reservation = null) {
         contentSubmitted = true;
       }
       if (postRes && !postRes.ok && postRes.submitted === true && !taskDryRun && !isPoll) {
+        if (postRes.error) appendLog(postRes.error, "warn");
         postRes = { ...postRes, ok: true, postUrl: "" };
       }
       if (!postRes || !postRes.ok) {
@@ -6897,12 +7404,13 @@ async function startPipeline(config, reservation = null) {
       const postEntriesList = Array.isArray(postRes.postEntries) ? postRes.postEntries : [];
       const validWeiboUrlRe = /^https?:\/\/(?:www\.)?(?:weibo\.com|m\.weibo\.cn|weibo\.cn|t\.cn)\/\S+$/i;
 
+      let wbListNeedsReload = false;
       const resolveUrlForBatchAccount = async (bItem, targetAcct) => {
         const prevAcctReceipt = bItem.previousReceiptsByAccount && bItem.previousReceiptsByAccount[targetAcct];
         if (prevAcctReceipt && prevAcctReceipt.postUrl) return String(prevAcctReceipt.postUrl);
         const directMapped = postRes.postUrlsByAccount && postRes.postUrlsByAccount[targetAcct];
         if (directMapped) return String(directMapped);
-        const hasNamedEntries = postEntriesList.some((e) => e.normNick);
+        const hasNamedEntries = postEntriesList.some((e) => e.normNick || e.baseNormNick);
         if (!isBatchMulti && !hasNamedEntries) return String(postRes.postUrl || "");
         // 注入异常后后台已为「本批首账号」单独找回回执时，仅在无命名条目可区分时才复用首条链接
         if (postRes.fromRecovery && postRes.postUrl && targetAcct === (allBatchAccountsToPost[0] || resolvedAccount) && postEntriesList.length === 0) {
@@ -6911,9 +7419,15 @@ async function startPipeline(config, reservation = null) {
 
         const targetN = normAcctKey(targetAcct);
         const baseN = normAcctKey(stripAcctParens(targetAcct));
-        const entryMatches = postEntriesList.filter((e) => e.normNick && (e.normNick === targetN || (baseN && e.normNick === baseN)));
-        if (entryMatches.length === 1 && entryMatches[0].url &&
-            new Set(postEntriesList.filter((entry) => entry.url === entryMatches[0].url && entry.normNick).map((entry) => entry.normNick)).size === 1) return String(entryMatches[0].url);
+        const entryMatches = postEntriesList.filter((e) => {
+          const candidates = [e.normNick, e.baseNormNick].filter(Boolean);
+          return candidates.some((n) => n === targetN || (baseN && n === baseN));
+        });
+        const uniqueEntryUrls = Array.from(new Set(entryMatches.map((e) => e.url).filter(Boolean)));
+        if (uniqueEntryUrls.length === 1 &&
+            new Set(postEntriesList.filter((entry) => entry.url === uniqueEntryUrls[0] && (entry.baseNormNick || entry.normNick)).map((entry) => entry.baseNormNick || entry.normNick)).size === 1) {
+          return String(uniqueEntryUrls[0]);
+        }
         if (!isBatchMulti && hasNamedEntries) {
           // 单账号场景下结果页已有命名条目但均不匹配目标账号，继续走微博列表兜底核对，不误用他人链接
         }
@@ -6925,7 +7439,18 @@ async function startPipeline(config, reservation = null) {
             await chrome.tabs.update(weiboTab.id, { url: wbListUrl }).catch(() => {});
             await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
             await new Promise((r) => setTimeout(r, 1200));
+            wbListNeedsReload = false;
+          } else if (wbListNeedsReload) {
+            if (typeof chrome.tabs?.reload === "function") {
+              await chrome.tabs.reload(weiboTab.id).catch(() => {});
+            } else {
+              await chrome.tabs.update(weiboTab.id, { url: wbListUrl }).catch(() => {});
+            }
+            await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
+            await new Promise((r) => setTimeout(r, 1200));
+            wbListNeedsReload = false;
           }
+          let lastListErr = "";
           for (let listPoll = 0; listPoll < 5; listPoll++) {
             const recovered = await executeInTabDirect(
               weiboTab.id,
@@ -6935,7 +7460,7 @@ async function startPipeline(config, reservation = null) {
               wbListUrl,
               false,
               () => job.aborted
-            ).catch(() => null);
+            ).catch((e) => ({ ok: false, error: e?.message || String(e) }));
             if (recovered && recovered.ok && recovered.postUrl) {
               if (Array.isArray(recovered.postEntries)) {
                 for (const pe of recovered.postEntries) {
@@ -6946,8 +7471,11 @@ async function startPipeline(config, reservation = null) {
               }
               return String(recovered.postUrl);
             }
+            if (recovered?.error) lastListErr = recovered.error;
             await new Promise((r) => setTimeout(r, 1000));
           }
+          wbListNeedsReload = true;
+          if (lastListErr) appendLog(`账号 [${targetAcct || "默认"}] 微博列表核对详情: ${lastListErr}`, "warn");
         }
         return "";
       };
@@ -6981,20 +7509,33 @@ async function startPipeline(config, reservation = null) {
           if (!preparedOnly && (!acctUrl || (!bDryRun && !validWeiboUrlRe.test(acctUrl)))) {
             // 已提交但未取得回执，持久记录并在处理其他成员后统一报错。
             batchUrlFailures.push(`${targetAcct || "默认"}(第${bTask.row}行)`);
+            const missingReceiptErr = "已提交但缺少回执，请人工核对，禁止自动重发";
             const pending = { id: `led_${Date.now()}_${bIdx}_${aIdx}_${Math.random().toString(36).substring(2, 6)}`,
               timestamp: Date.now(), docName: bDocName, docUrl: bDocUrl, row: bTask.row,
               targetCell: bTask.targetCell, targetSheetId: bSheetId, account: bTask.account,
               resolvedAccount: targetAcct, fullContent: bTask.content, contentSummary: bTask.content.substring(0, 45),
               writeSnapshot: bTask.writeSnapshot,
               scheduleId: scheduled ? bTask.id : "",
+              trigger: scheduled ? "定时触发" : "即时同步",
               postUrl: "", mode: "真实发布", submittedWithoutReceipt: true,
-              writeBackOk: false, writeBackError: "已提交但缺少回执，请人工核对，禁止自动重发" };
-            if (!pendingId) await withScheduleMutation(async () => {
+              writeBackOk: false, writeBackError: missingReceiptErr };
+            await withScheduleMutation(async () => {
               const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
-              await chrome.storage.local.set({ publishLedger: [pending, ...publishLedger], __unwrittenReceipts__: [pending, ...__unwrittenReceipts__] });
+              if (!pendingId) {
+                await chrome.storage.local.set({ publishLedger: [pending, ...publishLedger], __unwrittenReceipts__: [pending, ...__unwrittenReceipts__] });
+                return;
+              }
+              const patchPending = (arr) => arr.map((item) => item.id === pendingId
+                ? { ...item, timestamp: Date.now(), writeBackError: missingReceiptErr, submittedWithoutReceipt: true }
+                : item);
+              await chrome.storage.local.set({
+                publishLedger: patchPending(publishLedger),
+                __unwrittenReceipts__: patchPending(__unwrittenReceipts__),
+              });
             });
+            chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
             if (scheduled) {
-              await updateScheduledTask(bTask.id, { status: "done", submittedWithoutReceipt: true, postUrl: "", writeBackOk: false, writeBackError: pending.writeBackError });
+              await updateScheduledTask(bTask.id, { status: "done", submittedWithoutReceipt: true, postUrl: "", writeBackOk: false, writeBackError: missingReceiptErr });
             }
             appendLog(`账号 [${targetAcct || "默认"}] 已随批次提交，但未取到博文回执链接，请人工核对补写，切勿重发`, "error");
             continue;

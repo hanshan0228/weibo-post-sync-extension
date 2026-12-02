@@ -2254,6 +2254,241 @@ test('directWriteCellToDoc 支持多行微博链接写回同一单元格并拆�
   assert.equal(capturedPayload.richString.r[1].hyperlink.url, 'https://weibo.com/222222/B2');
 });
 
+test('directExtractDocTasks 与 parseDingTalkDocumentPayload 兼容表格时间函数与显示值', () => {
+  const rows = [
+    ['时间', '账号', '正文', '微博链接'],
+    ['14:00', '新浪出行', '第2行普通时间', ''],
+    [{ formattedValue: '14:05', formula: '=A2+TIME(0,5,0)', v: '=A2+TIME(0,5,0)' }, '新浪出行', '第3行带显示值的公式', ''],
+    [{ v: '=A3+TIME(0,5,0)' }, '新浪出行', '第4行纯公式链式求值', ''],
+    [{ v: 0.6041666666666666, formula: '=A4+TIME(0,20,0)' }, '新浪出行', '第5行序列号结果', ''],
+    [{ v: '=DATE(2026,11,30)+TIME(15,0,0)' }, '新浪出行', '第6行日期时间函数', ''],
+  ];
+  const sheet = {
+    getSheetId: () => 't1',
+    getIsInitialized: () => true,
+    getRowCount: () => rows.length,
+    getColCount: () => 4,
+    getCellDataAtPosition: (r, col) => rows[r]?.[col] ?? null,
+  };
+  const c = load({
+    window: {
+      SpreadsheetApp: {
+        workbook: { worksheetManager: { sheetList: [sheet] } },
+        e2eTools: {
+          getCellEditValue: (_wb, _r, _col, _sid, cell) => {
+            if (cell == null) return '';
+            if (typeof cell === 'object') return cell.formula || String(cell.v ?? '');
+            return String(cell);
+          },
+        },
+      },
+    },
+  });
+
+  const tencentRes = c.directExtractDocTasks('t1', 'D', '');
+  assert.equal(tencentRes.ok, true, tencentRes.error);
+  assert.deepEqual(
+    [...tencentRes.tasks.map((t) => t.time)],
+    ['14:00', '14:05', '14:10', '14:30', '2026-11-30 15:00']
+  );
+
+  const dingPayload = {
+    data: {
+      documentContent: {
+        checkpoint: {
+          content: JSON.stringify({
+            sheetsMeta: [{ id: 's1', title: '排期表' }],
+            content: {
+              s1: {
+                rows: [
+                  [0, 0, [[0, { value: '时间' }], [1, { value: '账号' }], [2, { value: '正文' }], [3, { value: '微博链接' }]]],
+                  [1, 0, [[0, { value: '10:00' }], [1, { value: '新浪出行' }], [2, { value: '钉钉1' }]]],
+                  [2, 0, [[0, { value: '=A2+TIME(0,5,0)', displayValue: '10:05' }], [1, { value: '新浪出行' }], [2, { value: '钉钉2' }]]],
+                  [3, 0, [[0, { value: '=A3+TIME(0,5,0)' }], [1, { value: '新浪出行' }], [2, { value: '钉钉3' }]]],
+                ],
+              },
+            },
+          }),
+        },
+      },
+    },
+  };
+  const dingRes = c.parseDingTalkDocumentPayload(dingPayload, { teamFilter: '' });
+  assert.equal(dingRes.ok, true, dingRes.error);
+  assert.deepEqual(
+    [...dingRes.tasks.map((t) => t.time)],
+    ['10:00', '10:05', '10:10:00']
+  );
+});
+
+test('directRecoverPublishedWeiboUrl 支持 localStorage 兜底与无年份/换行时间格式', async () => {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const noYearTime = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}\n${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const row = {
+    innerText: `瑞峰财经 目标正文 ${noYearTime}`,
+    innerHTML: '<a href="https://weibo.com/123456/RECOVERED888">查看</a>',
+    closest: () => null,
+    querySelector: (sel) => (sel.includes('a[href') ? { href: 'https://weibo.com/123456/RECOVERED888' } : null),
+    querySelectorAll: () => [{ innerText: '瑞峰财经' }, { innerText: '目标正文' }, { innerText: noYearTime }],
+    getAttribute: () => null,
+  };
+  const c = load({
+    Date,
+    localStorage: {
+      getItem: (key) => key === '__weiboSyncSubmission'
+        ? JSON.stringify({ account: '瑞峰财经', content: '目标正文', submitted: true, startedAt: Date.now() - 5000, previousUrls: [] })
+        : null,
+    },
+    window: {},
+    document: {
+      body: {},
+      querySelectorAll: (sel) => (sel.includes('columnheader') ? [{ innerText: '发布账号' }] : [row]),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const res = await c.directRecoverPublishedWeiboUrl('瑞峰财经', '目标正文');
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/123456/RECOVERED888');
+});
+
+test('directPostToWeiboPlatform 支持多账号分批渲染与带括号重复条目映射，directRecoverPublishedWeiboUrl 支持群发多账号单元格与纯文本链接弹窗', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const checkedState = { '新浪出行': false, '新浪健康派': false };
+  const makeBox = (label) => ({
+    innerText: label,
+    textContent: label,
+    classList: { contains: () => checkedState[label] },
+    getAttribute: () => String(checkedState[label]),
+    closest() { return this; },
+    querySelector: () => ({ checked: checkedState[label] }),
+    scrollIntoView() {},
+    click() { checkedState[label] = !checkedState[label]; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  });
+  const boxes = [makeBox('新浪出行'), makeBox('新浪健康派')];
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '立即发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  let polls = 0;
+  let published = false;
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() { published = true; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const modalBox = {
+    get innerText() {
+      return polls >= 2
+        ? '发布成功\n新浪出行: https://weibo.com/111111/A1\n新浪健康派(主号): https://weibo.com/222222/B2'
+        : '发布成功\n新浪出行: https://weibo.com/111111/A1';
+    },
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => (published ? vis() : { width: 0, height: 0 }),
+    getClientRects: () => (published ? [vis()] : []),
+  };
+  const cPost = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return boxes;
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('.publish_model') && sel.includes('n-dialog') && !sel.includes('item') && !sel.includes('button') && !sel.includes('link')) {
+          if (published) polls++;
+          return published ? [modalBox] : [];
+        }
+        if (sel.includes('.publish_model_item') || sel.includes('.weibo-link-item')) {
+          return published ? [{
+            querySelector: (s) => (s.includes('nickname') ? { innerText: '新浪出行' } : { href: 'https://weibo.com/111111/A1' }),
+          }] : [];
+        }
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const postRes = await cPost.directPostToWeiboPlatform({
+    account: '新浪出行',
+    accounts: ['新浪出行', '新浪健康派'],
+    content: '渐进弹窗正文',
+  }, false);
+  assert.equal(postRes.ok, true, postRes.error);
+  assert.equal(postRes.postUrlsByAccount['新浪出行'], 'https://weibo.com/111111/A1');
+  assert.equal(postRes.postUrlsByAccount['新浪健康派'], 'https://weibo.com/222222/B2');
+
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const timeStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  let dlgOpen = false;
+  const getLinkBtn = { innerText: '获取链接', click() { dlgOpen = true; } };
+  const row = {
+    innerText: `新浪出行、新浪健康派（主号） 渐进弹窗正文 ${timeStr}`,
+    innerHTML: '',
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('button')) return [getLinkBtn];
+      return [{ innerText: '新浪出行、新浪健康派（主号）' }, { innerText: '渐进弹窗正文' }, { innerText: timeStr }];
+    },
+  };
+  const textDialog = {
+    innerText: '新浪出行: https://weibo.com/111111/A1\n新浪健康派(主号): https://weibo.com/222222/B2',
+    querySelectorAll: () => [],
+    querySelector: () => ({ click() { dlgOpen = false; } }),
+  };
+  const cRec = load({
+    Date,
+    window: {
+      __weiboSyncSubmission: {
+        account: '新浪出行',
+        accounts: ['新浪出行', '新浪健康派'],
+        content: '渐进弹窗正文',
+        submitted: true,
+        startedAt: Date.now() - 5000,
+        previousUrls: [],
+      },
+    },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => {
+        if (sel.includes('columnheader')) return [{ innerText: '发布账号' }];
+        if (sel.includes('weibo-links-dialog')) return dlgOpen ? [textDialog] : [];
+        return [row];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const recRes = await cRec.directRecoverPublishedWeiboUrl('新浪健康派', '渐进弹窗正文');
+  assert.equal(recRes.ok, true, recRes.error);
+  assert.equal(recRes.postUrl, 'https://weibo.com/222222/B2');
+  assert.equal(dlgOpen, false);
+});
+
 
 
 

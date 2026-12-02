@@ -544,8 +544,8 @@
             <div class="hs-config-group-title">识图引擎模式</div>
             <div class="hs-field">
               <select id="hsOcrMode" class="ui-select" style="width: 100%;">
+                <option value="local_only" selected>🔒 仅本地离线 OCR（绝对 0 费用，不调用外部 API）</option>
                 <option value="local_first">🏠 本地离线 OCR 优先（PP-OCRv4 免费，未识别完整再走云端）</option>
-                <option value="local_only">🔒 仅本地离线 OCR（绝对 0 费用，不调用外部 API）</option>
                 <option value="cloud_only">☁️ 仅云端视觉大模型</option>
               </select>
             </div>

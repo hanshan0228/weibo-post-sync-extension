@@ -1697,11 +1697,21 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function normalizeTimeText(timeStr) {
-    return String(timeStr || "")
+    let s = String(timeStr || "")
       .replace(/：/g, ":")
       .replace(/(\d{1,2})[点时]半/g, (_, h) => `${h}:30`)
       .replace(/(\d{1,2})[点时](\d{1,2})?分?/g, (_, h, min) => `${h}:${String(min || "00").padStart(2, "0")}`)
       .trim();
+    const to24 = (isPm, h, m, sec) => {
+      let hr = Number(h);
+      if (isPm && hr >= 1 && hr < 12) hr += 12;
+      if (!isPm && hr === 12) hr = 0;
+      return `${String(hr).padStart(2, "0")}:${m}${sec ? `:${sec}` : ""}`;
+    };
+    s = s.replace(/(上午|AM)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/gi, (_, _p, h, m, sec) => to24(false, h, m, sec));
+    s = s.replace(/(下午|晚上|PM)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/gi, (_, _p, h, m, sec) => to24(true, h, m, sec));
+    s = s.replace(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/gi, (_, h, m, sec, p) => to24(p.toUpperCase() === "PM", h, m, sec));
+    return s.trim();
   }
 
   function parseSingleDateTimePart(part, now, rawForError) {
@@ -1751,6 +1761,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function parseTableTime(timeStr) {
     const raw = normalizeTimeText(timeStr);
+    if (raw.startsWith("=")) {
+      throw new Error(`时间公式尚未计算出结果，无法排程: ${raw}`);
+    }
     const now = new Date();
     const nowMs = now.getTime();
     const graceMs = 30 * 60 * 1000;
@@ -2254,8 +2267,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       let countdownHtml = `<span class="sched-countdown" data-fire-at="${Number(t.fireAtTimestamp || 0)}">${formatRemaining(remainingSecs)}</span>`;
 
       if (t.status === "done") {
-        statusClass = t.preparedOnly || t.dryRun !== false ? "pending" : (t.writeBackOk ? "done" : t.writeBackError ? "error" : "done");
-        statusText = t.preparedOnly ? "待人工发送" : t.dryRun !== false ? "演练完成" : (t.writeBackOk ? "已发布" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
+        const pendingReceipt = Boolean(t.submittedWithoutReceipt && !t.postUrl);
+        statusClass = t.preparedOnly || t.dryRun !== false ? "pending" : (t.writeBackOk ? "done" : (pendingReceipt || t.writeBackError) ? "error" : "done");
+        statusText = t.preparedOnly ? "待人工发送" : t.dryRun !== false ? "演练完成" : (t.writeBackOk ? "已发布" : pendingReceipt ? "待核对回执" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
         countdownHtml = "";
       } else if (t.status === "firing") {
         statusClass = "firing";
@@ -2311,7 +2325,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           ` : ""}
           ${t.status === "done" && !t.writeBackOk && t.writeBackError ? `
             <div style="font-size:11px;color:#92400E;background:#FFFBEB;padding:4px 8px;border-radius:4px;border:1px solid #FDE68A;">
-              ⚠ 回写失败原因: ${escapeHtml(t.writeBackError)}
+              ⚠ ${t.submittedWithoutReceipt && !t.postUrl ? "待核对" : "回写失败原因"}: ${escapeHtml(t.writeBackError)}
             </div>
           ` : ""}
 
@@ -5453,7 +5467,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const pill = document.getElementById("hsModelSummaryPill");
     const docText = document.getElementById("hsDocSummaryText");
     if (pill) {
-      const mode = cfg?.ocrMode || "local_first";
+      const mode = cfg?.ocrMode || "local_only";
       if (mode === "local_only") {
         pill.textContent = "🔒 仅本地离线 OCR (0费用)";
       } else if (mode === "local_first") {
@@ -5478,7 +5492,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const el = document.getElementById(id);
       if (el) el.value = val ?? "";
     };
-    setVal("hsOcrMode", cfg.ocrMode || "local_first");
+    setVal("hsOcrMode", cfg.ocrMode || "local_only");
     setVal("hsPrimaryName", cfg.primary?.name || "");
     setVal("hsPrimaryBase", cfg.primary?.apiBase || "");
     setVal("hsPrimaryKey", cfg.primary?.apiKey || "");
@@ -5504,7 +5518,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     return {
       docUrl: getVal("hsDocUrl"),
       sheetId: getVal("hsSheetId"),
-      ocrMode: getVal("hsOcrMode") || "local_first",
+      ocrMode: getVal("hsOcrMode") || "local_only",
       businessDefault: Boolean(document.getElementById("hsBusinessToggle")?.checked),
       primary: {
         name: getVal("hsPrimaryName"),
