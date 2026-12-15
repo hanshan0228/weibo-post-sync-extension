@@ -1208,3 +1208,96 @@ test('话题置顶自动清理仅清除超过1天的已完成任务，保留待�
   );
 });
 
+test('searchProfileTopicsByKeyword 支持主页关键词翻页提取去重话题与直接输入 #话题#', async () => {
+  const h = createTopicHarness({ topicPinConfig: { monitorUid: '2318910945' } });
+  h.run(`
+    fetch = async () => {};
+    weiboFetch = async (url) => {
+      if (url.includes('page=1')) {
+        return {
+          status: 200,
+          json: {
+            data: {
+              list: [
+                { id: '101', mblogid: 'AAA', text_raw: '#梁杰财案15岁嫌犯母亲对记者爆粗口# #今日热点# 正文1' },
+                { id: '102', mblogid: 'BBB', text_raw: '#梁杰财案15岁嫌犯母亲对记者爆粗口# #梁杰财遇害案续审# 正文2' },
+              ],
+            },
+          },
+        };
+      }
+      return { status: 200, json: { data: { list: [] } } };
+    };
+  `);
+
+  const resMatched = await h.run(`searchProfileTopicsByKeyword({ keyword: '梁杰财', onlyKeywordMatched: true })`);
+  assert.equal(resMatched.ok, true);
+  assert.equal(resMatched.postCount, 2);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(resMatched.topics.map((t) => [t.hashtag, t.count]))),
+    [['梁杰财案15岁嫌犯母亲对记者爆粗口', 2], ['梁杰财遇害案续审', 1]]
+  );
+  assert.equal(resMatched.allTopics.length, 3);
+
+  // 直接输入 #话题# 无需走主页搜索
+  const resDirect = await h.run(`searchProfileTopicsByKeyword({ keyword: '#话题A# #话题B#' })`);
+  assert.equal(resDirect.directMode, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(resDirect.topics.map((t) => t.hashtag))), ['话题A', '话题B']);
+});
+
+test('handleManualQuitHost 批量退出主持人保留全部选中话题并区分已退出/非本账号跳过/失败', async () => {
+  const h = createTopicHarness({ topicPinConfig: { hostAccountName: '新浪热点' } });
+  h.run(`
+    sleepMs = async () => {};
+    quitHostForTopicSmart = async (_resolveTabId, hashtag) => {
+      if (hashtag === '梁杰财话题1' || hashtag === '梁杰财话题2') {
+        return { status: 'quit_done', reason: '已退出主持人（复核确认）' };
+      }
+      if (hashtag === '梁杰财话题3') {
+        return { status: 'not_host', reason: '当前为其他主持人' };
+      }
+      return { status: 'failed', reason: '未找到「退出认领」按钮' };
+    };
+  `);
+
+  const task = await h.run(`handleManualQuitHost({
+    keyword: '梁杰财',
+    topics: ['#梁杰财话题1#', '梁杰财话题2', '梁杰财话题3', '梁杰财话题4'],
+  })`);
+  assert.equal(task.mode, 'manual_quit_host');
+  assert.equal(task.topics.length, 4);
+
+  await new Promise((r) => setTimeout(r, 30));
+  const saved = h.data.topicPinTasks.find((t) => t.id === task.id);
+  assert.equal(saved.status, 'error');
+  assert.deepEqual(
+    saved.topics.map((t) => [t.hashtag, t.status]),
+    [
+      ['梁杰财话题1', 'quit_done'],
+      ['梁杰财话题2', 'quit_done'],
+      ['梁杰财话题3', 'quit_skipped'],
+      ['梁杰财话题4', 'error'],
+    ]
+  );
+});
+
+test('quitHostForTopicViaHttp 正确调用 s.weibo.com/ajax/claim/admin 并识别 code=100000 退出成功', async () => {
+  const h = createTopicHarness({ topicPinConfig: { monitorUid: '2318910945' } });
+  h.run(`
+    globalThis.__quitReq = null;
+    weiboFetch = async (url, opts) => {
+      globalThis.__quitReq = { url, method: opts.method, body: opts.body };
+      return { status: 200, json: { code: '100000', msg: 'success', data: {} } };
+    };
+  `);
+  const res = await h.run(`quitHostForTopicViaHttp('1022:231522abc', '2318910945')`);
+  assert.equal(res.status, 'quit_done');
+  const req = JSON.parse(JSON.stringify(h.run('globalThis.__quitReq')));
+  assert.equal(req.url, 'https://s.weibo.com/ajax/claim/admin');
+  assert.equal(req.method, 'POST');
+  assert.ok(req.body.includes('uid=2318910945'));
+  assert.ok(req.body.includes('type=3'));
+  assert.ok(req.body.includes('a=operate'));
+  assert.ok(req.body.includes('object_id=1022%3A231522abc'));
+});
+

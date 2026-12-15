@@ -12218,6 +12218,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === "SEARCH_PROFILE_TOPICS") {
+    searchProfileTopicsByKeyword(request.payload || request)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "MANUAL_QUIT_HOST") {
+    handleManualQuitHost(request.payload || request)
+      .then((task) => sendResponse({ ok: true, task }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
   if (request.action === "RETRY_TOPIC_PIN_TASK") {
     (async () => {
       const cfg = await getTopicPinConfig();

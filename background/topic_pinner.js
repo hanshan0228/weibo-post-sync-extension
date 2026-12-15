@@ -2930,6 +2930,27 @@ async function processSingleTopicPinTask(task, cfg, tabOrGetter) {
     let lastApplyFailure = "";
     let cachedInspected = null;
 
+    // 批量退出主持人模式：按话题逐个检测权限 -> 进入管理员管理页点「退出认领」 -> 复核确认
+    if (task.mode === "manual_quit_host") {
+      topicPinLog(`#${hashtag}# 正在执行退出主持人...`);
+      const quitRes = await quitHostForTopicSmart(resolveTabId, hashtag, cfg);
+      if (quitRes.status === "login_required") {
+        throw new Error("微博登录态失效，请先登录 weibo.com");
+      }
+      if (quitRes.status === "quit_done") {
+        topicPinLog(`#${hashtag}# ${quitRes.reason || "已退出主持人"}`, "success");
+        updatedTopics.push({ ...topicItem, status: "quit_done", note: quitRes.reason || "已退出主持人" });
+      } else if (quitRes.status === "not_host") {
+        topicPinLog(`#${hashtag}# ${quitRes.reason || "非本账号主持，已跳过"}`, "info");
+        updatedTopics.push({ ...topicItem, status: "quit_skipped", note: quitRes.reason || "非本账号主持" });
+      } else {
+        topicPinLog(`#${hashtag}# 退出主持人失败: ${quitRes.reason || "未知原因"}`, "error");
+        updatedTopics.push({ ...topicItem, status: "error", note: quitRes.reason || "退出主持人失败" });
+      }
+      await sleepMs(400);
+      continue;
+    }
+
     // 手动申请主持人模式（pending 阶段）：优先后台静默 HTTP 申请，仅必要时兜底开标签
     if (task.mode === "manual_apply" && topicItem.status === "pending" && !topicItem.submissionUnknown) {
       attemptedApplyThisRound = true;
@@ -3242,8 +3263,9 @@ async function processTopicPinQueue() {
 
 async function enqueueTopicPinTask({ mode, postUrl, text = "", hashtags = [], isVote = false, fastMode = false, autoPin = true, monitorPostId = "" }) {
   const cfg = await getTopicPinConfig();
-  const filtered = filterPostForTopicPin({ text, hashtags, isVote }, cfg);
-  if (!filtered.shouldProcess && mode !== "manual_apply") {
+  const skipFilter = mode === "manual_apply" || mode === "manual_quit_host";
+  const filtered = skipFilter ? { shouldProcess: true, topics: [] } : filterPostForTopicPin({ text, hashtags, isVote }, cfg);
+  if (!filtered.shouldProcess && !skipFilter) {
     const skippedTask = {
       id: `tpin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       mode,
@@ -3263,7 +3285,10 @@ async function enqueueTopicPinTask({ mode, postUrl, text = "", hashtags = [], is
     return skippedTask;
   }
 
-  const topicsList = filtered.topics.length > 0 ? filtered.topics : hashtags.map(normalizeWeiboTopic).filter(Boolean);
+  const rawTopics = (!skipFilter && filtered.topics.length > 0)
+    ? filtered.topics
+    : hashtags.map(normalizeWeiboTopic).filter(Boolean);
+  const topicsList = Array.from(new Set(rawTopics));
   const newTask = {
     id: `tpin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     mode,
@@ -3412,6 +3437,486 @@ async function handleManualApplyHost({ input, fastMode = false, autoPin = false 
     isVote: post.isVote,
     fastMode,
     autoPin,
+  });
+}
+
+async function searchProfileTopicsViaHttp(uid, keyword, maxPages = 8) {
+  const cleanUid = String(uid || "").trim();
+  const cleanKw = String(keyword || "").trim();
+  if (!cleanUid) return { ok: false, error: "未配置监控 UID，请先在上方填写监控微博 UID" };
+  if (!cleanKw) return { ok: false, error: "请输入搜索关键词" };
+
+  const seenPostIds = new Set();
+  const posts = [];
+  const pagesLimit = Math.max(1, Math.min(20, Number(maxPages) || 8));
+
+  for (let page = 1; page <= pagesLimit; page++) {
+    const url = `https://weibo.com/ajax/statuses/searchProfile?uid=${encodeURIComponent(cleanUid)}&page=${page}&q=${encodeURIComponent(cleanKw)}`;
+    const res = await weiboFetch(url);
+    if (res.loginRequired) {
+      return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
+    }
+    if (res.visitorChallenge) {
+      return { ok: false, needTabFallback: true, error: "触发微博访客校验" };
+    }
+    if (res.networkError) {
+      if (posts.length > 0) break;
+      return { ok: false, error: res.error || "网络请求失败" };
+    }
+    if (!res.json && res.status === 200) {
+      return { ok: false, needTabFallback: true, error: "主页搜索接口返回非JSON" };
+    }
+    const list = Array.isArray(res.json?.data?.list) ? res.json.data.list : [];
+    if (list.length === 0) break;
+
+    let addedThisPage = 0;
+    for (const item of list) {
+      const id = String(item?.id || item?.idstr || "").trim();
+      if (!id || seenPostIds.has(id)) continue;
+      seenPostIds.add(id);
+      const norm = normalizeWeiboPostItem(item, cleanUid);
+      if (norm?.post) {
+        posts.push(norm.post);
+        addedThisPage += 1;
+      }
+    }
+    if (addedThisPage === 0) break;
+    if (page < pagesLimit) await sleepMs(220);
+  }
+
+  return { ok: true, uid: cleanUid, keyword: cleanKw, posts };
+}
+
+async function searchProfileTopicsByKeyword({ keyword, uid = "", onlyKeywordMatched = true, maxPages = 8 } = {}) {
+  const cfg = await getTopicPinConfig();
+  const rawInput = String(keyword || "").trim();
+  if (!rawInput) throw new Error("请输入搜索关键词或 #话题#");
+
+  // 支持直接输入一个或多个 #话题#（无需走主页搜索）
+  const directTags = extractHashtagsFromText(rawInput);
+  if (directTags.length > 0 && /^[\s#＃,，、;；]+$/.test(rawInput.replace(/#[^#\n]{1,50}#/g, ""))) {
+    return {
+      ok: true,
+      uid: String(uid || cfg.monitorUid || "").trim(),
+      keyword: rawInput,
+      postCount: 0,
+      directMode: true,
+      topics: directTags.map((h) => ({ hashtag: h, count: 1, matchedKeyword: true, samplePostUrl: "" })),
+    };
+  }
+
+  const targetUid = String(uid || cfg.monitorUid || "").trim();
+  if (!targetUid) throw new Error("未配置监控微博 UID，请先在上方填写并保存 UID");
+
+  let searchRes = typeof fetch === "function"
+    ? await searchProfileTopicsViaHttp(targetUid, rawInput, maxPages)
+    : null;
+
+  if (!searchRes || searchRes.needTabFallback) {
+    searchRes = await withTopicPinBrowserLock(async () => {
+      const workerTab = await ensureTopicPinWorkerTab("https://weibo.com/");
+      await navigateTabAndWait(workerTab.id, `https://weibo.com/u/${targetUid}`, 20000);
+      await sleepMs(600);
+      return runInMainWorld(workerTab.id, async (u, kw, limit) => {
+        const isLoginUrl = (s) => /passport\.weibo\.com|newlogin|login\.sina\.com|retcode=6102/i.test(String(s || ""));
+        if (isLoginUrl(location.href)) {
+          return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
+        }
+        const xsrfEntry = document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "";
+        const xsrf = xsrfEntry ? xsrfEntry.slice("XSRF-TOKEN=".length) : "";
+        const headers = { Accept: "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest" };
+        if (xsrf) {
+          try { headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf); } catch { headers["X-XSRF-TOKEN"] = xsrf; }
+        }
+        const seen = new Set();
+        const posts = [];
+        const pagesLimit = Math.max(1, Math.min(20, Number(limit) || 8));
+        for (let page = 1; page <= pagesLimit; page++) {
+          const r = await fetch(`https://weibo.com/ajax/statuses/searchProfile?uid=${encodeURIComponent(u)}&page=${page}&q=${encodeURIComponent(kw)}`, {
+            credentials: "include",
+            headers,
+          });
+          if (isLoginUrl(r.url)) return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
+          let json = null;
+          try { json = await r.json(); } catch {}
+          if (json?.ok === -100) return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
+          const list = Array.isArray(json?.data?.list) ? json.data.list : [];
+          if (!list.length) break;
+          let added = 0;
+          for (const item of list) {
+            const id = String(item?.id || item?.idstr || "").trim();
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            const mblogid = String(item?.mblogid || "").trim();
+            const text = String(item?.text_raw || item?.text || "").replace(/<[^>]+>/g, "");
+            posts.push({
+              id,
+              url: mblogid ? `https://weibo.com/${u}/${mblogid}` : `https://weibo.com/detail/${id}`,
+              text,
+            });
+            added += 1;
+          }
+          if (added === 0) break;
+          await new Promise((done) => setTimeout(done, 220));
+        }
+        return { ok: true, uid: u, keyword: kw, posts };
+      }, [targetUid, rawInput, maxPages]);
+    });
+  }
+
+  if (!searchRes?.ok) {
+    throw new Error(searchRes?.error || "主页关键词搜索失败");
+  }
+
+  const kwLower = rawInput.toLowerCase();
+  const topicMap = new Map();
+  for (const post of searchRes.posts || []) {
+    const tags = extractHashtagsFromText(post.text || "");
+    for (const tag of tags) {
+      const matchedKeyword = tag.toLowerCase().includes(kwLower);
+      const existing = topicMap.get(tag);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        topicMap.set(tag, {
+          hashtag: tag,
+          count: 1,
+          matchedKeyword,
+          samplePostUrl: post.url || "",
+        });
+      }
+    }
+  }
+
+  const allTopics = Array.from(topicMap.values()).sort((a, b) => {
+    if (a.matchedKeyword !== b.matchedKeyword) return a.matchedKeyword ? -1 : 1;
+    return b.count - a.count;
+  });
+  const topics = onlyKeywordMatched ? allTopics.filter((t) => t.matchedKeyword) : allTopics;
+
+  topicPinLog(`主页搜索「${rawInput}」(UID ${targetUid})：命中 ${searchRes.posts.length} 条微博，提取 ${allTopics.length} 个话题（含关键词 ${allTopics.filter((t) => t.matchedKeyword).length} 个）`, "info");
+  return {
+    ok: true,
+    uid: targetUid,
+    keyword: rawInput,
+    postCount: searchRes.posts.length,
+    totalTopicCount: allTopics.length,
+    topics,
+    allTopics,
+  };
+}
+
+async function quitHostForTopicViaHttp(objectId, uid = "") {
+  const cleanOid = String(objectId || "").trim();
+  const cleanUid = String(uid || "").trim();
+  if (!cleanOid || !cleanUid) return { status: "fallback_needed", reason: "缺少 object_id 或 uid" };
+
+  const body = `uid=${encodeURIComponent(cleanUid)}&type=3&a=operate&object_id=${encodeURIComponent(cleanOid)}`;
+
+  const res = await weiboFetch("https://s.weibo.com/ajax/claim/admin", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest",
+      Referer: `https://s.weibo.com/claim/admin?object_id=${encodeURIComponent(cleanOid)}`,
+    },
+    body,
+  });
+
+  if (res.loginRequired) {
+    return { status: "login_required", reason: "微博登录态失效" };
+  }
+  if (res.visitorChallenge || (!res.json && res.status === 200)) {
+    return { status: "fallback_needed", reason: "触发访客校验或非 JSON 响应" };
+  }
+  if (res.networkError) {
+    return { status: "fallback_needed", reason: res.error || "网络请求失败" };
+  }
+
+  const j = res.json;
+  if (j && typeof j === "object") {
+    const code = String(j.code ?? "");
+    const msg = String(j.msg || j.message || "").trim();
+    if (code === "100000" || j.ok === 1 || j.ok === true || /^success$/i.test(msg) || /成功/.test(msg)) {
+      return { status: "quit_done", reason: "已退出主持人（接口确认）" };
+    }
+    if (/无权限|不是主持人|非主持人|不存在/.test(msg)) {
+      return { status: "not_host", reason: msg || "当前账号不是主持人或已退出" };
+    }
+    return { status: "fallback_needed", reason: msg || `code=${code}` };
+  }
+  return { status: "fallback_needed", reason: `HTTP ${res.status || 0}` };
+}
+
+async function quitHostForTopicInTab(tabId, hashtag, objectId, manageHref = "", hostAccountName = "新浪热点", overrideAdminUrl = "") {
+  const adminUrl = overrideAdminUrl || `https://s.weibo.com/claim/admin?object_id=${encodeURIComponent(objectId)}`;
+  await navigateTabAndWait(tabId, adminUrl, 20000);
+  await sleepMs(800);
+
+  let pageRes = await runInMainWorld(tabId, async (hostName) => {
+    const isLogin = /passport\.weibo\.com|newlogin|login\.sina\.com|retcode=6102/i.test(location.href);
+    if (isLogin) return { status: "login_required", reason: "微博登录态失效" };
+
+    const norm = (s) => String(s || "").replace(/\s+/g, "").trim();
+    const isVisible = (el) => {
+      if (!el) return false;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const findQuitBtn = () => {
+      const exactOpt = Array.from(document.querySelectorAll('button[node-type="adminopt"], [node-type="adminopt"]'))
+        .filter((el) => isVisible(el) && /退出认领|退出主持|取消认领/.test(norm(el.innerText || el.textContent)));
+      if (exactOpt.length === 1) return exactOpt[0];
+      const candidates = exactOpt.length > 0
+        ? exactOpt
+        : Array.from(document.querySelectorAll("button, a, input[type='button'], span, div"))
+            .filter((el) => {
+              if (!isVisible(el)) return false;
+              const txt = norm(el.innerText || el.textContent || el.value);
+              if (!txt || txt.length > 12) return false;
+              if (!/^(?:退出认领|退出主持|取消认领|退出主持人)$/.test(txt)) return false;
+              return el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT" || el.children.length === 0;
+            });
+      if (candidates.length === 0) return null;
+      const pickClickable = (el) => el.closest?.("button, a") || el;
+      if (candidates.length === 1) return pickClickable(candidates[0]);
+      const hostClean = norm(hostName);
+      if (hostClean) {
+        const matched = candidates.find((el) => {
+          let p = el.parentElement;
+          for (let d = 0; d < 6 && p; d++, p = p.parentElement) {
+            const ptxt = norm(p.innerText || "");
+            if (ptxt.includes(hostClean)) return true;
+          }
+          return false;
+        });
+        if (matched) return pickClickable(matched);
+      }
+      return pickClickable(candidates[0]);
+    };
+
+    const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    let quitBtn = findQuitBtn();
+    for (let i = 0; i < 8 && !quitBtn; i++) {
+      await waitMs(350);
+      quitBtn = findQuitBtn();
+    }
+    if (!quitBtn) {
+      const bodyTxt = norm(document.body?.innerText || "").slice(0, 180);
+      if (/没有权限|暂无权限|无权限|非主持人|不是主持人/.test(bodyTxt)) {
+        return { status: "not_host", reason: "无管理权限或已退出主持人" };
+      }
+      return {
+        status: "no_button",
+        reason: `未找到「退出认领」按钮 (页: ${location.href.slice(0, 60)} | ${bodyTxt.slice(0, 60) || "空页"})`,
+        url: location.href,
+        snippet: bodyTxt,
+      };
+    }
+
+    // 监听页面内退出认领接口响应，并自动接管原生 confirm/alert 防止后台挂起
+    const netLogs = [];
+    const alerts = [];
+    const origFetch = window.fetch;
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    const origConfirm = window.confirm;
+    const origAlert = window.alert;
+    let nativeConfirmed = false;
+    try {
+      window.confirm = (msg) => {
+        nativeConfirmed = true;
+        alerts.push(String(msg || ""));
+        return true;
+      };
+      window.alert = (msg) => {
+        alerts.push(String(msg || ""));
+      };
+      window.fetch = async function (...args) {
+        const url = String(args[0]?.url || args[0] || "");
+        const resp = await origFetch.apply(this, args);
+        try {
+          const clone = resp.clone();
+          const txt = await clone.text();
+          let json = null;
+          try { json = JSON.parse(txt); } catch {}
+          netLogs.push({ url, status: resp.status, json, text: txt.slice(0, 200) });
+        } catch {}
+        return resp;
+      };
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        this.__quitUrl = String(url || "");
+        return origOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function (...args) {
+        this.addEventListener("load", () => {
+          try {
+            const txt = String(this.responseText || "");
+            let json = null;
+            try { json = JSON.parse(txt); } catch {}
+            netLogs.push({ url: this.__quitUrl || "", status: this.status, json, text: txt.slice(0, 200) });
+          } catch {}
+        });
+        return origSend.apply(this, args);
+      };
+    } catch {}
+
+    try {
+      quitBtn.scrollIntoView?.({ block: "center" });
+      quitBtn.click();
+
+      // 等待二次确认弹窗（实测为 <li class="s-color-a" node-type="sure-confirm">退出认领</li>）并点击确认
+      let confirmed = nativeConfirmed;
+      for (let i = 0; i < 12; i++) {
+        await waitMs(250);
+        if (nativeConfirmed) confirmed = true;
+        const sureConfirmEl = document.querySelector('[node-type="sure-confirm"]');
+        if (sureConfirmEl && isVisible(sureConfirmEl)) {
+          sureConfirmEl.click();
+          confirmed = true;
+          break;
+        }
+        const confirmBtn = Array.from(document.querySelectorAll("li, button, a, input[type='button'], span, div"))
+          .find((el) => {
+            if (!isVisible(el) || el === quitBtn || quitBtn.contains?.(el) || el.contains?.(quitBtn)) return false;
+            const txt = norm(el.innerText || el.textContent || el.value);
+            if (!txt || txt.length > 8) return false;
+            if (!/^(?:退出认领|确定|确认|确认退出|退出|好|是的|知道了)$/.test(txt)) return false;
+            return el.tagName === "LI" || el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT" || el.children.length === 0;
+          });
+        if (confirmBtn) {
+          (confirmBtn.closest?.("button, a, li") || confirmBtn).click();
+          confirmed = true;
+          break;
+        }
+        if (!findQuitBtn()) break;
+      }
+
+      await waitMs(1200);
+      const stillHasBtn = Boolean(findQuitBtn());
+      const bodyTxt = norm(document.body?.innerText || "").slice(0, 300);
+      const successNet = netLogs.find((n) => {
+        const j = n.json;
+        if (!j || typeof j !== "object") return false;
+        return j.ok === 1 || j.ok === true || String(j.code) === "100000" || /^success$/i.test(String(j.msg || j.message || "")) || /成功/.test(String(j.msg || j.message || ""));
+      });
+      const errorNet = netLogs.find((n) => {
+        const j = n.json;
+        if (!j || typeof j !== "object") return false;
+        return j.ok === 0 || (j.code && String(j.code) !== "100000" && String(j.code) !== "200");
+      });
+
+      if (successNet || !stillHasBtn || /退出成功|已退出|取消成功/.test(bodyTxt) || alerts.some((a) => /成功/.test(a))) {
+        return { status: "clicked_ok", confirmed, stillHasBtn, netLogs: netLogs.slice(-3) };
+      }
+      if (errorNet) {
+        return { status: "failed", reason: String(errorNet.json?.msg || errorNet.json?.message || "接口返回退出失败") };
+      }
+      return { status: "clicked_uncertain", confirmed, stillHasBtn, bodyTxt, alerts };
+    } finally {
+      try {
+        window.fetch = origFetch;
+        XMLHttpRequest.prototype.open = origOpen;
+        XMLHttpRequest.prototype.send = origSend;
+        window.confirm = origConfirm;
+        window.alert = origAlert;
+      } catch {}
+    }
+  }, [hostAccountName]);
+
+  // 兜底：若直接进 s.weibo.com/claim/admin 未找到按钮且有 manageHref，从管理页直接点击「管理员管理」触发真实 JS 跳转
+  if (pageRes?.status === "no_button" && manageHref && !overrideAdminUrl) {
+    await navigateTabAndWait(tabId, manageHref, 20000);
+    await sleepMs(700);
+    const navRes = await runInMainWorld(tabId, () => {
+      const target = Array.from(document.querySelectorAll("a, li, div, span"))
+        .find((el) => /^管理员管理$/.test(String(el.innerText || "").replace(/\s+/g, "").trim()));
+      const clickable = target?.closest?.("a, li") || target;
+      if (!clickable) return { clicked: false, href: "" };
+      const href = clickable.tagName === "A" && clickable.href && !/^javascript:/i.test(clickable.href) ? clickable.href : "";
+      if (!href) clickable.click();
+      return { clicked: true, href };
+    });
+    if (navRes?.href) {
+      return quitHostForTopicInTab(tabId, hashtag, objectId, "", hostAccountName, navRes.href);
+    }
+    if (navRes?.clicked) {
+      await sleepMs(1800);
+      const jumpedTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (jumpedTab?.url && /claim\/admin/i.test(jumpedTab.url)) {
+        return quitHostForTopicInTab(tabId, hashtag, objectId, "", hostAccountName, jumpedTab.url);
+      }
+    }
+  }
+
+  return pageRes || { status: "failed", reason: "退出主持人脚本无返回" };
+}
+
+async function quitHostForTopicSmart(resolveTabId, hashtag, cfg) {
+  const inspected = await inspectTopicSmart(resolveTabId, hashtag, cfg.hostAccountName);
+  if (inspected?.loginRequired) {
+    return { status: "login_required", reason: "微博登录态失效" };
+  }
+  if (!inspected?.manageHref) {
+    return { status: "not_host", reason: inspected?.hasOtherHost ? "当前为其他主持人" : "当前账号不是主持人或已退出" };
+  }
+  const ids = extractObjectIdAndQuery(inspected.manageHref, hashtag);
+  if (!ids?.oid) {
+    return { status: "failed", reason: "无法从话题管理链接解析 object_id" };
+  }
+
+  // Tier 1：0 标签页直调 POST https://s.weibo.com/ajax/claim/admin（极速静默）
+  if (typeof fetch === "function" && cfg.monitorUid) {
+    const httpRes = await quitHostForTopicViaHttp(ids.oid, cfg.monitorUid);
+    if (httpRes && httpRes.status !== "fallback_needed") {
+      return httpRes;
+    }
+  }
+
+  // Tier 2：兜底走 s.weibo.com/claim/admin 页面点击「退出认领」+「sure-confirm」
+  const tabId = await resolveTabId("https://s.weibo.com/");
+  const quitRes = await quitHostForTopicInTab(tabId, hashtag, ids.oid, inspected.manageHref, cfg.hostAccountName);
+  if (quitRes.status === "login_required") return quitRes;
+  if (quitRes.status === "not_host") return quitRes;
+  if (quitRes.status === "failed" || quitRes.status === "no_button") {
+    return { status: "failed", reason: quitRes.reason || "未找到退出认领入口" };
+  }
+
+  if (quitRes.status === "clicked_ok") {
+    return { status: "quit_done", reason: "已退出主持人（页面接口确认）" };
+  }
+
+  // 未捕获接口时再回话题页复核管理入口是否消失
+  await sleepMs(600);
+  const recheck = await inspectTopicSmart(resolveTabId, hashtag, cfg.hostAccountName).catch(() => null);
+  if (recheck && !recheck.loginRequired && !recheck.manageHref) {
+    return { status: "quit_done", reason: "已退出主持人（复核确认）" };
+  }
+  return { status: "failed", reason: "点击退出认领后未确认成功，请重试或手动核对" };
+}
+
+async function handleManualQuitHost({ topics = [], keyword = "" } = {}) {
+  const cleanTopics = Array.from(
+    new Set(
+      (Array.isArray(topics) ? topics : [])
+        .map((t) => normalizeWeiboTopic(typeof t === "string" ? t : t?.hashtag))
+        .filter(Boolean)
+    )
+  );
+  if (cleanTopics.length === 0) {
+    throw new Error("请先勾选至少一个要退出主持人的话题");
+  }
+  const kwLabel = String(keyword || "").trim();
+  topicPinLog(`已加入批量退出主持人队列：共 ${cleanTopics.length} 个话题${kwLabel ? `（关键词: ${kwLabel}）` : ""}`, "info");
+  return enqueueTopicPinTask({
+    mode: "manual_quit_host",
+    postUrl: "",
+    text: kwLabel ? `关键词「${kwLabel}」批量退出主持人 (${cleanTopics.length}个话题)` : `批量退出主持人 (${cleanTopics.length}个话题)`,
+    hashtags: cleanTopics,
+    autoPin: false,
   });
 }
 

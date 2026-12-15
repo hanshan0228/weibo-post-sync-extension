@@ -6628,6 +6628,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       auto_monitor: "主页巡检",
       manual_pin: "手动置顶",
       manual_apply: "手动申请",
+      manual_quit_host: "退出主持人",
     };
 
     container.innerHTML = filtered.map((task) => {
@@ -6635,7 +6636,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const modeLabel = modeLabelMap[task.mode] || task.mode;
       const topicsHtml = (task.topics || []).map((tp) => {
         const tpStatus = tp.status;
-        const tpCls = tpStatus === "pinned" || tpStatus === "applied_done"
+        const tpCls = tpStatus === "pinned" || tpStatus === "applied_done" || tpStatus === "quit_done" || tpStatus === "quit_skipped"
           ? "done"
           : tpStatus === "error" || tpStatus === "timeout"
             ? "error"
@@ -6939,6 +6940,178 @@ document.addEventListener("DOMContentLoaded", async () => {
       submitManualApplyHost();
     }
   });
+
+  // ── 按关键词搜索主页话题并批量退出主持人 ──
+  let quitHostSearchInFlight = false;
+  let quitHostSubmitInFlight = false;
+  let quitHostLastSearchResult = null;
+  let quitHostSelectedSet = new Set();
+
+  function getDisplayedQuitHostTopics() {
+    if (!quitHostLastSearchResult) return [];
+    const onlyMatched = Boolean(document.getElementById("quitHostOnlyMatched")?.checked);
+    const all = Array.isArray(quitHostLastSearchResult.allTopics)
+      ? quitHostLastSearchResult.allTopics
+      : (Array.isArray(quitHostLastSearchResult.topics) ? quitHostLastSearchResult.topics : []);
+    return onlyMatched ? all.filter((t) => t.matchedKeyword) : all;
+  }
+
+  function renderQuitHostTopicList() {
+    const box = document.getElementById("quitHostResultBox");
+    const listEl = document.getElementById("quitHostTopicList");
+    const summaryEl = document.getElementById("quitHostSummaryText");
+    const submitBtn = document.getElementById("btnQuitHostSubmit");
+    if (!box || !listEl || !summaryEl) return;
+
+    if (!quitHostLastSearchResult) {
+      box.style.display = "none";
+      return;
+    }
+
+    const displayed = getDisplayedQuitHostTopics();
+    const selectedCount = displayed.filter((t) => quitHostSelectedSet.has(t.hashtag)).length;
+    box.style.display = "block";
+    if (quitHostLastSearchResult.directMode) {
+      summaryEl.textContent = `已识别 ${displayed.length} 个话题（已选 ${selectedCount}）`;
+    } else {
+      summaryEl.textContent = `UID ${quitHostLastSearchResult.uid} 命中 ${quitHostLastSearchResult.postCount || 0} 条微博，显示 ${displayed.length} 个话题（已选 ${selectedCount}）`;
+    }
+    if (submitBtn) {
+      submitBtn.textContent = `🚪 批量退出主持人 (${selectedCount})`;
+      submitBtn.disabled = selectedCount === 0 || quitHostSubmitInFlight;
+    }
+
+    if (displayed.length === 0) {
+      listEl.innerHTML = `<div class="empty-placeholder" style="padding:8px 0;">未匹配到相关 #话题#（可取消勾选“仅筛选含关键词的话题”查看全部关联话题）</div>`;
+      return;
+    }
+
+    listEl.innerHTML = displayed.map((item) => {
+      const checked = quitHostSelectedSet.has(item.hashtag) ? "checked" : "";
+      const tagBadge = item.matchedKeyword ? "" : `<span style="font-size:10px; color:var(--text-muted); margin-left:4px;">关联话题</span>`;
+      return `
+        <label style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 6px; border-radius:6px; background:var(--surface-card); border:1px solid var(--border-subtle); font-size:12px; cursor:pointer;">
+          <span style="display:flex; align-items:center; gap:6px; min-width:0; flex:1;">
+            <input type="checkbox" class="quit-host-topic-cb" data-hashtag="${escapeHtml(item.hashtag)}" ${checked}>
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="#${escapeHtml(item.hashtag)}#">#${escapeHtml(item.hashtag)}#${tagBadge}</span>
+          </span>
+          <span style="font-size:11px; color:var(--text-muted); white-space:nowrap;">${item.count || 1} 条</span>
+        </label>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".quit-host-topic-cb").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const tag = cb.dataset.hashtag || "";
+        if (!tag) return;
+        if (cb.checked) quitHostSelectedSet.add(tag);
+        else quitHostSelectedSet.delete(tag);
+        renderQuitHostTopicList();
+      });
+    });
+  }
+
+  async function searchQuitHostTopics() {
+    if (quitHostSearchInFlight) return;
+    const inp = document.getElementById("quitHostKeywordInput");
+    const keyword = inp?.value.trim() || "";
+    if (!keyword) {
+      appendLog("[话题置顶] 请输入要搜索的关键词（如 梁杰财）或 #话题#", "warn");
+      return;
+    }
+    const uid = document.getElementById("topicMonitorUidInput")?.value.trim() || cachedTopicPinConfig?.monitorUid || "";
+    const onlyKeywordMatched = Boolean(document.getElementById("quitHostOnlyMatched")?.checked);
+    const btn = document.getElementById("btnSearchQuitTopics");
+    quitHostSearchInFlight = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "🔍 搜索中...";
+    }
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "SEARCH_PROFILE_TOPICS",
+        payload: { keyword, uid, onlyKeywordMatched },
+      });
+      if (resp?.ok) {
+        quitHostLastSearchResult = resp;
+        const displayed = getDisplayedQuitHostTopics();
+        quitHostSelectedSet = new Set(displayed.map((t) => t.hashtag));
+        renderQuitHostTopicList();
+        appendLog(`[话题置顶] 主页搜索「${keyword}」完成，找到 ${displayed.length} 个候选话题`, "success");
+      } else {
+        appendLog(`[话题置顶] 搜索主页话题失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[话题置顶] 搜索主页话题通信失败: ${err?.message || err}`, "error");
+    } finally {
+      quitHostSearchInFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "🔍 搜索话题";
+      }
+    }
+  }
+
+  async function submitBatchQuitHost() {
+    if (quitHostSubmitInFlight) return;
+    const displayed = getDisplayedQuitHostTopics();
+    const selectedTopics = displayed.filter((t) => quitHostSelectedSet.has(t.hashtag)).map((t) => t.hashtag);
+    if (selectedTopics.length === 0) {
+      appendLog("[话题置顶] 请先勾选至少一个要退出主持人的话题", "warn");
+      return;
+    }
+    const preview = selectedTopics.slice(0, 6).map((t) => `#${t}#`).join("、") + (selectedTopics.length > 6 ? ` 等 ${selectedTopics.length} 个` : "");
+    if (!confirm(`确定要批量退出以下 ${selectedTopics.length} 个话题的主持人吗？\n\n${preview}\n\n退出认领后如需恢复须重新申请。`)) {
+      return;
+    }
+    const btn = document.getElementById("btnQuitHostSubmit");
+    quitHostSubmitInFlight = true;
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "MANUAL_QUIT_HOST",
+        payload: {
+          topics: selectedTopics,
+          keyword: quitHostLastSearchResult?.keyword || document.getElementById("quitHostKeywordInput")?.value.trim() || "",
+        },
+      });
+      if (resp?.ok) {
+        appendLog(`[话题置顶] 已提交 ${selectedTopics.length} 个话题的批量退出主持人队列`, "success");
+        refreshTopicPinState();
+      } else {
+        appendLog(`[话题置顶] 提交批量退出失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[话题置顶] 提交批量退出通信失败: ${err?.message || err}`, "error");
+    } finally {
+      quitHostSubmitInFlight = false;
+      renderQuitHostTopicList();
+    }
+  }
+
+  document.getElementById("btnSearchQuitTopics")?.addEventListener("click", searchQuitHostTopics);
+  document.getElementById("quitHostKeywordInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      searchQuitHostTopics();
+    }
+  });
+  document.getElementById("quitHostOnlyMatched")?.addEventListener("change", () => {
+    const displayed = getDisplayedQuitHostTopics();
+    quitHostSelectedSet = new Set(displayed.map((t) => t.hashtag));
+    renderQuitHostTopicList();
+  });
+  document.getElementById("btnQuitHostToggleAll")?.addEventListener("click", () => {
+    const displayed = getDisplayedQuitHostTopics();
+    const allSelected = displayed.length > 0 && displayed.every((t) => quitHostSelectedSet.has(t.hashtag));
+    if (allSelected) {
+      displayed.forEach((t) => quitHostSelectedSet.delete(t.hashtag));
+    } else {
+      displayed.forEach((t) => quitHostSelectedSet.add(t.hashtag));
+    }
+    renderQuitHostTopicList();
+  });
+  document.getElementById("btnQuitHostSubmit")?.addEventListener("click", submitBatchQuitHost);
 
   document.getElementById("topicPinFilterChips")?.querySelectorAll(".filter-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
