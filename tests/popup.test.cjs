@@ -139,9 +139,11 @@ async function loadPopup(stored = {}, responses = {}, overrides = {}) {
       return [];
     },
   };
+  const storageGetCalls = [];
   const chrome = {
     storage: { local: {
       get(keys, callback) {
+        storageGetCalls.push([...keys]);
         const result = Object.fromEntries(keys.filter((key) => key in storage).map((key) => [key, structuredClone(storage[key])]));
         if (callback) { queueMicrotask(() => callback(result)); return; }
         return Promise.resolve(result);
@@ -161,7 +163,20 @@ async function loadPopup(stored = {}, responses = {}, overrides = {}) {
     },
     tabs: { query: async () => [], create: async () => ({}) },
   };
-  const context = vm.createContext({ document, chrome, console, navigator: overrides.navigator || {}, setTimeout: () => 0, clearTimeout() {}, alert: (text) => alerts.push(text), confirm: overrides.confirm || (() => true), URL, Blob });
+  const context = vm.createContext({
+    document,
+    chrome,
+    console,
+    navigator: overrides.navigator || {},
+    ...(overrides.requestAnimationFrame ? { requestAnimationFrame: overrides.requestAnimationFrame } : {}),
+    setTimeout: overrides.setTimeout || (() => 0),
+    clearTimeout() {},
+    alert: (text) => alerts.push(text),
+    confirm: overrides.confirm || (() => true),
+    URL,
+    Blob,
+    ...(overrides.FileReader ? { FileReader: overrides.FileReader } : {}),
+  });
   const instrumented = fs.readFileSync(sourcePath, 'utf8').replace(/\n\}\);\s*$/, `
   globalThis.__test = { refreshScheduleQueue, renderTaskList, getSelectedTasks, getAccountAliases, detectPollFromLines,
     parseBatchTaskText, parseTableTime, escapeHtml, openEditScheduleModal, formatPipelineSummary,
@@ -171,7 +186,7 @@ async function loadPopup(stored = {}, responses = {}, overrides = {}) {
   vm.runInContext(instrumented, context, { filename: sourcePath });
   await ready();
   await new Promise((resolve) => setImmediate(resolve));
-  return { api: context.__test, elements, storage, sent, alerts, messages, aliasChip, delayChip, editChip, schedFilterChips };
+  return { api: context.__test, elements, storage, storageGetCalls, sent, alerts, messages, aliasChip, delayChip, editChip, schedFilterChips };
 }
 
 test('扫描选择跨搜索、文档切换与排程广播保留，操作只处理当前筛选', async () => {
@@ -389,7 +404,9 @@ test('编辑保存失败时不继续触发立即发布', async () => {
   app.elements.get('editModalContent').value = '隔离测试';
   await app.elements.get('btnEditModalFireNow').click();
   assert.equal(app.sent.some((request) => request.action === 'FIRE_SCHEDULE_NOW'), false);
-  assert.ok(app.alerts.some((text) => text.includes('任务已在执行')));
+  assert.equal(app.alerts.length, 0);
+  const logText = app.elements.get('logWindow').children.map((node) => node.textContent || node.innerHTML || '').join('\n');
+  assert.ok(logText.includes('任务已在执行'));
 });
 
 test('单条定时任务立即执行失败会显示后台错误', async () => {
@@ -744,6 +761,7 @@ test('带转发链接的多段@账号派单文本可剥离头部并精准拆分�
   assert.equal(started.config.selectedTasks[0].commentOriginal, true);
   assert.equal(started.config.selectedTasks[2].repostUrl, 'https://weibo.com/6723451236/Rr20v8BXT');
 
+  api.setParsedTasks(tasks);
   await app.elements.get('btnParserToSchedule').click();
   assert.equal(app.elements.get('enqueueScheduleModal').style.display, 'flex');
   await app.elements.get('btnEnqueueConfirm').click();
@@ -1799,6 +1817,508 @@ test('云文档单元格含软换行符（\\u000b/\\u2028）的投票文案在�
   assert.equal(selected[0].poll?.options?.[0], '城市通勤：拥堵路段，驾驶更从容');
   assert.equal(selected[0].poll?.options?.[3], '乘坐舒适：智能与底盘配合，旅途更平稳');
 });
+
+test('日志面板支持全部/仅异常筛选切换，并从后台持久化errorLogs恢复历史错误', async () => {
+  const app = await loadPopup({}, {
+    GET_PIPELINE_STATUS: {
+      ok: true,
+      state: {
+        isRunning: false,
+        stage: '',
+        percentage: 0,
+        logs: [
+          { detail: '普通日志A', level: 'info', time: '12-02 10:00:01' },
+          { detail: '普通日志B', level: 'success', time: '12-02 10:00:02' },
+        ],
+      },
+      errorLogs: [
+        { detail: '历史定时报错1', level: 'error', time: '12-01 09:00:00' },
+        { detail: '历史定时报错2', level: 'error', time: '12-02 08:30:00' },
+      ],
+    },
+  });
+
+  const btnAll = app.elements.get('btnLogFilterAll');
+  const btnErr = app.elements.get('btnLogFilterError');
+  const logWindow = app.elements.get('logWindow');
+
+  assert.equal(btnErr.textContent, '仅异常 (2)');
+  assert.equal(btnErr.classList.contains('has-errors'), true);
+  assert.equal(logWindow.children.length, 2);
+
+  await btnErr.click();
+  assert.equal(btnErr.classList.contains('active'), true);
+  assert.equal(btnAll.classList.contains('active'), false);
+  assert.equal(logWindow.children.length, 2);
+  assert.ok(logWindow.children[0].textContent.includes('历史定时报错2'));
+  assert.ok(logWindow.children[1].textContent.includes('历史定时报错1'));
+
+  for (const fn of app.messages) {
+    fn({ action: 'PIPELINE_LOG', payload: { detail: '新普通日志', level: 'info', time: '12-02 10:05:00' } });
+  }
+  assert.equal(logWindow.children.length, 2);
+
+  for (const fn of app.messages) {
+    fn({ action: 'PIPELINE_LOG', payload: { detail: '新实时报错3', level: 'error', time: '12-02 10:05:05' } });
+  }
+  assert.equal(btnErr.textContent, '仅异常 (3)');
+  assert.equal(logWindow.children.length, 3);
+  assert.ok(logWindow.children[0].textContent.includes('新实时报错3'));
+
+  await btnAll.click();
+  assert.equal(logWindow.children.length, 4);
+  assert.ok(logWindow.children[0].textContent.includes('新实时报错3'));
+  assert.ok(logWindow.children[1].textContent.includes('新普通日志'));
+});
+
+test('任务解析完成后未发布关闭重开可保留原文与解析结果，清空或真实发布后清除缓存', async () => {
+  const mockResponses = {
+    GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    START_PIPELINE: { ok: true, summary: { processed: 2, published: 2 } },
+  };
+  const app1 = await loadPopup({
+    cachedPlatformAccounts: ['新浪热点', '硬核大脑'],
+  }, mockResponses);
+  const rawInput = '@新浪热点\n第一条保留测试正文\n\n@硬核大脑\n第二条保留测试正文';
+  app1.elements.get('taskParserInput').value = rawInput;
+  await app1.elements.get('btnParseTasks').click();
+
+  assert.equal(app1.elements.get('parserCountBadge').textContent, '已解析 2 条任务');
+  assert.equal(app1.storage.cachedParsedInput, rawInput);
+  assert.equal(app1.storage.cachedParsedTasks.length, 2);
+  assert.ok(Number(app1.storage.cachedParsedAt) > 0);
+
+  // 模拟关闭插件后重新打开
+  const app2 = await loadPopup(app1.storage, mockResponses);
+  assert.equal(app2.elements.get('taskParserInput').value, rawInput);
+  assert.equal(app2.elements.get('parserCountBadge').textContent, '已解析 2 条任务');
+  assert.equal(app2.elements.get('btnParserRunNow').disabled, false);
+  assert.equal(app2.elements.get('btnParserToSchedule').disabled, false);
+  assert.equal(app2.elements.get('parsedTasksPreviewContainer').children.length, 2);
+
+  // 安全演练执行不应清掉未真实发布的解析缓存
+  app2.elements.get('dryRunToggle').checked = true;
+  await app2.elements.get('btnParserRunNow').click();
+  assert.equal(app2.storage.cachedParsedTasks.length, 2);
+
+  // 真实发布成功后应清掉持久化解析缓存
+  app2.elements.get('dryRunToggle').checked = false;
+  await app2.elements.get('btnParserRunNow').click();
+  assert.equal(app2.storage.cachedParsedTasks.length, 0);
+  assert.equal(app2.storage.cachedParsedInput, '');
+
+  // 重新解析后点清空按钮应同时清空界面与缓存
+  app2.elements.get('taskParserInput').value = '@新浪热点\n待清空测试正文';
+  await app2.elements.get('btnParseTasks').click();
+  assert.equal(app2.storage.cachedParsedTasks.length, 1);
+  await app2.elements.get('btnClearParser').click();
+  assert.equal(app2.elements.get('parserCountBadge').textContent, '尚未解析');
+  assert.equal(app2.elements.get('taskParserInput').value, '');
+  assert.equal(app2.storage.cachedParsedTasks.length, 0);
+  assert.equal(app2.storage.cachedParsedInput, '');
+});
+
+test('浏览器首帧模式按当前Tab轻量加载，不预读无关大缓存且不无条件唤醒话题置顶后台', async () => {
+  const scheduledTimers = [];
+  const app = await loadPopup(
+    {
+      lastActivePopupTab: 'parser',
+      cachedScannedTasks: [
+        { docId: 'd1', docName: '主表', docUrl: 'https://docs.qq.com/sheet/test', row: 2, account: '新浪热点', content: '缓存正文' },
+      ],
+      cachedScannedAt: Date.now(),
+      scheduledTasks: [{ id: 's1', status: 'pending', fireAtTimestamp: Date.now() + 600000, account: '新浪热点', content: '定时正文' }],
+      topicPinTasks: [{ id: 'tp1', status: 'pending' }],
+    },
+    {},
+    {
+      requestAnimationFrame: (cb) => { queueMicrotask(cb); return 1; },
+      setTimeout: (cb, ms) => { scheduledTimers.push({ cb, ms }); return scheduledTimers.length; },
+    }
+  );
+
+  // 首屏第一把 storage.get 仅读轻量配置，不读取 cachedScannedTasks / scheduledTasks
+  assert.ok(app.storageGetCalls.length >= 1);
+  assert.equal(app.storageGetCalls[0].includes('cachedScannedTasks'), false);
+  assert.equal(app.storageGetCalls[0].includes('scheduledTasks'), false);
+  // 首屏不无条件发送 GET_TOPIC_PIN_STATE 唤醒 SW
+  assert.equal(app.sent.some((m) => m.action === 'GET_TOPIC_PIN_STATE'), false);
+  // 未切到 sync Tab 前不渲染扫描列表
+  assert.equal(app.elements.get('taskListContainer').children.length, 0);
+
+  // 触发空闲定时器后，仅轻量直读 topicPinTasks 更新角标，仍不唤醒 GET_TOPIC_PIN_STATE
+  for (const t of scheduledTimers) {
+    if (t.ms >= 100) t.cb();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.sent.some((m) => m.action === 'GET_TOPIC_PIN_STATE'), false);
+  assert.equal(app.elements.get('topicPinBadge').textContent, '1');
+  assert.equal(app.elements.get('schedBadge').textContent, 1);
+
+  // 切到 sync Tab 后按需加载 cachedScannedTasks 并渲染
+  await app.elements.get('tabNavSync').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.storageGetCalls.some((keys) => keys.includes('cachedScannedTasks')), true);
+  assert.equal(app.elements.get('taskListContainer').children.length, 1);
+});
+
+test('任务解析支持先上传配图再解析5个账号，并合并下发同一本地图片引用与草稿恢复', async () => {
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = `data:${file.type || 'image/png'};base64,${Buffer.from(file.content || file.name || 'img').toString('base64')}`;
+        this.onload?.();
+      });
+    }
+  }
+  const app1 = await loadPopup(
+    { cachedPlatformAccounts: ['账号A', '账号B', '账号C', '账号D', '账号E'] },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+      START_PIPELINE: { ok: true, summary: { processed: 5, published: 5 } },
+      ADD_SCHEDULE_TASKS: { ok: true, res: { added: 5 } },
+    },
+    { FileReader: MockFileReader }
+  );
+
+  // 先上传两张配图
+  const sharedInput = app1.elements.get('parserSharedFileInput');
+  sharedInput.files = [
+    { name: 'pic1.png', type: 'image/png', size: 120, lastModified: 1001, content: 'IMG1' },
+    { name: 'pic2.jpg', type: 'image/jpeg', size: 220, lastModified: 1002, content: 'IMG2' },
+  ];
+  await sharedInput.emit('change');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // 验证图片只存储一份在 localImgAsset:* 中
+  const assetKeys1 = Object.keys(app1.storage).filter((k) => k.startsWith('localImgAsset:'));
+  assert.equal(assetKeys1.length, 2);
+  assert.equal(app1.storage.cachedParsedSharedImages.length, 2);
+  assert.match(app1.elements.get('parserImagesHint').textContent, /已上传 2\/9 张/);
+
+  // 粘贴 1 条文案 + 5 个账号进行解析
+  app1.elements.get('taskParserInput').value = '@账号A @账号B @账号C @账号D @账号E\n一条带图文案同步发五个号';
+  await app1.elements.get('btnParseTasks').click();
+
+  assert.equal(app1.storage.cachedParsedTasks.length, 5);
+  const firstUrls = app1.storage.cachedParsedTasks[0].imgUrls;
+  assert.equal(firstUrls.length, 2);
+  assert.ok(firstUrls.every((u) => u.startsWith('localimg://')));
+  for (const t of app1.storage.cachedParsedTasks) {
+    assert.deepEqual([...t.imgUrls], [...firstUrls]);
+  }
+  assert.match(app1.elements.get('parsedTasksPreviewContainer').children[0].innerHTML, /🖼️ 2图/);
+
+  // 模拟关闭重开弹窗后，通用配图与 5 条带图任务完整恢复
+  const app2 = await loadPopup(app1.storage, {
+    GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    START_PIPELINE: { ok: true, summary: { processed: 5, published: 5 } },
+    ADD_SCHEDULE_TASKS: { ok: true, res: { added: 5 } },
+  }, { FileReader: MockFileReader });
+
+  assert.equal(app2.elements.get('parsedTasksPreviewContainer').children.length, 5);
+  assert.match(app2.elements.get('parserImagesHint').textContent, /已上传 2\/9 张/);
+
+  // 立即批量执行应将 imgUrls 一并传给后台
+  app2.elements.get('dryRunToggle').checked = true;
+  await app2.elements.get('btnParserRunNow').click();
+  const started = app2.sent.find((m) => m.action === 'START_PIPELINE');
+  assert.equal(started.config.selectedTasks.length, 5);
+  assert.deepEqual([...started.config.selectedTasks[0].imgUrls], [...firstUrls]);
+  assert.deepEqual([...started.config.selectedTasks[4].imgUrls], [...firstUrls]);
+
+  // 转入定时队列同样完整携带 imgUrls 并清空解析草稿
+  await app2.elements.get('btnParserToSchedule').click();
+  await app2.elements.get('btnEnqueueConfirm').click();
+  const queued = app2.sent.find((m) => m.action === 'ADD_SCHEDULE_TASKS');
+  assert.equal(queued.tasks.length, 5);
+  assert.deepEqual([...queued.tasks[0].imgUrls], [...firstUrls]);
+  assert.deepEqual([...queued.tasks[4].imgUrls], [...firstUrls]);
+  assert.equal(app2.storage.cachedParsedSharedImages.length, 0);
+  assert.equal(app2.storage.cachedParsedTasks.length, 0);
+});
+
+test('任务解析先解析后补传配图自动同步全部任务，支持清空、上限9张及无云文档定时任务编辑配图', async () => {
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = `data:${file.type || 'image/png'};base64,${Buffer.from(file.name || 'img').toString('base64')}`;
+        this.onload?.();
+      });
+    }
+  }
+  const app = await loadPopup(
+    {
+      cachedPlatformAccounts: ['账号1', '账号2'],
+      scheduledTasks: [{
+        id: 'sched_manual_1',
+        docName: '任务解析',
+        docUrl: '',
+        row: '1',
+        targetCell: '-',
+        account: '账号1',
+        content: '定时带图测试',
+        imgUrls: [],
+        fireAtTimestamp: Date.now() + 600000,
+        status: 'pending',
+        dryRun: true,
+      }],
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+      UPDATE_SCHEDULE_TASK: { ok: true },
+    },
+    { FileReader: MockFileReader }
+  );
+
+  // 先解析两个账号
+  app.elements.get('taskParserInput').value = '@账号1 @账号2\n先文案后补图测试';
+  await app.elements.get('btnParseTasks').click();
+  assert.equal(app.storage.cachedParsedTasks.length, 2);
+  assert.deepEqual([...app.storage.cachedParsedTasks[0].imgUrls], []);
+
+  // 再上传 11 张图，验证 9 张上限截断并自动同步到全部任务
+  const files11 = Array.from({ length: 11 }, (_, i) => ({
+    name: `batch_${i + 1}.png`,
+    type: 'image/png',
+    size: 100 + i,
+    lastModified: 2000 + i,
+  }));
+  const sharedInput = app.elements.get('parserSharedFileInput');
+  sharedInput.files = files11;
+  await sharedInput.emit('change');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(app.storage.cachedParsedSharedImages.length, 9);
+  assert.equal(app.storage.cachedParsedTasks[0].imgUrls.length, 9);
+  assert.equal(app.storage.cachedParsedTasks[1].imgUrls.length, 9);
+
+  // 清空通用配图后应同步移除所有任务上的通用图
+  await app.elements.get('btnParserClearSharedImages').click();
+  assert.equal(app.storage.cachedParsedSharedImages.length, 0);
+  assert.deepEqual([...app.storage.cachedParsedTasks[0].imgUrls], []);
+  assert.deepEqual([...app.storage.cachedParsedTasks[1].imgUrls], []);
+
+  // 测试无云文档定时任务在编辑弹窗中添加配图并保存
+  await app.api.openEditScheduleModal('sched_manual_1');
+  assert.equal(app.elements.get('editModalImagesGroup').style.display, 'block');
+  assert.equal(app.elements.get('btnEditModalAddImages').style.display, 'inline-flex');
+  const modalFileInput = app.elements.get('editModalImageFileInput');
+  modalFileInput.files = [{ name: 'sched_add.png', type: 'image/png', size: 150, lastModified: 3001 }];
+  await modalFileInput.emit('change');
+  await new Promise((resolve) => setImmediate(resolve));
+  await app.elements.get('btnEditModalSave').click();
+
+  const updateMsg = app.sent.find((m) => m.action === 'UPDATE_SCHEDULE_TASK');
+  assert.equal(updateMsg.taskId, 'sched_manual_1');
+  assert.equal(updateMsg.updates.imgUrls.length, 1);
+  assert.ok(updateMsg.updates.imgUrls[0].startsWith('localimg://'));
+});
+
+test('回归：真实浏览器动态FileList清空value后不丢图、切Tab保留通用配图、清空拦截并发、且不产生空src属性', async () => {
+  class DelayedMockFileReader {
+    readAsDataURL(file) {
+      setImmediate(() => {
+        this.result = `data:${file.type || 'image/png'};base64,${Buffer.from(file.name || 'img').toString('base64')}`;
+        this.onload?.();
+      });
+    }
+  }
+  const makeLiveFileInput = (el) => {
+    let liveFiles = [];
+    Object.defineProperty(el, 'files', {
+      get() { return liveFiles; },
+      set(val) { liveFiles = Array.isArray(val) ? val : []; },
+      configurable: true,
+    });
+    Object.defineProperty(el, 'value', {
+      get() { return ''; },
+      set(val) {
+        if (val === '') liveFiles = [];
+      },
+      configurable: true,
+    });
+  };
+
+  const app = await loadPopup(
+    {
+      cachedPlatformAccounts: ['账号A', '账号B'],
+      scheduledTasks: [{
+        id: 'sched_live_1',
+        docName: '任务解析',
+        docUrl: '',
+        row: '1',
+        targetCell: '-',
+        account: '账号A',
+        content: '定时弹窗动态FileList',
+        imgUrls: [],
+        fireAtTimestamp: Date.now() + 600000,
+        status: 'pending',
+        dryRun: true,
+      }],
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+      UPDATE_SCHEDULE_TASK: { ok: true },
+    },
+    { FileReader: DelayedMockFileReader }
+  );
+
+  // 模拟浏览器中清空 input.value = '' 会立即清空动态 FileList (e.target.files)
+  const sharedInput = app.elements.get('parserSharedFileInput');
+  const modalInput = app.elements.get('editModalImageFileInput');
+  makeLiveFileInput(sharedInput);
+  makeLiveFileInput(modalInput);
+
+  // 1. 测试弹窗编辑添加配图在动态 FileList 下正常写入
+  await app.api.openEditScheduleModal('sched_live_1');
+  modalInput.files = [{ name: 'live_modal.png', type: 'image/png', size: 180, lastModified: 4001 }];
+  await modalInput.emit('change');
+  await app.elements.get('btnEditModalSave').click();
+  const updateMsg = app.sent.find((m) => m.action === 'UPDATE_SCHEDULE_TASK');
+  assert.equal(updateMsg.updates.imgUrls.length, 1);
+
+  // 2. 测试异步上传中途点清空，旧的异步保存不会回流污染已清空状态
+  sharedInput.files = [{ name: 'race.png', type: 'image/png', size: 190, lastModified: 4002 }];
+  const uploadPromise = sharedInput.emit('change');
+  await app.elements.get('btnClearParser').click();
+  await uploadPromise;
+  assert.equal(app.storage.cachedParsedSharedImages.length, 0);
+
+  // 3. 测试未缓存的 localimg:// 重开渲染时不生成 src=""，且切到 parser 页时会完整渲染通用配图
+  const seedUrl = updateMsg.updates.imgUrls[0];
+  const appReopen = await loadPopup(
+    {
+      lastActivePopupTab: 'sync',
+      cachedParsedSharedImages: [{ url: seedUrl, filename: 'live_modal.png', mime: 'image/png' }],
+      cachedParsedTasks: [{ id: 'p1', account: '账号A', content: '正文', imgUrls: [seedUrl] }],
+      cachedParsedAt: Date.now(),
+      [seedUrl.replace('localimg://', 'localImgAsset:')]: app.storage[seedUrl.replace('localimg://', 'localImgAsset:')],
+    },
+    { GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } } },
+    { requestAnimationFrame: (cb) => { queueMicrotask(cb); return 1; } }
+  );
+  await appReopen.elements.get('tabNavParser').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  const thumbsHtml = appReopen.elements.get('parserSharedThumbsList').innerHTML;
+  assert.match(thumbsHtml, /data-raw-url="localimg:\/\//);
+  assert.equal(/\ssrc=""/.test(thumbsHtml), false);
+});
+
+test('任务解析口语化指令免疫（切换3小号发、挑三个小号推一波、小号切3个、行尾接指令等）与正文防误判', async () => {
+  const app = await loadPopup({
+    cachedPlatformAccounts: ['新浪热点', '新浪军事', 'BOOM视频', '民生温度计', '手机头条', '瑞峰财经', '微资讯'],
+  });
+
+  // 1. 用户实测原例：@新浪热点值班 辛苦切换3小号发
+  const exactInput = [
+    '#吴彦祖从没得到过父亲的肯定#麦迪娜妈妈也是打压式教育#热浪之外# https://video.weibo.com/show?fid=1034:5249223776469005',
+    '',
+    '\u2005@新浪热点值班\u2005辛苦切换3小号发',
+  ].join('\n');
+  const exactTasks = await app.api.parseBatchTaskText(exactInput);
+  assert.equal(exactTasks.length, 3);
+  assert.ok(exactTasks.every((t) => t.account && t.account !== '新浪热点' && t.account !== '新浪军事'));
+  assert.ok(exactTasks.every((t) => t.content === '#吴彦祖从没得到过父亲的肯定#麦迪娜妈妈也是打压式教育#热浪之外# https://video.weibo.com/show?fid=1034:5249223776469005'));
+
+  // 2. 口语花式变化：麻烦挑三个小号配图抓紧推一波谢谢~
+  const vary1 = await app.api.parseBatchTaskText('一段热搜正文测试\n@新浪热点值班 麻烦挑三个小号配图抓紧推一波谢谢~');
+  assert.equal(vary1.length, 3);
+  assert.ok(vary1.every((t) => t.account !== '新浪热点' && t.content === '一段热搜正文测试'));
+
+  // 3. 倒装数量：小号切3个发
+  const vary2 = await app.api.parseBatchTaskText('另一段正文内容\n@新浪热点值班 小号切3个发');
+  assert.equal(vary2.length, 3);
+  assert.ok(vary2.every((t) => t.account !== '新浪热点' && t.content === '另一段正文内容'));
+
+  // 4. 无@直接派单：辛苦换3个小号带图发一下
+  const vary3 = await app.api.parseBatchTaskText('无at纯口语指令正文\n辛苦换3个小号带图发一下');
+  assert.equal(vary3.length, 3);
+  assert.ok(vary3.every((t) => t.account !== '新浪热点' && t.content === '无at纯口语指令正文'));
+
+  // 5. 大号+切换2个小号散列推一下
+  const vary4 = await app.api.parseBatchTaskText('这是一条测试微博正文内容\n@新浪热点值班 辛苦大号+切换2个小号散列推一下');
+  assert.equal(vary4.length, 3);
+  assert.ok(vary4.some((t) => t.account === '新浪热点'));
+  assert.ok(vary4.every((t) => t.scatterPublish === true && t.content === '这是一条测试微博正文内容'));
+
+  // 6. 视频链接同行尾接指令
+  const inlineUrl = await app.api.parseBatchTaskText('#话题# 正文 https://video.weibo.com/show?fid=1034:12345 @新浪热点值班 辛苦切换3小号发');
+  assert.equal(inlineUrl.length, 3);
+  assert.ok(inlineUrl.every((t) => t.content === '#话题# 正文 https://video.weibo.com/show?fid=1034:12345'));
+
+  // 7. 负向防误判：时间“10点”不被当成10个小号；新闻正文含“大号/小号”或“请”不被吞成指令；“@账号 正文”正常解析
+  const timeGuard = await app.api.parseBatchTaskText('定时说明正文\n@新浪热点值班 小号10点发');
+  assert.equal(timeGuard.length, 1);
+
+  const newsBody = await app.api.parseBatchTaskText('@BOOM视频\n某网红大号被封后用小号发声引发网友在评论区热议\n请大家注意防范大风降温天气，出门记得添衣。');
+  assert.equal(newsBody.length, 1);
+  assert.equal(newsBody[0].account, 'BOOM视频');
+  assert.equal(newsBody[0].content, '某网红大号被封后用小号发声引发网友在评论区热议\n请大家注意防范大风降温天气，出门记得添衣。');
+
+  const leadingBody = await app.api.parseBatchTaskText('@BOOM视频 今天这场发布会太精彩了大家快来看');
+  assert.equal(leadingBody.length, 1);
+  assert.equal(leadingBody[0].account, 'BOOM视频');
+  assert.equal(leadingBody[0].content, '今天这场发布会太精彩了大家快来看');
+});
+
+test('扫表加入定时切到定时页时，不被旧 preloadedScheduleData 覆盖，待触发列表立即可见', async () => {
+  const futureTs = Date.now() + 30 * 60 * 1000;
+  const futureDate = new Date(futureTs);
+  const hh = String(futureDate.getHours()).padStart(2, '0');
+  const mm = String(futureDate.getMinutes()).padStart(2, '0');
+  const docUrl = 'https://docs.qq.com/sheet/MOCK_SCHED_FAST';
+
+  const app = await loadPopup(
+    {
+      lastActivePopupTab: 'sync',
+      docSlots: [{ id: 'slot_1', url: docUrl, name: '测试文档', enabled: true }],
+      scheduledTasks: [],
+      schedulePaused: false,
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+      ADD_SCHEDULE_TASKS: (msg) => {
+        const added = (msg.tasks || []).map((t) => ({ ...t, status: 'pending' }));
+        app.storage.scheduledTasks = added;
+        return { ok: true, res: { added: added.length, scheduledTasks: added } };
+      },
+    },
+    { requestAnimationFrame: (cb) => { queueMicrotask(cb); return 1; } }
+  );
+
+  // 确保首屏 sync 页已完成 badge 预加载（此时 scheduleDirty=true 且 preloadedScheduleData 为空数组）
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.elements.get('schedQueueCount').textContent, '');
+
+  app.api.setScannedTasks([
+    {
+      row: 2,
+      docUrl,
+      docName: '测试文档',
+      targetCell: 'F2',
+      account: '新浪热点',
+      content: '测试立即出现在待触发列表中',
+      time: `${hh}:${mm}`,
+      imgUrls: [],
+    },
+  ]);
+  app.elements.get('taskListContainer').querySelectorAll = (sel) => (
+    sel === '.task-item-cb:checked' ? [{ dataset: { taskIndex: '0' } }] : []
+  );
+
+  // 点击加入定时任务 -> 自动切到定时页
+  await app.elements.get('btnAddToSchedule').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(app.elements.get('schedQueueCount').textContent, '1 条');
+  const cards = app.elements.get('schedListContainer').children;
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].innerHTML, /测试立即出现在待触发列表中/);
+});
+
+
 
 
 

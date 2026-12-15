@@ -57,6 +57,7 @@ let topicPinBrowserWaiters = 0;
 let topicPinRunningPromise = null;
 let topicPinRerunRequested = false;
 let topicMonitorRunningPromise = null;
+let topicMonitorNeedRearm = false;
 let topicPinWorkerTabId = null;
 let topicPinWorkerWindowId = null;
 
@@ -174,12 +175,55 @@ async function getTopicPinConfig() {
   return normalized;
 }
 
+let topicPinConfigMutationQueue = Promise.resolve();
+function withTopicPinConfigLock(operation) {
+  const run = topicPinConfigMutationQueue.then(operation, operation);
+  topicPinConfigMutationQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function stripUndefinedKeys(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
 async function saveTopicPinConfig(raw) {
-  const next = normalizeTopicPinConfig(raw || {});
-  await chrome.storage.local.set({ topicPinConfig: next });
-  await syncTopicMonitorAlarm(next);
-  chrome.runtime.sendMessage({ action: "TOPIC_PIN_UPDATED" }).catch(() => {});
-  return next;
+  return withTopicPinConfigLock(async () => {
+    const incoming = stripUndefinedKeys(raw);
+    const { topicPinConfig } = await chrome.storage.local.get(["topicPinConfig"]);
+    const existing = topicPinConfig && typeof topicPinConfig === "object"
+      ? normalizeTopicPinConfig(topicPinConfig)
+      : normalizeTopicPinConfig({});
+    const incomingHostApply = incoming.hostApply && typeof incoming.hostApply === "object"
+      ? stripUndefinedKeys(incoming.hostApply)
+      : null;
+    const incomingSchedule = incoming.schedule && typeof incoming.schedule === "object"
+      ? stripUndefinedKeys(incoming.schedule)
+      : null;
+    const mergedRaw = {
+      ...existing,
+      ...incoming,
+      hostApply: incomingHostApply
+        ? { ...(existing.hostApply || {}), ...incomingHostApply }
+        : existing.hostApply,
+      schedule: incomingSchedule
+        ? { ...(existing.schedule || {}), ...incomingSchedule }
+        : existing.schedule,
+    };
+    const nextAutoMonitor = Boolean(mergedRaw.autoMonitorEnabled);
+    if (nextAutoMonitor && existing.autoMonitorEnabled && existing.monitorStartedAt > 0 && !(Number(incoming.monitorStartedAt) > 0)) {
+      mergedRaw.monitorStartedAt = existing.monitorStartedAt;
+    }
+    const next = normalizeTopicPinConfig(mergedRaw);
+    await chrome.storage.local.set({ topicPinConfig: next });
+    await syncTopicMonitorAlarm(next);
+    chrome.runtime.sendMessage({ action: "TOPIC_PIN_UPDATED" }).catch(() => {});
+    return next;
+  });
 }
 
 function normalizeWeiboTopic(topic) {
@@ -207,13 +251,17 @@ function parseWeiboPostUrl(url) {
   let mblogid = "";
   let mid = "";
 
+  const isReservedSegment = (seg) => /^(?:profile|home|follow|fans|info|manage|u|p|ttarticle)$/i.test(String(seg || "").trim());
   if (host === "m.weibo.cn") {
     if ((parts[0] === "detail" || parts[0] === "status") && parts[1]) {
       mid = parts[1];
+    } else if (parts.length >= 2 && /^\d+$/.test(parts[0]) && !isReservedSegment(parts[1])) {
+      uid = parts[0];
+      mblogid = parts[1];
     }
-  } else if (parts[0] === "detail" && parts[1]) {
+  } else if ((parts[0] === "detail" || parts[0] === "status") && parts[1]) {
     mid = parts[1];
-  } else if (parts.length >= 2 && /^\d+$/.test(parts[0])) {
+  } else if (parts.length >= 2 && /^\d+$/.test(parts[0]) && !isReservedSegment(parts[1])) {
     uid = parts[0];
     mblogid = parts[1];
   }
@@ -348,16 +396,22 @@ function isInScheduleWindow(schedule = {}, nowDate = new Date()) {
   const weekdays = Array.isArray(schedule.weekdays) ? schedule.weekdays : [0, 1, 2, 3, 4, 5, 6];
   // JS getDay(): 0=Sun..6=Sat -> Python weekday: 0=Mon..6=Sun
   const weekday = (nowDate.getDay() + 6) % 7;
-  if (!weekdays.includes(weekday)) return false;
 
   const [sh, sm] = String(schedule.start || "00:00").split(":").map(Number);
   const [eh, em] = String(schedule.end || "23:59").split(":").map(Number);
-  if (![sh, sm, eh, em].every(Number.isFinite)) return true;
+  if (![sh, sm, eh, em].every(Number.isFinite)) return weekdays.includes(weekday);
 
   const cur = nowDate.getHours() * 60 + nowDate.getMinutes();
   const s = sh * 60 + sm;
   const e = eh * 60 + em;
-  return s <= e ? (cur >= s && cur < e) : (cur >= s || cur < e);
+  if (s === e) return weekdays.includes(weekday);
+  if (s < e) {
+    return weekdays.includes(weekday) && cur >= s && cur < e;
+  }
+  // 跨午夜时段（如 22:00 - 06:00）：午夜后部分归属前一天工作日
+  if (cur >= s) return weekdays.includes(weekday);
+  if (cur < e) return weekdays.includes((weekday + 6) % 7);
+  return false;
 }
 
 function shouldMonitorRunNow(cfg, nowMs = Date.now()) {
@@ -481,6 +535,7 @@ async function ensureTopicPinAlarms({ recoverRunningTasks = false } = {}) {
   if (recoverRunningTasks && !topicPinRunningPromise) {
     let recovered = false;
     await withTopicPinMutation(async () => {
+      if (topicPinRunningPromise) return;
       const tasks = await getTopicPinTasks();
       if (tasks.some((t) => t && t.status === "running")) {
         const next = tasks.map((t) =>
@@ -526,7 +581,15 @@ async function getTopicPinTasks() {
 }
 
 async function saveTopicPinTasks(tasks, monitorPostId = "") {
-  const trimmed = tasks.slice(0, 100);
+  const activeStatuses = new Set(["pending", "running", "waiting_review"]);
+  let trimmed = tasks;
+  if (tasks.length > 100) {
+    const active = tasks.filter((t) => t && activeStatuses.has(t.status));
+    const inactiveBudget = Math.max(0, 100 - active.length);
+    const inactive = tasks.filter((t) => !t || !activeStatuses.has(t.status)).slice(0, inactiveBudget);
+    const keepSet = new Set([...active, ...inactive]);
+    trimmed = tasks.filter((t) => keepSet.has(t));
+  }
   await chrome.storage.local.set({
     topicPinTasks: trimmed,
     ...(monitorPostId ? { topicPinLastPostId: monitorPostId } : {}),
@@ -590,10 +653,11 @@ async function sleepMs(ms) {
 
 async function waitForTabComplete(tabId, timeoutMs = 20000, expectNav = false) {
   if (typeof waitForTabLoaded === "function") {
-    await waitForTabLoaded(tabId, timeoutMs, expectNav);
-    const tab = await chrome.tabs.get(tabId);
+    const loaded = await waitForTabLoaded(tabId, timeoutMs, expectNav);
+    const liveId = loaded?.id || (typeof resolveLiveTabId === "function" ? resolveLiveTabId(tabId) : tabId);
+    const tab = (loaded && loaded.status === "complete" && loaded.url) ? loaded : await chrome.tabs.get(liveId);
     if (tab.status !== "complete" || !tab.url || tab.url.startsWith("about:blank")) {
-      throw new Error(`标签页加载未完成或仍为 about:blank: ${tabId}`);
+      throw new Error(`标签页加载未完成或仍为 about:blank: ${liveId}`);
     }
     return tab;
   }
@@ -611,8 +675,12 @@ async function waitForTabComplete(tabId, timeoutMs = 20000, expectNav = false) {
 async function ensureTopicPinWorkerTab(initialUrl = "https://weibo.com/") {
   if (topicPinWorkerTabId) {
     try {
-      const existing = await chrome.tabs.get(topicPinWorkerTabId);
-      if (existing && existing.id) return existing;
+      const liveId = typeof resolveLiveTabId === "function" ? resolveLiveTabId(topicPinWorkerTabId) : topicPinWorkerTabId;
+      const existing = await chrome.tabs.get(liveId);
+      if (existing && existing.id) {
+        topicPinWorkerTabId = existing.id;
+        return existing;
+      }
     } catch {
       topicPinWorkerTabId = null;
       topicPinWorkerWindowId = null;
@@ -628,18 +696,21 @@ async function ensureTopicPinWorkerTab(initialUrl = "https://weibo.com/") {
         const tab = await chrome.tabs.create({ url: initialUrl, windowId: targetWin.id, active: false });
         topicPinWorkerTabId = tab.id;
         topicPinWorkerWindowId = null;
-        await waitForTabComplete(tab.id, 20000);
-        return await chrome.tabs.get(tab.id);
+        const completedTab = await waitForTabComplete(tab.id, 20000);
+        if (completedTab?.id) topicPinWorkerTabId = completedTab.id;
+        return completedTab || await chrome.tabs.get(topicPinWorkerTabId);
       }
       if (chrome.windows?.create) {
         const win = await chrome.windows.create({ url: initialUrl, state: "minimized" });
-        const tab = win?.tabs?.[0] || (await chrome.tabs.query({ windowId: win.id }))[0];
+        if (win?.id) topicPinWorkerWindowId = win.id;
+        const tab = win?.tabs?.[0] || (win?.id ? (await chrome.tabs.query({ windowId: win.id }))[0] : null);
         if (tab?.id) {
-          topicPinWorkerWindowId = win.id;
           topicPinWorkerTabId = tab.id;
-          await waitForTabComplete(tab.id, 20000);
-          return await chrome.tabs.get(tab.id);
+          const completedTab = await waitForTabComplete(tab.id, 20000);
+          if (completedTab?.id) topicPinWorkerTabId = completedTab.id;
+          return completedTab || await chrome.tabs.get(topicPinWorkerTabId);
         }
+        await closeTopicPinWorkerWindow();
       }
     } catch (err) {
       topicPinLog(`工作标签初始化失败，清理后回退: ${err?.message || err}`, "warn");
@@ -651,8 +722,9 @@ async function ensureTopicPinWorkerTab(initialUrl = "https://weibo.com/") {
   topicPinWorkerTabId = tab.id;
   topicPinWorkerWindowId = null;
   try {
-    await waitForTabComplete(tab.id, 20000);
-    return await chrome.tabs.get(tab.id);
+    const completedTab = await waitForTabComplete(tab.id, 20000);
+    if (completedTab?.id) topicPinWorkerTabId = completedTab.id;
+    return completedTab || await chrome.tabs.get(topicPinWorkerTabId);
   } catch (err) {
     await closeTopicPinWorkerWindow();
     throw err;
@@ -728,9 +800,12 @@ async function fetchPostInfoInTab(tabId, postUrl) {
     const idParam = parsed.mblogid || parsed.mid;
     const apiRes = await runInMainWorld(tabId, async (id) => {
       try {
-        const xsrf = (document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "").split("=")[1] || "";
+        const xsrfEntry = document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "";
+        const xsrf = xsrfEntry ? xsrfEntry.slice("XSRF-TOKEN=".length) : "";
         const headers = { Accept: "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest" };
-        if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf);
+        if (xsrf) {
+          try { headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf); } catch { headers["X-XSRF-TOKEN"] = xsrf; }
+        }
         const r = await fetch(`https://weibo.com/ajax/statuses/show?id=${encodeURIComponent(id)}`, {
           credentials: "include",
           headers,
@@ -1214,6 +1289,7 @@ function parseTopicSearchHtml(html, hashtag, hostAccountName = "新浪热点") {
   const manageHref = extractClaimHref("manage", hasManageText);
   if (manageHref) {
     const cleanedForPin = noScriptHtml
+      .replace(/<(?:div|aside|section)\b[^>]*class=["'][^"']*(?:side|widget|manage)[^"']*["'][^>]*>[\s\S]*?<\/(?:div|aside|section)>/gi, " ")
       .replace(/<a\b[\s\S]*?<\/a>/gi, " ")
       .replace(/<button\b[\s\S]*?<\/button>/gi, " ");
     let alreadyPinned = false;
@@ -1339,6 +1415,10 @@ async function encodeAvatarToWeiboJpegBase64(imageDataUrl) {
             const canvas = new OffscreenCanvas(target, target);
             const ctx = canvas.getContext("2d");
             if (ctx) {
+              if (typeof ctx.fillRect === "function") {
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(0, 0, target, target);
+              }
               ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, target, target);
               for (const quality of [0.9, 0.72]) {
                 const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality });
@@ -1438,11 +1518,10 @@ async function applyForHostViaHttp(hashtag, cfg, _fastMode = false, preInspected
       ? preRes.json.data.data
       : preRes.json?.data;
     if (!payload || typeof payload !== "object") {
-      if (preRes.json?.msg) {
-        const outcome = classifyClaimSubmitOutcome({ url: preUrl, network: [{ url: preUrl, json: preRes.json }] });
-        if (outcome.done) return { status: outcome.status, ...(outcome.reason ? { reason: outcome.reason } : {}) };
-      }
-      return { status: "fallback_needed", reason: "applypre 数据结构异常" };
+      const preMsg = String(preRes.json?.msg || preRes.json?.message || "").trim();
+      if (/竞争主持人|竞争申请|已有主持人/.test(preMsg)) return { status: "other_host", reason: preMsg };
+      if (/审核中|已在审核|申请审核中|正在审核|请勿重复|已提交|申请已提交/.test(preMsg)) return { status: "in_review", reason: preMsg };
+      return { status: "fallback_needed", reason: preMsg || "applypre 数据结构异常" };
     }
     if (!payload.check_status) {
       const infoTxt = String(payload.info || "").trim();
@@ -1519,7 +1598,7 @@ async function applyForHostViaHttp(hashtag, cfg, _fastMode = false, preInspected
       query,
       data: JSON.stringify(infoFormData),
       uid: String(uid || ""),
-      check_option: checkOption === "" ? "0" : "1",
+      check_option: checkOption === "" ? "0" : checkOption,
       avatar_url: uploadedAvatarUrl,
       category: matchedFields.categoryId,
       pattern_type: "1",
@@ -1536,7 +1615,7 @@ async function applyForHostViaHttp(hashtag, cfg, _fastMode = false, preInspected
   topicPinLog(`已静默提交 #${hashtag}# 主持人申请（0标签页），正在核验接口结果...`);
   const outcome = classifyClaimSubmitOutcome({
     url: "https://m.s.weibo.com/claim/info",
-    network: [{ url: "/ajax_claim/apply", json: submitRes.json }],
+    network: [{ url: "/ajax_claim/apply", method: "POST", json: submitRes.json }],
   });
   if (outcome.done) {
     return { status: outcome.status, ...(outcome.reason ? { reason: outcome.reason } : {}) };
@@ -1561,6 +1640,10 @@ async function pinPostToTopicViaHttp(postUrl, objectId, query = "") {
   const cardRes = await weiboFetch(cardUrl);
   if (cardRes.loginRequired) return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
   if (cardRes.needTabFallback || !cardRes.json) return { ok: false, needTabFallback: true };
+  const cardCode = cardRes.json?.code !== undefined && cardRes.json?.code !== null ? String(cardRes.json.code) : "";
+  if (cardCode && cardCode !== "100000" && cardCode !== "0") {
+    return { ok: false, error: `置顶卡片校验失败: code=${cardCode} msg=${String(cardRes.json?.msg || "")}` };
+  }
 
   const cardData = cardRes.json?.data || {};
   const beforeReplaceTip = Number(cardData?.top_info?.replace_tip || 0);
@@ -1596,7 +1679,11 @@ async function pinPostToTopicViaHttp(postUrl, objectId, query = "") {
       titleRes = await submitCardTitle(1);
     }
     if (titleRes.loginRequired) return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
-    if (titleRes.needTabFallback || !titleRes.json) {
+    if (titleRes.needTabFallback) {
+      if (attempt === 1) return { ok: false, needTabFallback: true };
+      return { ok: false, error: `置顶接口触发访客校验: ${String(titleRes.text || titleRes.error || "").slice(0, 120)}` };
+    }
+    if (!titleRes.json) {
       return { ok: false, error: `置顶接口返回非 JSON: ${String(titleRes.text || titleRes.error || "").slice(0, 120)}` };
     }
     const code = String(titleRes.json.code ?? "");
@@ -1678,7 +1765,12 @@ function classifyClaimSubmitOutcome(snapshot = {}) {
   const ERROR_HINT_RE = /请上传|请选择|不能为空|失败|错误|不符合|格式|频繁|异常|白色|无效|未满足|不足/;
 
   for (const item of network) {
-    if (/beacon|trace|report|stat\./i.test(String(item?.url || ""))) continue;
+    const itemUrl = String(item?.url || "");
+    const itemMethod = item?.method ? String(item.method).toUpperCase() : "";
+    if (itemMethod && itemMethod !== "POST") continue;
+    if (/beacon|trace|report|stat\.|uploadpic|category|location|unread|heartbeat|config/i.test(itemUrl)) continue;
+    if (itemUrl && !/ajax_claim\/apply|ajax_pclaim\/apply|\/claim\/[^?#]*apply/i.test(itemUrl)) continue;
+    if (!itemUrl && itemMethod !== "POST") continue;
     const j = item?.json;
     if (!j || typeof j !== "object") continue;
     const code = j.code !== undefined && j.code !== null ? String(j.code) : "";
@@ -1740,6 +1832,7 @@ async function installClaimInfoProbe(tabId) {
         alerts: [],
         toasts: [],
         network: [],
+        netSeq: 0,
         pendingRequests: 0,
         closeCalled: false,
       };
@@ -1754,7 +1847,9 @@ async function installClaimInfoProbe(tabId) {
       const pushNet = (url, method, status, text) => {
         let json = null;
         try { json = JSON.parse(text); } catch {}
+        probe.netSeq = Number(probe.netSeq || 0) + 1;
         probe.network.push({
+          seq: probe.netSeq,
           url: String(url || ""),
           method: String(method || "GET").toUpperCase(),
           status: Number(status || 0),
@@ -1796,15 +1891,24 @@ async function installClaimInfoProbe(tabId) {
             const reqUrl = typeof input === "string" ? input : (input?.url || "");
             const method = (init?.method || (typeof input === "object" && input?.method) || "GET");
             probe.pendingRequests += 1;
+            let bodyTracked = false;
             try {
               const resp = await origFetch.apply(this, arguments);
               try {
                 const cloned = resp.clone();
-                cloned.text().then((txt) => pushNet(reqUrl, method, resp.status, txt)).catch(() => {});
+                bodyTracked = true;
+                cloned.text()
+                  .then((txt) => pushNet(reqUrl, method, resp.status, txt))
+                  .catch(() => {})
+                  .finally(() => {
+                    probe.pendingRequests = Math.max(0, probe.pendingRequests - 1);
+                  });
               } catch (_) {}
               return resp;
             } finally {
-              probe.pendingRequests = Math.max(0, probe.pendingRequests - 1);
+              if (!bodyTracked) {
+                probe.pendingRequests = Math.max(0, probe.pendingRequests - 1);
+              }
             }
           };
         }
@@ -1876,13 +1980,14 @@ async function installClaimInfoProbe(tabId) {
     p.closeCalled = false;
     return {
       netLen: p.network.length,
+      netSeq: Number(p.netSeq || 0),
       toastLen: p.toasts.length,
       alertLen: p.alerts.length,
     };
-  }).catch(() => ({ netLen: 0, toastLen: 0, alertLen: 0 }));
+  }).catch(() => ({ netLen: 0, netSeq: 0, toastLen: 0, alertLen: 0 }));
 }
 
-async function readClaimInfoProbe(tabId, mark = { netLen: 0, toastLen: 0, alertLen: 0 }) {
+async function readClaimInfoProbe(tabId, mark = { netLen: 0, netSeq: 0, toastLen: 0, alertLen: 0 }) {
   return runInMainWorld(tabId, (since) => {
     const p = window.__topicPinProbe || { network: [], toasts: [], alerts: [], closeCalled: false };
     const fullText = document.body?.innerText || "";
@@ -1891,6 +1996,10 @@ async function readClaimInfoProbe(tabId, mark = { netLen: 0, toastLen: 0, alertL
       if (t.includes("申请主持人")) return false;
       return ["同意并提交", "提交申请"].some((k) => t.includes(k));
     });
+    const sinceSeq = Number(since?.netSeq || 0);
+    const networkSlice = (p.network || []).some((x) => typeof x?.seq === "number")
+      ? (p.network || []).filter((x) => Number(x?.seq || 0) > sinceSeq)
+      : (p.network || []).slice(since?.netLen || 0);
     return {
       tabGone: false,
       url: location.href,
@@ -1898,7 +2007,8 @@ async function readClaimInfoProbe(tabId, mark = { netLen: 0, toastLen: 0, alertL
       txt: fullText.replace(/\s+/g, " ").slice(0, 140),
       stillHasSubmit,
       closeCalled: Boolean(p.closeCalled),
-      network: (p.network || []).slice(since?.netLen || 0),
+      pendingRequests: Number(p.pendingRequests || 0),
+      network: networkSlice,
       toasts: (p.toasts || []).slice(since?.toastLen || 0),
       alerts: (p.alerts || []).slice(since?.alertLen || 0),
     };
@@ -1924,6 +2034,7 @@ async function uploadAndConfirmAvatarInTab(tabId, { imageDataUrl, imageName, ens
       .map((img) => img.getAttribute("src") || img.src || "")
       .filter(Boolean);
     const netBefore = window.__topicPinProbe?.network?.length || 0;
+    const netSeqBefore = Number(window.__topicPinProbe?.netSeq || 0);
 
     try {
       const [meta, b64] = payload.imageDataUrl.split(",");
@@ -1938,9 +2049,9 @@ async function uploadAndConfirmAvatarInTab(tabId, { imageDataUrl, imageName, ens
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event("input", { bubbles: true }));
       fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-      return { fileSet: true, beforeImgs, netBefore };
+      return { fileSet: true, beforeImgs, netBefore, netSeqBefore };
     } catch (_) {
-      return { fileSet: false, beforeImgs, netBefore };
+      return { fileSet: false, beforeImgs, netBefore, netSeqBefore };
     }
   }, [{ imageDataUrl, imageName }]);
 
@@ -2014,16 +2125,18 @@ async function uploadAndConfirmAvatarInTab(tabId, { imageDataUrl, imageName, ens
 
   let uploadSettled = false;
   for (let u = 0; u < 10; u++) {
-    const check = await runInMainWorld(tabId, (beforeImgs, netBefore) => {
+    const check = await runInMainWorld(tabId, (beforeImgs, netBefore, netSeqBefore) => {
       const curImgs = Array.from(document.querySelectorAll("img"))
         .map((img) => img.getAttribute("src") || img.src || "")
         .filter(Boolean);
       const imgChanged = curImgs.some((src) => !beforeImgs.includes(src));
       const p = window.__topicPinProbe || { network: [], pendingRequests: 0 };
-      const newNets = (p.network || []).slice(netBefore || 0);
+      const newNets = (p.network || []).some((x) => typeof x?.seq === "number")
+        ? (p.network || []).filter((x) => Number(x?.seq || 0) > Number(netSeqBefore || 0))
+        : (p.network || []).slice(netBefore || 0);
       const pending = Number(p.pendingRequests || 0);
       return { imgChanged, netSettled: newNets.length > 0, pending };
-    }, [prep.beforeImgs || [], prep.netBefore || 0]).catch(() => ({ imgChanged: false, netSettled: false, pending: 0 }));
+    }, [prep.beforeImgs || [], prep.netBefore || 0, prep.netSeqBefore || 0]).catch(() => ({ imgChanged: false, netSettled: false, pending: 0 }));
     if (check?.pending === 0 && (check?.netSettled || (check?.imgChanged && u >= 1))) {
       uploadSettled = true;
       await sleepMs(250);
@@ -2148,10 +2261,22 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
   let targetTabId = tabId;
   let popupTabId = null;
   let debuggerAttached = false;
+  let submitClicked = false;
+  const claimedPopupIds = new Set();
+  const isWeiboDomainUrl = (u) => {
+    try {
+      const h = new URL(String(u || "")).hostname.toLowerCase();
+      return h === "weibo.com" || h.endsWith(".weibo.com") || h === "weibo.cn" || h.endsWith(".weibo.cn");
+    } catch {
+      return false;
+    }
+  };
   const closeClaimPopup = async (id) => {
     try {
       const tab = await chrome.tabs.get(id);
-      if (isTopicPinClaimUrl(tab.url)) await chrome.tabs.remove(id);
+      if (isTopicPinClaimUrl(tab.url) || (claimedPopupIds.has(id) && isWeiboDomainUrl(tab.url))) {
+        await chrome.tabs.remove(id);
+      }
     } catch (err) {
       topicPinLog(`关闭申请弹窗失败: ${err?.message || err}`, "warn");
     }
@@ -2248,9 +2373,15 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
         await sleepMs(250);
         for (const id of candidateTabs) {
           const candidate = await chrome.tabs.get(id).catch(() => null);
+          if (candidate?.url && isWeiboLoginRequiredUrl(candidate.url)) {
+            await chrome.tabs.remove(id).catch(() => {});
+            await cleanupPopup();
+            return { status: "login_required" };
+          }
           // about:blank 只轮询 URL，真实申请地址出现前不操作、不认领、不清理。
           if (!isTopicPinClaimUrl(candidate?.url)) continue;
           createdTabs.push(id);
+          claimedPopupIds.add(id);
           popupTabId = id;
           targetTabId = id;
           await waitForTabComplete(id, 15000);
@@ -2272,10 +2403,16 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
           break;
         }
       }
-      if (!reachedClaimPage) return { status: "failed", reason: "未等到可信的主持人申请页面" };
+      if (!reachedClaimPage) {
+        await cleanupPopup();
+        return { status: "failed", reason: "未等到可信的主持人申请页面" };
+      }
     }
     const target = await chrome.tabs.get(targetTabId);
-    if (!isTopicPinClaimUrl(target.url)) return { status: "failed", reason: "申请页面已跳转到非申请地址" };
+    if (!isTopicPinClaimUrl(target.url)) {
+      await cleanupPopup();
+      return { status: "failed", reason: "申请页面已跳转到非申请地址" };
+    }
   } catch (err) {
     await cleanupPopup();
     throw err;
@@ -2298,7 +2435,7 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
           return { status: "login_required" };
         }
         const txt = document.body.innerText || "";
-        if (["竞争主持人", "竞争申请", "已有主持人", "竞争"].some((k) => txt.includes(k))) {
+        if (["竞争主持人", "竞争申请", "已有主持人"].some((k) => txt.includes(k))) {
           return { status: "other_host" };
         }
         if (["审核中", "已在审核", "申请审核中", "正在审核", "请勿重复提交", "已提交", "申请已提交"].some((k) => txt.includes(k))) {
@@ -2493,14 +2630,17 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
       const btnText = (submitBtn.innerText || submitBtn.value || "").trim();
       const p = window.__topicPinProbe || { network: [], toasts: [], alerts: [] };
       p.closeCalled = false;
+      p.network = [];
+      p.toasts = [];
+      p.alerts = [];
       return {
         status: "ready",
         btnText,
         coords: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
         mark: {
-          netLen: p.network.length,
-          toastLen: p.toasts.length,
-          alertLen: p.alerts.length,
+          netLen: 0,
+          toastLen: 0,
+          alertLen: 0,
         },
         url: location.href,
       };
@@ -2532,20 +2672,23 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
       return Boolean(btn);
     }).catch(() => false);
 
-    await clickDomSubmit();
+    const domClicked = await clickDomSubmit();
+    if (domClicked) submitClicked = true;
     // 若 DOM 点击 450ms 内未产生任何网络/提示/关闭/跳转响应，再按需启用 CDP 真实坐标点击兜底
     await sleepMs(450);
     const probeCheck = await readClaimInfoProbe(targetTabId, mark).catch(() => null);
     if (
       probeCheck &&
       !probeCheck.closeCalled &&
+      !probeCheck.pendingRequests &&
       (probeCheck.network || []).length === 0 &&
       (probeCheck.toasts || []).length === 0 &&
       (probeCheck.alerts || []).length === 0 &&
       String(probeCheck.url || "").includes("claim/info")
     ) {
       const hasDbg = await ensureDebugger();
-      await dispatchTrustedClick(targetTabId, submitTarget?.coords, hasDbg);
+      const trustedRes = await dispatchTrustedClick(targetTabId, submitTarget?.coords, hasDbg);
+      if (trustedRes !== false) submitClicked = true;
     }
 
     const avatarDesc = avatarRes?.cropConfirmed
@@ -2562,22 +2705,28 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
       await sleepMs(350);
       const tabInfo = await chrome.tabs.get(targetTabId).catch(() => null);
       if (!tabInfo) {
-        outcome = classifyClaimSubmitOutcome({ tabGone: true });
+        outcome = submitClicked
+          ? classifyClaimSubmitOutcome({ tabGone: true })
+          : { done: true, status: "failed", reason: "申请页面在提交前意外关闭" };
         break;
       }
       try {
         const snap = await readClaimInfoProbe(targetTabId, mark);
         lastBodySnippet = snap?.txt || "";
-        outcome = classifyClaimSubmitOutcome(snap);
+        outcome = classifyClaimSubmitOutcome(submitClicked ? snap : { ...snap, closeCalled: false });
         if (outcome.done) break;
       } catch {
         const tabAfter = await chrome.tabs.get(targetTabId).catch(() => null);
         if (!tabAfter) {
-          outcome = classifyClaimSubmitOutcome({ tabGone: true });
+          outcome = submitClicked
+            ? classifyClaimSubmitOutcome({ tabGone: true })
+            : { done: true, status: "failed", reason: "申请页面在提交前意外关闭" };
           break;
         }
         if (tabAfter.url && !tabAfter.url.includes("claim/info") && !tabAfter.url.includes("claim/apply")) {
-          outcome = classifyClaimSubmitOutcome({ url: tabAfter.url, stillHasSubmit: false });
+          outcome = submitClicked
+            ? classifyClaimSubmitOutcome({ url: tabAfter.url, stillHasSubmit: false })
+            : { done: true, status: "failed", reason: "申请页面在提交前发生跳转" };
           break;
         }
       }
@@ -2585,11 +2734,17 @@ async function applyForHostInTab(tabId, hashtag, cfg, fastMode = false) {
 
     await cleanupPopup();
     if (!outcome.done) {
+      if (submitClicked) {
+        return { status: "unknown", reason: `已点击提交但未检测到明确响应，停止重复申请 (页面内容: ${lastBodySnippet || "无变化"})` };
+      }
       return { status: "failed", reason: `点击提交后未检测到成功响应 (页面内容: ${lastBodySnippet || "无变化"})` };
     }
     return { status: outcome.status, ...(outcome.reason ? { reason: outcome.reason } : {}) };
   } catch (err) {
     await cleanupPopup();
+    if (submitClicked) {
+      return { status: "unknown", reason: `已点击提交但核验异常，停止重复申请: ${err.message || String(err)}` };
+    }
     return { status: "failed", reason: err.message || String(err) };
   }
 }
@@ -2671,9 +2826,12 @@ async function pinPostToTopicInTab(tabId, postUrl, objectId, query = "") {
       s.ride_hype_confirm = "0";
       if (!s.mid) s.mid = s.data;
       const body = new URLSearchParams(s).toString();
-      const xsrf = (document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "").split("=")[1] || "";
+      const xsrfEntry = document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "";
+      const xsrf = xsrfEntry ? xsrfEntry.slice("XSRF-TOKEN=".length) : "";
       const headers = { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" };
-      if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf);
+      if (xsrf) {
+        try { headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf); } catch { headers["X-XSRF-TOKEN"] = xsrf; }
+      }
       try {
         const r = await fetch("/ajax_claim/cardtitle", { method: "POST", headers, body, credentials: "include" });
         return await r.text();
@@ -2686,11 +2844,13 @@ async function pinPostToTopicInTab(tabId, postUrl, objectId, query = "") {
   for (let attempt = 1; attempt <= 3; attempt++) {
     if (attempt > 1) await sleepMs(10000 * (attempt - 1));
     let respText = await postCardTitle(0);
-    if (String(respText).includes("100002")) {
-      respText = await postCardTitle(1);
-    }
     let data = null;
     try { data = JSON.parse(respText); } catch {}
+    if (String(data?.code ?? "") === "100002") {
+      respText = await postCardTitle(1);
+      data = null;
+      try { data = JSON.parse(respText); } catch {}
+    }
     if (!data) {
       return { ok: false, error: `置顶接口返回非 JSON: ${String(respText).slice(0, 120)}` };
     }
@@ -2751,6 +2911,8 @@ async function processSingleTopicPinTask(task, cfg, tabOrGetter) {
       topics: [...updatedTopics, ...(task.topics || []).slice(updatedTopics.length)],
     });
   };
+  let completedAllTopics = false;
+  try {
   for (const topicItem of task.topics || []) {
     if (!["pending", "applied"].includes(topicItem.status)) {
       updatedTopics.push(topicItem);
@@ -2947,6 +3109,14 @@ async function processSingleTopicPinTask(task, cfg, tabOrGetter) {
       note: topicItem.status === "applied" ? "审核中，等待权限生效" : "暂未检测到入口，继续等待",
     });
   }
+  completedAllTopics = true;
+  } finally {
+    if (!completedAllTopics && updatedTopics.length > 0) {
+      // 异常中途退出前将已处理完成的前序话题状态落盘，防止重试时重复申请或丢失置顶结果
+      const mergedTopics = [...updatedTopics, ...(task.topics || []).slice(updatedTopics.length)];
+      await updateTopicPinTask(task.id, { topics: mergedTopics }).catch(() => {});
+    }
+  }
 
   const nextTask = { ...task, topics: updatedTopics };
   const nextStatus = summarizeTaskStatus(nextTask);
@@ -3006,15 +3176,15 @@ async function processTopicPinQueue() {
       reportTopicPin(`准备处理 ${runnable.length} 条话题置顶`, 5, true, "running");
       try {
         await withTopicPinBrowserLock(async () => {
-          let lazyTab = null;
           const getLazyWorkerTabId = async (initialUrl = "https://weibo.com/") => {
-            if (!lazyTab?.id) {
-              lazyTab = await ensureTopicPinWorkerTab(initialUrl);
-            }
-            return lazyTab.id;
+            const tab = await ensureTopicPinWorkerTab(initialUrl);
+            return tab.id;
           };
           for (let idx = 0; idx < runnable.length; idx++) {
-            const task = runnable[idx];
+            const staleTask = runnable[idx];
+            const latestTasks = await getTopicPinTasks();
+            const task = latestTasks.find((t) => t && t.id === staleTask.id);
+            if (!task || !["pending", "waiting_review"].includes(task.status)) continue;
             const firstTag = task?.topics?.[0]?.hashtag ? `#${task.topics[0].hashtag}#` : `任务 ${idx + 1}`;
             reportTopicPin(
               `置顶 ${idx + 1}/${runnable.length} · ${firstTag}`,
@@ -3110,28 +3280,90 @@ async function enqueueTopicPinTask({ mode, postUrl, text = "", hashtags = [], is
     error: "",
   };
 
+  let duplicateTask = null;
   await withTopicPinMutation(async () => {
     const tasks = await getTopicPinTasks();
+    if ((mode === "auto_publish" || mode === "auto_monitor") && postUrl) {
+      const existing = tasks.find((t) => t && t.postUrl === postUrl && (t.mode === "auto_publish" || t.mode === "auto_monitor"));
+      if (existing) {
+        duplicateTask = existing;
+        if (monitorPostId) {
+          await chrome.storage.local.set({ topicPinLastPostId: monitorPostId }).catch(() => {});
+        }
+        return;
+      }
+    }
     await saveTopicPinTasks([newTask, ...tasks], monitorPostId);
   });
+  if (duplicateTask) return duplicateTask;
 
   processTopicPinQueue().catch((err) => topicPinLog(`队列调度异常: ${err.message}`, "error"));
   return newTask;
 }
 
-async function maybeEnqueueAutoPinForPublishedPost({ postUrl, content, account }) {
+function normalizeTopicAccountName(name) {
+  return String(name || "").trim().replace(/^@+/, "").toLowerCase();
+}
+
+function matchesAutoPinTargetAccount({ account = "", postUrl = "" }, cfg = {}) {
+  const targetName = normalizeTopicAccountName(cfg.hostAccountName);
+  const targetUid = String(cfg.monitorUid || "").trim();
+  const postAccount = normalizeTopicAccountName(account);
+  let postUid = "";
+  try {
+    postUid = String(parseWeiboPostUrl(postUrl)?.uid || "").trim();
+  } catch {
+    postUid = "";
+  }
+
+  if (postAccount && targetName) {
+    if (postAccount === targetName) {
+      return { matched: true, postUid, reason: `账号名匹配 (${account})` };
+    }
+    return {
+      matched: false,
+      postUid,
+      reason: `发博账号 [${account}] 与配置的本账号昵称 [${cfg.hostAccountName}] 不匹配`,
+    };
+  }
+
+  if (targetUid && postUid) {
+    if (postUid === targetUid) {
+      return { matched: true, postUid, reason: `UID 匹配 (${postUid})` };
+    }
+    return {
+      matched: false,
+      postUid,
+      reason: `发博 UID [${postUid}] 与配置的监控 UID [${targetUid}] 不匹配`,
+    };
+  }
+
+  return {
+    matched: false,
+    postUid,
+    reason: `无法确认发博账号归属目标账号 [${cfg.hostAccountName || targetUid || "未配置"}]`,
+  };
+}
+
+async function maybeEnqueueAutoPinForPublishedPost({ postUrl, content, account, isVote = false }) {
   const cfg = await getTopicPinConfig();
   if (!cfg.autoPinOnPublish) return null;
   if (!postUrl || String(postUrl).includes("mock_dryrun_")) return null;
+  if (!/weibo\.com\/|weibo\.cn\//i.test(String(postUrl))) return null;
+  const accountMatch = matchesAutoPinTargetAccount({ account, postUrl }, cfg);
+  if (!accountMatch.matched) {
+    topicPinLog(`跳过发博自动入队: ${accountMatch.reason}`, "info");
+    return null;
+  }
   const hashtags = extractHashtagsFromText(content);
   if (hashtags.length === 0) return null;
-  topicPinLog(`发博成功 [${account || "默认"}]，自动加入话题置顶队列 (${hashtags.map((h) => `#${h}#`).join(" ")})`);
+  topicPinLog(`发博成功 [${account || accountMatch.postUid || "默认"}]，自动加入话题置顶队列 (${hashtags.map((h) => `#${h}#`).join(" ")})`);
   return enqueueTopicPinTask({
     mode: "auto_publish",
     postUrl,
     text: content,
     hashtags,
-    isVote: false,
+    isVote: Boolean(isVote),
     autoPin: true,
   });
 }
@@ -3184,7 +3416,10 @@ async function handleManualApplyHost({ input, fastMode = false, autoPin = false 
 }
 
 async function checkWeiboMonitorOnce({ manual = false } = {}) {
-  if (topicMonitorRunningPromise) return topicMonitorRunningPromise;
+  if (topicMonitorRunningPromise) {
+    if (!manual) topicMonitorNeedRearm = true;
+    return topicMonitorRunningPromise;
+  }
 
   const runPromise = (async () => {
     const cfg = await getTopicPinConfig();
@@ -3240,9 +3475,12 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
           if (isLoginUrl(location.href)) {
             return { ok: false, loginRequired: true, error: "微博登录态失效，请先在当前浏览器登录 weibo.com" };
           }
-          const xsrf = (document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "").split("=")[1] || "";
+          const xsrfEntry = document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("XSRF-TOKEN=")) || "";
+          const xsrf = xsrfEntry ? xsrfEntry.slice("XSRF-TOKEN=".length) : "";
           const headers = { Accept: "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest" };
-          if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf);
+          if (xsrf) {
+            try { headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf); } catch { headers["X-XSRF-TOKEN"] = xsrf; }
+          }
 
           const parseJsonResp = async (url) => {
             try {
@@ -3311,12 +3549,13 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
             return { ok: true, source: "timeline", ...toPost(feedMatch) };
           }
 
-          // 3. DOM 兜底（排除置顶卡片）
-          const anchors = Array.from(document.querySelectorAll(`a[href*="/${uid}/"]`));
+          // 3. DOM 兜底（排除置顶卡片与导航/个人主页路由）
+          const anchors = Array.from(document.querySelectorAll(`article a[href*="/${uid}/"], [mid] a[href*="/${uid}/"], [data-mid] a[href*="/${uid}/"], [class*="Feed_wrap"] a[href*="/${uid}/"], .card-wrap a[href*="/${uid}/"]`));
           for (const a of anchors) {
             const m = String(a.getAttribute("href") || a.href || "").match(new RegExp(`/${uid}/([A-Za-z0-9]+)`));
-            if (!m) continue;
+            if (!m || /^(?:profile|home|follow|fans|info|manage|u|p|ttarticle)$/i.test(m[1])) continue;
             const card = a.closest("article, [mid], [data-mid], [class*='Feed_wrap'], .card-wrap");
+            if (!card) continue;
             const cardText = String(card?.innerText || "");
             if (cardText.includes("置顶") && anchors.length > 1) continue;
             const mid = card?.getAttribute?.("mid") || card?.getAttribute?.("data-mid") || m[1];
@@ -3345,7 +3584,7 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
         const reason = res?.error || "未获取到最新微博";
         topicPinLog(`主页巡检失败: ${reason}`, res?.loginRequired ? "error" : "warn");
         await saveTopicMonitorStatus({ lastRunAt: Date.now(), ok: false, newPost: false, reason }).catch(() => {});
-        return { ok: false, loginRequired: Boolean(res?.loginRequired), reason };
+        return { ok: false, loginRequired: Boolean(res?.loginRequired), reason, alreadyLogged: true };
       }
 
       const resolvedIsVote = Boolean(res.post.isVote) || isVotePostPayload(res.postRaw || null, res.post.text);
@@ -3387,9 +3626,11 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
       const reason = err?.message || String(err);
       topicPinLog(`主页巡检异常: ${reason}`, "error");
       await saveTopicMonitorStatus({ lastRunAt: Date.now(), ok: false, newPost: false, reason }).catch(() => {});
-      return { ok: false, reason };
+      return { ok: false, reason, alreadyLogged: true };
     } finally {
-      if (!manual && !stoppedBySchedule) {
+      const needRearm = (!manual || topicMonitorNeedRearm) && !stoppedBySchedule;
+      topicMonitorNeedRearm = false;
+      if (needRearm) {
         const latestCfg = await getTopicPinConfig().catch(() => cfg);
         if (shouldMonitorAlarmBeArmed(latestCfg)) {
           const existing = await getChromeAlarm(TOPIC_PIN_ALARM_MONITOR);

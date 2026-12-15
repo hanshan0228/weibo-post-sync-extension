@@ -17,7 +17,8 @@ function harness(initial = {}) {
         if (callback) callback(value);
         return Promise.resolve(value);
       },
-      async set(value) { data = { ...data, ...structuredClone(value) }; calls.push(['storage', structuredClone(value)]); }
+      async set(value) { data = { ...data, ...structuredClone(value) }; calls.push(['storage', structuredClone(value)]); },
+      async remove(keys) { for (const k of [].concat(keys || [])) delete data[k]; }
     } },
     declarativeNetRequest: { async updateDynamicRules() {} },
     runtime: { onInstalled: event, onStartup: event, onMessage: { addListener(fn) { listeners.push(fn); } },
@@ -805,6 +806,7 @@ test('静默后台标签页发博挂载防降速并在结束后卸载debugger', 
   const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: true, silentMode: true, selectedTasks: [task] })})`);
   assert.equal(summary.rehearsed, 1);
   assert.ok(debuggerCalls.some((c) => c[0] === 'attach' && c[1] === 123), '静默发博前应挂载防降速debugger');
+  assert.ok(debuggerCalls.some((c) => c[0] === 'cmd' && c[1] === 123 && c[2] === 'Emulation.setFocusEmulationEnabled'), '应发送聚焦模拟保活命令');
   assert.ok(debuggerCalls.some((c) => c[0] === 'detach' && c[1] === 123), '静默发博结束后应卸载debugger');
 });
 
@@ -1025,6 +1027,98 @@ test('writeTencentCellQuietly遇到文档标签页已关闭时自动重开并完
   const res = await h.run(`writeTencentCellQuietly(77, 'H14', 'https://weibo.com/123/Mock', 's1', {}, 'https://docs.qq.com/sheet/MOCK')`);
   assert.equal(res.ok, true);
   assert.equal(res.cell, 'H14');
+});
+
+test('writeTencentCellQuietly遇到Frame with ID 0 was removed且标签页仍存活时等待稳态并静默重试成功', async () => {
+  const h = harness();
+  h.run(`let attempts = 0;
+    let awakeCalls = 0;
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete', active: false, discarded: false });
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete' });
+    holdBackgroundTabAwake = async () => { awakeCalls += 1; return true; };
+    executeInTabDirect = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+      return { ok: true, cell: 'H6', verified: 'https://weibo.com/123/MockH6' };
+    };
+    globalThis.__attempts = () => attempts;
+    globalThis.__awakeCalls = () => awakeCalls;`);
+  const res = await h.run(`writeTencentCellQuietly(77, 'H6', 'https://weibo.com/123/MockH6', 's1', {}, 'https://docs.qq.com/sheet/MOCK')`);
+  assert.equal(res.ok, true);
+  assert.equal(res.cell, 'H6');
+  assert.equal(h.run('__attempts()'), 2);
+  assert.equal(h.run('__awakeCalls()'), 0);
+  assert.equal(h.calls.some((c) => c[0] === 'tab.update' && c[2]?.active === true), false);
+});
+
+test('writeTencentCellQuietly遇到Frame with ID 0 was removed且标签页已销毁时自动重开并完成写回', async () => {
+  const h = harness();
+  h.run(`let attempts = 0;
+    chrome.tabs.get = async (id) => {
+      if (id === 77) throw new Error('No tab with id: 77');
+      return { id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete', active: false, discarded: false };
+    };
+    findOrCreateTab = async (_base, url, active, onCreate) => {
+      const tab = { id: 199, url, status: 'loading', active: false };
+      if (onCreate) onCreate(tab);
+      return tab;
+    };
+    globalThis.__waitCalls = [];
+    waitForTabLoaded = async (id, timeout, expectNav) => {
+      globalThis.__waitCalls.push({ id, timeout, expectNav });
+      return { id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete' };
+    };
+    executeInTabDirect = async (tabId) => {
+      attempts += 1;
+      if (tabId === 77) throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+      return { ok: true, cell: 'H6', verified: 'https://weibo.com/123/MockH6' };
+    };`);
+  const res = await h.run(`writeTencentCellQuietly(77, 'H6', 'https://weibo.com/123/MockH6', 's1', {}, 'https://docs.qq.com/sheet/MOCK')`);
+  assert.equal(res.ok, true);
+  assert.equal(res.cell, 'H6');
+  assert.equal(h.run('globalThis.__waitCalls[0].id'), 199);
+  assert.equal(h.run('globalThis.__waitCalls[0].expectNav'), true);
+});
+
+test('writeTencentCellQuietly连续两次Frame removed时在后台静默重载并挂载保活完成写回', async () => {
+  const h = harness();
+  h.run(`let attempts = 0;
+    let awakeCalls = 0;
+    let releaseCalls = 0;
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete', active: false, discarded: false });
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete' });
+    holdBackgroundTabAwake = async () => { awakeCalls += 1; return true; };
+    releaseBackgroundTab = async () => { releaseCalls += 1; };
+    executeInTabDirect = async () => {
+      attempts += 1;
+      if (attempts <= 2) throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+      return { ok: true, cell: 'H6', verified: 'https://weibo.com/123/MockH6' };
+    };
+    globalThis.__stats = () => ({ attempts, awakeCalls, releaseCalls });`);
+  const res = await h.run(`writeTencentCellQuietly(77, 'H6', 'https://weibo.com/123/MockH6', 's1', {}, 'https://docs.qq.com/sheet/MOCK')`);
+  assert.equal(res.ok, true);
+  assert.equal(res.cell, 'H6');
+  const stats = h.run('__stats()');
+  assert.equal(stats.attempts, 3);
+  assert.equal(stats.awakeCalls, 1);
+  assert.equal(stats.releaseCalls, 1);
+  assert.equal(h.calls.some((c) => c[0] === 'tab.update' && c[2]?.active === true), false);
+});
+
+test('writeTencentCellQuietly遇到Frame removed后发现跳转到登录页时立即报错不盲目重试', async () => {
+  const h = harness();
+  h.run(`let attempts = 0;
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/desktop/login?from=doc', status: 'complete', active: false });
+    executeInTabDirect = async () => {
+      attempts += 1;
+      throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+    };
+    globalThis.__attempts = () => attempts;`);
+  await assert.rejects(
+    h.run(`writeTencentCellQuietly(77, 'H6', 'https://weibo.com/123/MockH6', 's1', {}, 'https://docs.qq.com/sheet/MOCK')`),
+    /登录页/
+  );
+  assert.equal(h.run('__attempts()'), 1);
 });
 
 test('autoRetryUnwrittenReceipts在空闲心跳时自动补写待补写回执并跳过永久阻断项', async () => {
@@ -1610,13 +1704,17 @@ test('放行开关 allowDuplicateBypass 可跳过15分钟台账锁与12小时同
   assert.deepEqual(h.data.__publishClaims__, {});
 });
 
-test('scanDocTasks 复用已打开文档页时强制 bypassCache 刷新并等待运行时就绪，避免读取旧缓存', async () => {
+test('scanDocTasks 复用已打开腾讯文档页时不刷新也不新开临时页，等待运行时就绪后直扫', async () => {
   const h = harness();
   h.run(`
     globalThis.__reloads = [];
     globalThis.__waits = [];
+    globalThis.__created = [];
+    globalThis.__removed = [];
     globalThis.__extractCount = 0;
     chrome.tabs.reload = async (id, opts) => { globalThis.__reloads.push({ id, opts }); };
+    chrome.tabs.create = async (opts) => { globalThis.__created.push(opts); return { id: 123, ...opts }; };
+    chrome.tabs.remove = async (id) => { globalThis.__removed.push(id); };
     findOrCreateTab = async () => ({ id: 88, url: 'https://docs.qq.com/sheet/MOCK?tab=t1', status: 'complete' });
     waitForTabLoaded = async (id, timeout, expectNav) => {
       globalThis.__waits.push({ id, timeout, expectNav });
@@ -1640,28 +1738,35 @@ test('scanDocTasks 复用已打开文档页时强制 bypassCache 刷新并等待
   const tasks = await h.run(`scanDocTasks({ docs: [{ id: 'd1', name: '测试表', url: 'https://docs.qq.com/sheet/MOCK?tab=t1', linkCol: 'E' }] })`);
   assert.equal(tasks.length, 1);
   assert.equal(tasks[0].content, '修改后的最新正文');
-  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__reloads'))), [{ id: 88, opts: { bypassCache: true } }]);
-  assert.equal(h.run('globalThis.__waits[0].expectNav'), true);
+  assert.equal(h.run('globalThis.__reloads.length'), 0);
+  assert.equal(h.run('globalThis.__created.length'), 0);
+  assert.equal(h.run('globalThis.__waits[0].expectNav'), false);
   assert.equal(h.run('globalThis.__extractCount'), 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__removed'))), []);
 });
 
-test('scanDocTasks 前台激活的腾讯文档不原地刷新，改用临时后台页扫描并自动关闭', async () => {
+test('scanDocTasks 前台激活的腾讯文档优先直扫当前页；加载超时时兜底开临时后台页并自动关闭', async () => {
   const h = harness();
   h.run(`
     globalThis.__reloads = [];
     globalThis.__removed = [];
     globalThis.__usedTabIds = [];
+    let waitCount = 0;
     chrome.tabs.reload = async (id, opts) => { globalThis.__reloads.push({ id, opts }); };
     chrome.tabs.remove = async (id) => { globalThis.__removed.push(id); };
     findOrCreateTab = async () => ({ id: 88, active: true, url: 'https://docs.qq.com/sheet/MOCK?tab=t1', status: 'complete' });
-    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=t1', status: 'complete' });
+    waitForTabLoaded = async (id) => {
+      waitCount += 1;
+      if (waitCount === 1) throw new Error('页面加载超时');
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=t1', status: 'complete' };
+    };
     executeInTabDirect = async (id, fn) => {
       if (fn === directExtractDocTasks) {
         globalThis.__usedTabIds.push(id);
         return {
           ok: true,
           docTitle: '前台文档',
-          tasks: [{ row: 2, targetCell: 'E2', account: '测试账号', content: '后台临时页最新正文', targetSheetId: 't1' }],
+          tasks: [{ row: 2, targetCell: 'E2', account: '测试账号', content: '兜底临时页最新正文', targetSheetId: 't1' }],
         };
       }
       return { ok: true };
@@ -1669,7 +1774,7 @@ test('scanDocTasks 前台激活的腾讯文档不原地刷新，改用临时后�
   `);
   const tasks = await h.run(`scanDocTasks({ docs: [{ id: 'd1', name: '测试表', url: 'https://docs.qq.com/sheet/MOCK?tab=t1', linkCol: 'E' }] })`);
   assert.equal(tasks.length, 1);
-  assert.equal(tasks[0].content, '后台临时页最新正文');
+  assert.equal(tasks[0].content, '兜底临时页最新正文');
   assert.equal(h.run('globalThis.__reloads.length'), 0);
   assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__usedTabIds'))), [123]);
   assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__removed'))), [123]);
@@ -1828,7 +1933,7 @@ test('钉钉含团队列时默认只保留新浪热点团队（兼容合并单�
   assert.deepEqual(Array.from(res.tasks.map((t) => t.account)), ['热点号1', '热点号2']);
 });
 
-test('单行多账号（如 瑞峰财经/新浪出行）同发一条内容并将全部回执链接写回同一单元格', async () => {
+test('单行多账号（如 瑞峰财经、新浪出行）同发一条内容并将全部回执链接写回同一单元格', async () => {
   const docUrl = 'https://docs.qq.com/sheet/DVkdxU1RPeFRsWEtw?tab=3r8plo';
   const snapshot = {
     sheetId: '3r8plo',
@@ -1837,7 +1942,7 @@ test('单行多账号（如 瑞峰财经/新浪出行）同发一条内容并将
     accountCol: 0,
     contentCol: 1,
     linkCol: 7,
-    account: '瑞峰财经/新浪出行',
+    account: '瑞峰财经、新浪出行',
     content: '多账号同单元格发布测试正文',
     link: '',
   };
@@ -1849,7 +1954,7 @@ test('单行多账号（如 瑞峰财经/新浪出行）同发一条内容并将
     row: 14,
     targetCell: 'H14',
     targetSheetId: '3r8plo',
-    account: '瑞峰财经/新浪出行',
+    account: '瑞峰财经、新浪出行',
     content: '多账号同单元格发布测试正文',
     writeSnapshot: snapshot,
   };
@@ -1895,6 +2000,62 @@ test('单行多账号（如 瑞峰财经/新浪出行）同发一条内容并将
   assert.deepEqual(ledgerAccounts, ['新浪出行', '瑞峰财经']);
   assert.equal(h.data.scheduledTasks[0].writeBackOk, true);
   assert.equal(h.data.scheduledTasks[0].postUrl, 'https://weibo.com/111111/POST1\nhttps://weibo.com/222222/POST2');
+});
+
+test('斜杠分隔账号（如 瑞峰财经/新浪出行）默认只取第一个账号发布，不双发', async () => {
+  const docUrl = 'https://docs.qq.com/sheet/DVkdxU1RPeFRsWEtw?tab=3r8plo';
+  const task = {
+    id: 'sched_slash_primary_1',
+    fromSchedule: true,
+    docUrl,
+    docName: '斜杠备选测试表',
+    row: 15,
+    targetCell: 'H15',
+    targetSheetId: '3r8plo',
+    account: '瑞峰财经/新浪出行',
+    content: '斜杠备选账号默认发第一个测试正文',
+    writeSnapshot: {
+      sheetId: '3r8plo',
+      row: 15,
+      headerRow: 1,
+      accountCol: 0,
+      contentCol: 1,
+      linkCol: 7,
+      account: '瑞峰财经/新浪出行',
+      content: '斜杠备选账号默认发第一个测试正文',
+      link: '',
+    },
+  };
+  const h = harness({ __publishClaims__: {}, scheduledTasks: [task] });
+  stubPipeline(h);
+  h.run(`
+    globalThis.__testCapturedPostTask = null;
+    globalThis.__testWrittenCells = [];
+    executeInTabDirect = async (_id, func, args) => {
+      if (func === directPostToWeiboPlatform) {
+        globalThis.__testCapturedPostTask = args[0];
+        return {
+          ok: true,
+          postUrl: 'https://weibo.com/111111/PRIMARY1',
+          postUrlsByAccount: { '瑞峰财经': 'https://weibo.com/111111/PRIMARY1' },
+          postEntries: [{ nick: '瑞峰财经', normNick: '瑞峰财经', url: 'https://weibo.com/111111/PRIMARY1' }],
+        };
+      }
+      if (func === directWriteCellToDoc) {
+        globalThis.__testWrittenCells.push({ cell: args[0], value: args[1] });
+        return { ok: true, cell: args[0], verified: args[1] };
+      }
+      return { ok: true };
+    };
+  `);
+
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, docUrl, selectedTasks: [task] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(summary.writtenBack, 1);
+  assert.equal(h.context.__testCapturedPostTask.account, '瑞峰财经');
+  assert.equal(h.context.__testCapturedPostTask.accounts, undefined);
+  assert.equal(h.context.__testWrittenCells[0].value, 'https://weibo.com/111111/PRIMARY1');
+  assert.deepEqual(h.data.publishLedger.map((x) => x.resolvedAccount), ['瑞峰财经']);
 });
 
 test('handleRetryWriteBack 对同单元格多条未写回回执合并写回同一单元格', async () => {
@@ -2054,6 +2215,1168 @@ test('updateActionErrorBadge 仅统计定时管理中的异常任务数（status
   assert.equal(clearedCount, 0);
   assert.deepEqual(badgeCalls, [{ type: 'text', text: '' }]);
 });
+
+test('verifyCurrentDocumentTasks 在文档标签页加载阶段被关闭时自动重开并完成复核', async () => {
+  const h = harness();
+  const snapshot = { sheetId: 'mock_sheet', row: 2, linkCol: 4, contentCol: 1, accountCol: 0, headerRow: 1, content: 'Mock正文', account: 'Mock账号', link: '' };
+  h.run(`
+    globalThis.__reopenCalls = 0;
+    chrome.tabs.get = async (id) => {
+      if (id === 1004341014) throw new Error('No tab with id: ' + id);
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false };
+    };
+    chrome.tabs.reload = async (id) => {
+      if (id === 1004341014) throw new Error('No tab with id: ' + id);
+    };
+    findOrCreateTab = async () => {
+      globalThis.__reopenCalls += 1;
+      return { id: 888, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false };
+    };
+    waitForTabLoaded = async (id) => {
+      if (id === 1004341014) throw new Error('标签页 [' + id + '] 已关闭或不存在，无法继续注入');
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete' };
+    };
+    executeInTabDirect = async (id, fn) => {
+      if (id === 1004341014) throw new Error('标签页 [' + id + '] 已关闭或不存在，无法继续注入');
+      if (fn === directExtractDocTasks) {
+        return { ok: true, tasks: [{ row: 2, targetCell: 'E2', targetSheetId: 'mock_sheet', account: 'Mock账号', content: 'Mock正文', imgUrls: [], writeSnapshot: ${JSON.stringify(snapshot)} }] };
+      }
+      return { ok: true };
+    };
+  `);
+  const item = {
+    task: { ...task },
+    taskDocUrl: task.docUrl,
+    taskSheetId: task.targetSheetId,
+    resolvedAccount: task.account,
+  };
+  await h.run(`verifyCurrentDocumentTasks({ id: 1004341014, active: false }, [${JSON.stringify(item)}], (x) => x)`);
+  assert.equal(h.run('globalThis.__reopenCalls'), 1);
+});
+
+test('verifyCurrentDocumentTasks 重开标签页在加载中再次被关闭时自动新建标签页重试成功', async () => {
+  const h = harness();
+  const snapshot = { sheetId: 'mock_sheet', row: 2, linkCol: 4, contentCol: 1, accountCol: 0, headerRow: 1, content: 'Mock正文', account: 'Mock账号', link: '' };
+  h.run(`
+    globalThis.__createdTabs = 0;
+    chrome.tabs.get = async (id) => {
+      if (id === 1004347940 || id === 1004347949) throw new Error('No tab with id: ' + id);
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false };
+    };
+    findOrCreateTab = async () => ({ id: 1004347949, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'loading', active: false });
+    chrome.tabs.create = async (opts) => {
+      globalThis.__createdTabs += 1;
+      return { id: 950 + globalThis.__createdTabs, ...opts, status: 'loading' };
+    };
+    waitForTabLoaded = async (id) => {
+      if (id === 1004347940 || id === 1004347949) throw new Error('标签页 [' + id + '] 已关闭或不存在，无法继续注入');
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete' };
+    };
+    executeInTabDirect = async (id, fn) => {
+      if (id === 1004347940 || id === 1004347949) throw new Error('标签页 [' + id + '] 已关闭或不存在，无法继续注入');
+      if (fn === directExtractDocTasks) {
+        return { ok: true, tasks: [{ row: 2, targetCell: 'E2', targetSheetId: 'mock_sheet', account: 'Mock账号', content: 'Mock正文', imgUrls: [], writeSnapshot: ${JSON.stringify(snapshot)} }] };
+      }
+      return { ok: true };
+    };
+  `);
+  const item = {
+    task: { ...task },
+    taskDocUrl: task.docUrl,
+    taskSheetId: task.targetSheetId,
+    resolvedAccount: task.account,
+  };
+  const res = await h.run(`verifyCurrentDocumentTasks({ id: 1004347940, active: false }, [${JSON.stringify(item)}], (x) => x)`);
+  assert.equal(h.run('globalThis.__createdTabs'), 1);
+  assert.equal(res.tabId, 951);
+});
+
+test('findOrCreateTab 跳过 ephemeralDocTabIds 中的临时文档标签页避免并发劫持', async () => {
+  const h = harness();
+  h.run(`
+    ephemeralDocTabIds.add(5001);
+    chrome.tabs.query = async () => [
+      { id: 5001, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false },
+      { id: 5002, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false },
+    ];
+  `);
+  const chosen = await h.run(`findOrCreateTab('https://docs.qq.com/sheet/MOCK', 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', false)`);
+  assert.equal(chosen.id, 5002);
+});
+
+test('waitForTabLoaded 遇到 chrome.tabs.onReplaced 替换标签页 ID 时自动切换追踪新标签页', async () => {
+  const h = harness();
+  h.run(`
+    replacedTabIdMap.set(1004347940, { nextId: 1004348888, ts: Date.now() });
+    chrome.tabs.get = async (id) => {
+      if (id === 1004347940) throw new Error('No tab with id: 1004347940');
+      return { id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete', discarded: false };
+    };
+  `);
+  const loaded = await h.run(`waitForTabLoaded(1004347940, 5000, false)`);
+  assert.equal(loaded.id, 1004348888);
+});
+
+test('executeInTabDirect 遇到 pendingUrl 或二次重定向短暂回到 loading 时继续等待就绪后成功注入', async () => {
+  const h = harness();
+  h.run(`
+    let getCount = 0;
+    let injectCount = 0;
+    chrome.tabs.get = async (id) => {
+      getCount += 1;
+      if (getCount === 1) {
+        return { id, url: 'https://docs.qq.com/sheet/MOCK', status: 'complete', discarded: false, pendingUrl: 'https://docs.qq.com/sheet/MOCK?tab=s1' };
+      }
+      if (getCount === 2) {
+        return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=s1', status: 'loading', discarded: false };
+      }
+      return { id, url: 'https://docs.qq.com/sheet/MOCK?tab=s1', status: 'complete', discarded: false };
+    };
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=s1', status: 'complete', discarded: false });
+    chrome.scripting.executeScript = async () => {
+      injectCount += 1;
+      return [{ result: { ok: true, hit: injectCount } }];
+    };
+    globalThis.__execCounts = () => ({ getCount, injectCount });
+  `);
+  const res = await h.run(`executeInTabDirect(1004348154, () => true, [], 'MAIN', '', false)`);
+  assert.equal(res.ok, true);
+  assert.equal(res.hit, 1);
+  assert.equal(h.run('__execCounts().injectCount'), 1);
+  assert.ok(h.run('__execCounts().getCount') >= 3);
+});
+
+test('verifyCurrentDocumentTasks 前台活跃腾讯文档已就绪时直接只读复核，不新建临时页也不原地刷新', async () => {
+  const h = harness();
+  const snapshot = { sheetId: 'mock_sheet', row: 2, linkCol: 4, contentCol: 1, accountCol: 0, headerRow: 1, content: 'Mock正文', account: 'Mock账号', link: '' };
+  h.run(`
+    globalThis.__reloadedIds = [];
+    globalThis.__createdCount = 0;
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: id === 500, discarded: false });
+    chrome.tabs.reload = async (id) => { globalThis.__reloadedIds.push(id); };
+    chrome.tabs.create = async (opts) => { globalThis.__createdCount += 1; return { id: 900 + globalThis.__createdCount, ...opts, status: 'complete' }; };
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete' });
+    executeInTabDirect = async (id, fn) => {
+      if (fn === directExtractDocTasks) {
+        return { ok: true, tasks: [{ row: 2, targetCell: 'E2', targetSheetId: 'mock_sheet', account: 'Mock账号', content: 'Mock正文', imgUrls: [], writeSnapshot: ${JSON.stringify(snapshot)} }] };
+      }
+      return { ok: true };
+    };
+  `);
+  const item = {
+    task: { ...task },
+    taskDocUrl: task.docUrl,
+    taskSheetId: task.targetSheetId,
+    resolvedAccount: task.account,
+  };
+  const res = await h.run(`verifyCurrentDocumentTasks({ id: 500, active: true }, [${JSON.stringify(item)}], (x) => x)`);
+  assert.equal(res.tabId, 500);
+  assert.equal(h.run('globalThis.__createdCount'), 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__reloadedIds'))), []);
+});
+
+test('verifyCurrentDocumentTasks 前台活跃文档尚未就绪时自动回退共享后台临时页，同会话多行复用同一临时页', async () => {
+  const h = harness();
+  const snapshot = { sheetId: 'mock_sheet', row: 2, linkCol: 4, contentCol: 1, accountCol: 0, headerRow: 1, content: 'Mock正文', account: 'Mock账号', link: '' };
+  h.run(`
+    globalThis.__reloadedIds = [];
+    globalThis.__removedIds = [];
+    globalThis.__createdCount = 0;
+    globalThis.__usedExtractTabs = [];
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: id === 500, discarded: false });
+    chrome.tabs.reload = async (id) => { globalThis.__reloadedIds.push(id); };
+    chrome.tabs.remove = async (id) => { globalThis.__removedIds.push(id); };
+    chrome.tabs.create = async (opts) => {
+      globalThis.__createdCount += 1;
+      return { id: 1004348153 + globalThis.__createdCount, ...opts, status: 'complete' };
+    };
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete' });
+    executeInTabDirect = async (id, fn) => {
+      if (fn === directExtractDocTasks) {
+        globalThis.__usedExtractTabs.push(id);
+        if (id === 500) {
+          throw new Error('目标标签页 [500] 尚未就绪，已阻断注入');
+        }
+        return { ok: true, tasks: [{ row: 2, targetCell: 'E2', targetSheetId: 'mock_sheet', account: 'Mock账号', content: 'Mock正文', imgUrls: [], writeSnapshot: ${JSON.stringify(snapshot)} }] };
+      }
+      return { ok: true };
+    };
+    globalThis.__session = { freshDocs: new Map(), tempTabs: new Map() };
+  `);
+  const item = {
+    task: { ...task },
+    taskDocUrl: task.docUrl,
+    taskSheetId: task.targetSheetId,
+    resolvedAccount: task.account,
+  };
+  await h.run(`verifyCurrentDocumentTasks({ id: 500, active: true }, [${JSON.stringify(item)}], (x) => x, globalThis.__session)`);
+  await h.run(`verifyCurrentDocumentTasks({ id: 500, active: true }, [${JSON.stringify(item)}], (x) => x, globalThis.__session)`);
+  assert.equal(h.run('globalThis.__createdCount'), 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__reloadedIds'))), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__removedIds'))), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__usedExtractTabs'))), [500, 1004348154, 1004348154]);
+});
+
+test('verifyCurrentDocumentTasks 已就绪的腾讯文档不原地强刷，直接读取实时协同内存', async () => {
+  const h = harness();
+  const snapshot = { sheetId: 'mock_sheet', row: 2, linkCol: 4, contentCol: 1, accountCol: 0, headerRow: 1, content: 'Mock正文', account: 'Mock账号', link: '' };
+  h.run(`
+    globalThis.__reloads = [];
+    chrome.tabs.get = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete', active: false, discarded: false });
+    chrome.tabs.reload = async (id, opts) => { globalThis.__reloads.push({ id, opts }); };
+    waitForTabLoaded = async (id) => ({ id, url: 'https://docs.qq.com/sheet/MOCK?tab=mock_sheet', status: 'complete' });
+    executeInTabDirect = async (_id, fn) => {
+      if (fn === directExtractDocTasks) {
+        return { ok: true, tasks: [{ row: 2, targetCell: 'E2', targetSheetId: 'mock_sheet', account: 'Mock账号', content: 'Mock正文', imgUrls: [], writeSnapshot: ${JSON.stringify(snapshot)} }] };
+      }
+      return { ok: true };
+    };
+    globalThis.__session = { freshDocs: new Map(), tempTabs: new Map() };
+  `);
+  const item = {
+    task: { ...task },
+    taskDocUrl: task.docUrl,
+    taskSheetId: task.targetSheetId,
+    resolvedAccount: task.account,
+  };
+  await h.run(`verifyCurrentDocumentTasks({ id: 600, active: false }, [${JSON.stringify(item)}], (x) => x, globalThis.__session)`);
+  await h.run(`verifyCurrentDocumentTasks({ id: 600, active: false }, [${JSON.stringify(item)}], (x) => x, globalThis.__session)`);
+  assert.equal(h.run('globalThis.__reloads.length'), 0);
+});
+
+test('startPipeline 静默后台模式发博自动挂载防降速并在结束后卸载，防止后台60秒定时器节流超时', async () => {
+  const h = harness();
+  stubPipeline(h, { ok: true, postUrl: 'https://weibo.com/123456/AwakeOk01', dryRun: false });
+  h.run(`
+    globalThis.__awakeCalls = 0;
+    globalThis.__releaseCalls = 0;
+    holdBackgroundTabAwake = async () => { globalThis.__awakeCalls += 1; return true; };
+    releaseBackgroundTab = async () => { globalThis.__releaseCalls += 1; };
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ silentMode: true, dryRun: false, selectedTasks: [task] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(h.run('globalThis.__awakeCalls'), 1);
+  assert.equal(h.run('globalThis.__releaseCalls'), 1);
+});
+
+test('startPipeline 前台可见模式发博不挂载 debugger，避免弹出顶部调试横幅', async () => {
+  const h = harness();
+  stubPipeline(h, { ok: true, postUrl: 'https://weibo.com/123456/NoBanner01', dryRun: false });
+  h.run(`
+    globalThis.__awakeCalls = 0;
+    holdBackgroundTabAwake = async () => { globalThis.__awakeCalls += 1; return true; };
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ silentMode: false, dryRun: false, selectedTasks: [task] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(h.run('globalThis.__awakeCalls'), 0);
+});
+
+test('startPipeline 注入发博报 Frame with ID 0 was removed 且标签页被关闭时，重开同源页核对未提交后自动重试成功', async () => {
+  const h = harness();
+  stubPipeline(h, { ok: true, postUrl: 'https://weibo.com/123456/FrameReopen01', dryRun: false });
+  h.run(`
+    let closedOldTab = false;
+    let nextTabId = 123;
+    let postAttempts = 0;
+    chrome.tabs.create = async (opts) => {
+      const id = nextTabId;
+      nextTabId += 1;
+      return { id, url: opts?.url || 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' };
+    };
+    chrome.tabs.get = async (id) => {
+      if (id === 123 && closedOldTab) throw new Error('No tab with id: 123');
+      return { id, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete', discarded: false };
+    };
+    const prevExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        postAttempts += 1;
+        if (postAttempts === 1) {
+          closedOldTab = true;
+          throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+        }
+        return { ok: true, postUrl: 'https://weibo.com/123456/FrameReopen01', dryRun: false };
+      }
+      if (typeof fn === 'function' && fn !== directCheckWeiboPlatformReady && fn !== directWriteCellToDoc && fn !== directCopyPublishPageResult && fn !== directRecoverPublishedWeiboUrl) {
+        return { submitted: false };
+      }
+      return prevExec(id, fn, ...rest);
+    };
+    globalThis.__postAttempts = () => postAttempts;
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ silentMode: true, dryRun: false, selectedTasks: [task] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(h.run('__postAttempts()'), 2);
+});
+
+test('startPipeline 注入发博报 Frame with ID 0 was removed 且检测到跳转登录页时，识别为 needLogin 提示登录', async () => {
+  const h = harness();
+  stubPipeline(h);
+  h.run(`
+    let jumpedToLogin = false;
+    chrome.tabs.get = async (id) => ({
+      id,
+      url: jumpedToLogin ? 'https://cas.erp.sina.com.cn/login?service=https%3A%2F%2Fai-publish-platform.weibo.com%2F' : 'https://ai-publish-platform.weibo.com/#/post',
+      status: 'complete',
+      discarded: false,
+    });
+    const prevExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        jumpedToLogin = true;
+        throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+      }
+      return prevExec(id, fn, ...rest);
+    };
+  `);
+  await assert.rejects(
+    h.run(`startPipeline(${JSON.stringify({ silentMode: true, dryRun: false, selectedTasks: [task] })})`),
+    /登录页/
+  );
+});
+
+test('holdBackgroundTabAwake 遇到 already attached 时先解绑再重挂并发送 active 生命周期保活', async () => {
+  const h = harness();
+  const dbgCalls = [];
+  let attachCalls = 0;
+  h.chrome.debugger = {
+    attach: async (target, version) => {
+      attachCalls += 1;
+      dbgCalls.push(['attach', target.tabId, version, attachCalls]);
+      if (attachCalls === 1) throw new Error('Another debugger is already attached to the tab with id: 321.');
+    },
+    detach: async (target) => { dbgCalls.push(['detach', target.tabId]); },
+    sendCommand: async (target, method, params) => { dbgCalls.push(['cmd', target.tabId, method, params]); },
+  };
+  const ok = await h.run(`holdBackgroundTabAwake(321)`);
+  assert.equal(ok, true);
+  assert.equal(attachCalls, 2);
+  assert.ok(dbgCalls.some((c) => c[0] === 'detach' && c[1] === 321));
+  assert.ok(dbgCalls.some((c) => c[0] === 'cmd' && c[1] === 321 && c[2] === 'Emulation.setFocusEmulationEnabled' && c[3]?.enabled === true));
+  assert.ok(dbgCalls.some((c) => c[0] === 'cmd' && c[1] === 321 && c[2] === 'Page.setWebLifecycleState' && c[3]?.state === 'active'));
+});
+
+test('getOrCreateManagedSilentWeiboTab 在 tabs.reload 发现标签页已关闭时自动重建新标签页', async () => {
+  const h = harness({ __managedSilentWeiboTabId__: 1004341014 });
+  h.run(`
+    globalThis.__createdCount = 0;
+    chrome.tabs.get = async (id) => ({ id, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' });
+    chrome.tabs.update = async (id) => {
+      if (id === 1004341014) throw new Error('No tab with id: ' + id);
+      return { id };
+    };
+    chrome.tabs.create = async (opts) => {
+      globalThis.__createdCount += 1;
+      return { id: 900 + globalThis.__createdCount, ...opts };
+    };
+  `);
+  const tab = await h.run(`getOrCreateManagedSilentWeiboTab('https://ai-publish-platform.weibo.com/#/post')`);
+  assert.equal(tab.id, 901);
+  assert.equal(h.run('globalThis.__createdCount'), 1);
+  assert.equal(h.data.__managedSilentWeiboTabId__, 901);
+});
+
+test('残留弹窗重载重试期间标签页被关闭时自动重开并继续发布', async () => {
+  const h = harness();
+  stubPipeline(h);
+  h.run(`
+    let postAttempt = 0;
+    chrome.tabs.reload = async (id) => {
+      if (postAttempt === 1) throw new Error('No tab with id: ' + id);
+    };
+    executeInTabDirect = async (id, fn) => {
+      if (fn === directWriteCellToDoc) { chrome.runtime.sendMessage({ action: 'TEST_WRITE' }); return { ok: true }; }
+      if (fn === directPostToWeiboPlatform) {
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          return { ok: false, submitted: false, error: '页面存在未关闭的弹窗' };
+        }
+        return { ok: true, postUrl: 'https://weibo.com/123456/ReopenedAfterPopup' };
+      }
+      return { ok: true };
+    };
+    globalThis.__getPostAttempt = () => postAttempt;
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, selectedTasks: [task] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(summary.writtenBack, 1);
+  assert.equal(h.run('globalThis.__getPostAttempt()'), 2);
+});
+
+test('日志持久化：新流水线不清空历史日志，异常日志独立留存7天且按scope清理', async () => {
+  const h = harness();
+  stubPipeline(h, { ok: false, submitted: false, error: '首次报错样本' });
+  await assert.rejects(h.run(`startPipeline(${JSON.stringify({ dryRun: false, selectedTasks: [task] })})`), /首次报错样本/);
+
+  stubPipeline(h);
+  await h.run(`startPipeline(${JSON.stringify({ dryRun: true, selectedTasks: [task] })})`);
+
+  const logsAfterSecondRun = h.run('state.logs');
+  assert.ok(logsAfterSecondRun.some((l) => l.level === 'error' && String(l.detail).includes('首次报错样本')));
+  assert.ok(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(logsAfterSecondRun[0].time));
+
+  for (let k = 0; k < 420; k++) {
+    h.run(`appendLog('普通高频信息 ${k}', 'info')`);
+  }
+  await h.run('errorLogMutationQueue');
+
+  const statusResp = await h.send({ action: 'GET_PIPELINE_STATUS' });
+  assert.equal(statusResp.state.logs.length, 400);
+  assert.ok(statusResp.errorLogs.some((e) => String(e.detail).includes('首次报错样本')));
+
+  await h.send({ action: 'CLEAR_LOGS', scope: 'run' });
+  const afterRunClear = await h.send({ action: 'GET_PIPELINE_STATUS' });
+  assert.equal(afterRunClear.state.logs.length, 0);
+  assert.ok(afterRunClear.errorLogs.some((e) => String(e.detail).includes('首次报错样本')));
+
+  const now = Date.now();
+  await h.run(`chrome.storage.local.set({ errorLogs: [
+    { time: '01-01 00:00:00', timestamp: ${now - 8 * 24 * 60 * 60 * 1000}, detail: '超期旧异常', level: 'error' },
+    { time: '12-02 12:00:00', timestamp: ${now - 1000}, detail: '近期异常', level: 'error' }
+  ] })`);
+  const cleanRes = await h.run(`cleanupMaintenanceStorage(${now})`);
+  assert.equal(cleanRes.errorLogRemoved, 1);
+  assert.equal(h.data.errorLogs.length, 1);
+  assert.equal(h.data.errorLogs[0].detail, '近期异常');
+
+  await h.send({ action: 'CLEAR_LOGS', scope: 'error' });
+  const afterErrClear = await h.send({ action: 'GET_PIPELINE_STATUS' });
+  assert.equal(afterErrClear.errorLogs.length, 0);
+});
+
+test('散列发布提交后跳过结果页与微博列表取链，也不报错或写入空链接', async () => {
+  const h = harness();
+  stubPipeline(h);
+  let copyCalls = 0;
+  let wbListCalls = 0;
+  let writeBackCalls = 0;
+  h.run(`const prevExec = executeInTabDirect; executeInTabDirect = async (id, fn, args, ...rest) => {
+    if (fn === directPostToWeiboPlatform) {
+      return { ok: true, submitted: true, scatterPublish: true, skipLinkExtraction: true, postUrl: '', postEntries: [], accountMatched: true };
+    }
+    if (fn === directCopyPublishPageResult) { globalThis.__scatterCopyCalls = (globalThis.__scatterCopyCalls || 0) + 1; return { ok: false }; }
+    if (fn === directRecoverPublishedWeiboUrl) { globalThis.__scatterListCalls = (globalThis.__scatterListCalls || 0) + 1; return { ok: false }; }
+    if (fn === directWriteCellToDoc) { globalThis.__scatterWriteCalls = (globalThis.__scatterWriteCalls || 0) + 1; return { ok: true }; }
+    return prevExec(id, fn, args, ...rest);
+  };`);
+  const scatterTask = { ...task, row: 5, targetCell: 'H5', account: '新浪热点', content: '散列发布测试正文', scatterPublish: true };
+  const res = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [scatterTask] })})`);
+  assert.equal(res.published, 1);
+  assert.equal(res.writtenBack, 0);
+  copyCalls = h.run('globalThis.__scatterCopyCalls || 0');
+  wbListCalls = h.run('globalThis.__scatterListCalls || 0');
+  writeBackCalls = h.run('globalThis.__scatterWriteCalls || 0');
+  assert.equal(copyCalls, 0);
+  assert.equal(wbListCalls, 0);
+  assert.equal(writeBackCalls, 0);
+  assert.equal(h.data.publishLedger.length, 1);
+  assert.equal(h.data.publishLedger[0].mode, '散列发布');
+  assert.equal(h.data.publishLedger[0].submittedWithoutReceipt, false);
+  assert.equal(h.data.publishLedger[0].postUrl, '');
+});
+
+test('applyResolvedDriveUrlsToTasks 可将 tdimg://img/... 资源键解析为真实图片 URL', async () => {
+  const h = harness();
+  h.run(`executeInTabDirect = async (tabId, fn, args) => {
+    const keys = args[0] || [];
+    const out = {};
+    for (const k of keys) {
+      if (k === 'img/p/2026/mock_a.png') out[k] = 'https://docimg5.docs.qq.com/image/resolved_mock_a.png';
+    }
+    return out;
+  };`);
+  await h.run(`(async () => {
+    globalThis.__tdTasks = [{ row: 22, imgUrls: ['tdimg://img/p/2026/mock_a.png'] }];
+    await applyResolvedDriveUrlsToTasks(10, 'https://docs.qq.com/sheet/DV1VrWktqbHNVT2tR?tab=BB08J2', globalThis.__tdTasks);
+  })()`);
+  const resolvedTasks = h.run('globalThis.__tdTasks');
+  assert.deepEqual([...resolvedTasks[0].imgUrls], ['https://docimg5.docs.qq.com/image/resolved_mock_a.png']);
+});
+
+test('钉钉文档可提取 modules.float 浮动图片与文本/公式图片直链', async () => {
+  const h = harness();
+  const workbook = {
+    sheetsMeta: [{ id: 'kgqie6hm', title: '运营文案' }],
+    modules: {
+      float: {
+        'float-13a72cf7-61774': {
+          range: ['kgqie6hm', 2, 5, 1, 1],
+          payload: {
+            type: 'image',
+            src: '/core/api/resources/img/float_hash_64',
+            srcId: '8a40a099',
+          },
+        },
+        'float-other-sheet': {
+          range: ['other_sheet', 2, 5, 1, 1],
+          payload: {
+            type: 'image',
+            src: '/core/api/resources/img/wrong_sheet',
+          },
+        },
+      },
+    },
+    content: {
+      kgqie6hm: {
+        rows: [
+          [0, 0, [[0, { value: '团队' }], [1, { value: '时间' }], [2, { value: '账号' }], [4, { value: '文案' }], [5, { value: '物料' }], [6, { value: '链接' }]]],
+          [2, 0, [[0, { value: '新浪热点' }], [1, { value: '16:25' }], [2, { value: '新浪军事' }], [4, { value: '浮动图测试正文' }]]],
+          [3, 0, [[0, { value: '新浪热点' }], [1, { value: '16:40' }], [2, { value: '新浪健康派' }], [4, { value: '公式图片正文' }], [5, { value: '=IMAGE("https://alidocs.dingtalk.com/core/api/resources/img/formula_65.png")' }]]],
+        ],
+      },
+    },
+  };
+  const payload = { data: { documentContent: { checkpoint: { content: JSON.stringify(workbook) } } } };
+  const res = await h.run(`parseDingTalkDocumentPayload(${JSON.stringify(payload)})`);
+  assert.equal(res.ok, true);
+  assert.equal(res.tasks.length, 2);
+  assert.equal(res.tasks[0].row, 3);
+  assert.deepEqual([...res.tasks[0].imgUrls], ['https://alidocs.dingtalk.com/core/api/resources/img/float_hash_64']);
+  assert.equal(res.tasks[1].row, 4);
+  assert.deepEqual([...res.tasks[1].imgUrls], ['https://alidocs.dingtalk.com/core/api/resources/img/formula_65.png']);
+});
+
+test('连续同批非投票任务在第2条执行前强制刷新发稿页以清空残留状态', async () => {
+  const h = harness();
+  stubPipeline(h);
+  let weiboTabReloads = 0;
+  h.chrome.tabs.reload = async () => {
+    weiboTabReloads += 1;
+  };
+  h.run(`
+    const prevExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        const acct = args[0]?.account || '默认';
+        return { ok: true, submitted: true, postUrl: 'https://weibo.com/100/' + acct, accountMatched: true };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  const t1 = { ...task, row: 16, targetCell: 'H16', account: '新浪热点', content: '第一条测试文案' };
+  const t2 = { ...task, row: 17, targetCell: 'H17', account: '苹果君', content: '第二条测试文案' };
+  const res = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [t1, t2] })})`);
+  assert.equal(res.published, 2);
+  assert.equal(weiboTabReloads, 1);
+});
+
+test('结果页复制链接超时后立即转入微博列表兜底，不重复卡满多轮55秒超时', async () => {
+  const h = harness();
+  stubPipeline(h);
+  let copyCalls = 0;
+  let listCalls = 0;
+  h.run(`
+    const prevExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        return { ok: false, submitted: true, error: '页面跳转' };
+      }
+      if (fn === directCopyPublishPageResult) {
+        globalThis.__timeoutCopyCalls = (globalThis.__timeoutCopyCalls || 0) + 1;
+        throw new Error('executeScript 注入异常: 页面脚本执行超时 (55秒)');
+      }
+      if (fn === directRecoverPublishedWeiboUrl) {
+        globalThis.__timeoutListCalls = (globalThis.__timeoutListCalls || 0) + 1;
+        return { ok: true, postUrl: 'https://weibo.com/100/ListRecovered', source: '微博列表获取链接弹窗' };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  const res = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [task] })})`);
+  copyCalls = h.run('globalThis.__timeoutCopyCalls || 0');
+  listCalls = h.run('globalThis.__timeoutListCalls || 0');
+  assert.equal(res.published, 1);
+  assert.equal(copyCalls, 1);
+  assert.equal(listCalls, 1);
+});
+
+test('散列发布12小时内同账号同文案也会被台账防重拦截', async () => {
+  const h = harness({
+    publishLedger: [{
+      id: 'led_scatter_1',
+      mode: '散列发布',
+      resolvedAccount: '新浪热点',
+      fullContent: '散列防重测试正文',
+      postUrl: '',
+      timestamp: Date.now() - 20 * 60 * 1000,
+    }],
+  });
+  stubPipeline(h);
+  const scatterDup = { ...task, row: 18, targetCell: 'H18', account: '新浪热点', content: '散列防重测试正文', scatterPublish: true };
+  await assert.rejects(
+    h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [scatterDup] })})`),
+    /已拦截重复发博/
+  );
+});
+
+test('钉钉文档存在配图列时跳过链接列右侧备注说明列中的图片链接', async () => {
+  const h = harness();
+  const workbook = {
+    sheetsMeta: [{ id: 'kgqie6hm', title: '运营文案' }],
+    content: {
+      kgqie6hm: {
+        rows: [
+          [0, 0, [[0, { value: '团队' }], [1, { value: '时间' }], [2, { value: '账号' }], [4, { value: '文案' }], [5, { value: '配图' }], [6, { value: '链接' }], [7, { value: '相关说明' }]]],
+          [2, 0, [[0, { value: '新浪热点' }], [1, { value: '14:03' }], [2, { value: '硬核大脑' }], [4, { value: '第6行钉钉正文' }], [7, { value: 'https://alidocs.dingtalk.com/core/api/resources/img/not_post_image.png' }]]],
+        ],
+      },
+    },
+  };
+  const payload = { data: { documentContent: { checkpoint: { content: JSON.stringify(workbook) } } } };
+  const res = await h.run(`parseDingTalkDocumentPayload(${JSON.stringify(payload)})`);
+  assert.equal(res.ok, true);
+  assert.equal(res.tasks.length, 1);
+  assert.deepEqual([...res.tasks[0].imgUrls], []);
+});
+
+test('重开标签页重试命中页内120秒防重复拦截时不得撤销待确认台账和15分钟内容锁', async () => {
+  const h = harness();
+  stubPipeline(h);
+  h.run(`
+    const prevExec = executeInTabDirect;
+    let attempts = 0;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('No tab with id: 7');
+        }
+        return {
+          ok: false,
+          submitted: false,
+          error: '已拦截重复提交：120秒内该页面已对该博文执行过发布动作，已自动阻断二次点击',
+        };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  await assert.rejects(
+    h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [task] })})`),
+    /已拦截重复提交/
+  );
+  assert.ok(h.data.publishLedger.some((item) => item.submittedWithoutReceipt === true));
+  const lockKey = `post::${task.account}::${task.content}`;
+  assert.equal(typeof h.data.__publishClaims__[lockKey], 'number');
+});
+
+test('localimg:// 与 data:image/ 本地配图支持后台拉取、预览、五账号合并群发、定时编辑及过期孤立清理', async () => {
+  const pngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const oldOrphanTime = Date.now() - 25 * 60 * 60 * 1000;
+  const freshOrphanTime = Date.now() - 10 * 60 * 1000;
+  const h = harness({
+    'localImgAsset:img_shared_1': { id: 'img_shared_1', filename: 'poster1.png', mime: 'image/png', dataUrl: pngDataUrl, createdAt: oldOrphanTime },
+    'localImgAsset:img_orphan_old': { id: 'img_orphan_old', filename: 'old.png', mime: 'image/png', dataUrl: pngDataUrl, createdAt: oldOrphanTime },
+    'localImgAsset:img_orphan_fresh': { id: 'img_orphan_fresh', filename: 'fresh.png', mime: 'image/png', dataUrl: pngDataUrl, createdAt: freshOrphanTime },
+    __localImgAssetIndex__: [
+      { id: 'img_shared_1', createdAt: oldOrphanTime },
+      { id: 'img_orphan_old', createdAt: oldOrphanTime },
+      { id: 'img_orphan_fresh', createdAt: freshOrphanTime },
+    ],
+    scheduledTasks: [{
+      id: 'sched_img_1',
+      docName: '任务解析',
+      docUrl: '',
+      row: '1',
+      targetCell: '-',
+      account: '账号1',
+      content: '定时任务图文',
+      imgUrls: ['localimg://img_shared_1'],
+      fireAtTimestamp: Date.now() + 600000,
+      status: 'pending',
+      dryRun: true,
+    }],
+  });
+
+  // 1. fetchImageAsBase64 & handleFetchPreviewImage 解析 localimg:// 与 data:image/
+  const fetchedLocal = await h.run(`fetchImageAsBase64('localimg://img_shared_1')`);
+  assert.equal(fetchedLocal.mime, 'image/png');
+  assert.equal(fetchedLocal.filename, 'poster1.png');
+  assert.equal(fetchedLocal.dataUrl, pngDataUrl);
+
+  const fetchedData = await h.run(`fetchImageAsBase64(${JSON.stringify(pngDataUrl)})`);
+  assert.equal(fetchedData.mime, 'image/png');
+  assert.equal(fetchedData.dataUrl, pngDataUrl);
+
+  const previewResp = await h.send({ action: 'FETCH_PREVIEW_IMAGE', url: 'localimg://img_shared_1', docUrl: '' });
+  assert.equal(previewResp.ok, true);
+  assert.equal(previewResp.dataUrl, pngDataUrl);
+
+  // 2. 五账号同文案同 localimg:// 配图自动合并为一次群发并完整携带 imagesData
+  const postCalls = [];
+  h.context.recordPostCall = (t) => postCalls.push(structuredClone(t));
+  stubPipeline(h);
+  h.run(`
+    const prevExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        recordPostCall(args[0]);
+        return {
+          ok: true,
+          dryRun: false,
+          postUrlsByAccount: {
+            '账号1': 'https://weibo.com/1001/P1',
+            '账号2': 'https://weibo.com/1002/P2',
+            '账号3': 'https://weibo.com/1003/P3',
+            '账号4': 'https://weibo.com/1004/P4',
+            '账号5': 'https://weibo.com/1005/P5',
+          },
+        };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+
+  const fiveTasks = ['账号1', '账号2', '账号3', '账号4', '账号5'].map((acct, idx) => ({
+    docName: '任务解析',
+    row: String(idx + 1),
+    targetCell: '-',
+    account: acct,
+    content: '一套图文发五个号',
+    imgUrls: ['localimg://img_shared_1'],
+  }));
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: fiveTasks })})`);
+  assert.equal(summary.published, 5);
+  assert.equal(postCalls.length, 1);
+  assert.deepEqual([...postCalls[0].accounts], ['账号1', '账号2', '账号3', '账号4', '账号5']);
+  assert.equal(postCalls[0].imagesData.length, 1);
+  assert.equal(postCalls[0].imagesData[0].dataUrl, pngDataUrl);
+
+  // 3. handleUpdateScheduleTask 支持更新 imgUrls 并过滤重复及超限项
+  const updateResp = await h.send({
+    action: 'UPDATE_SCHEDULE_TASK',
+    taskId: 'sched_img_1',
+    updates: { imgUrls: ['localimg://img_shared_1', 'localimg://img_shared_1'] },
+  });
+  assert.equal(updateResp.ok, true);
+  assert.deepEqual([...h.data.scheduledTasks[0].imgUrls], ['localimg://img_shared_1']);
+
+  // 4. pruneOrphanLocalImages 保留被引用的与24小时内的，清理超24小时未引用的孤立图片
+  const removedCount = await h.run(`pruneOrphanLocalImages(${Date.now()})`);
+  assert.equal(removedCount, 1);
+  assert.ok('localImgAsset:img_shared_1' in h.data);
+  assert.ok('localImgAsset:img_orphan_fresh' in h.data);
+  assert.equal('localImgAsset:img_orphan_old' in h.data, false);
+});
+
+test('handleRetryWriteBack 同单元格存在待核对兄弟回执时不报 anchorContent ReferenceError 且同步排程状态', async () => {
+  const docUrl = 'https://docs.qq.com/sheet/MIX_SIBLING?tab=s1';
+  const h = harness({
+    scheduledTasks: [{
+      id: 'sched_mix',
+      status: 'done',
+      docUrl,
+      targetSheetId: 's1',
+      targetCell: 'H8',
+      postUrl: 'https://weibo.com/111/A',
+      submittedWithoutReceipt: true,
+      writeBackOk: false,
+    }],
+    publishLedger: [
+      { id: 'led_done', scheduleId: 'sched_mix', mode: '真实发布', docUrl, targetSheetId: 's1', targetCell: 'H8', postUrl: 'https://weibo.com/111/A', fullContent: '同格正文A', writeBackOk: false },
+      { id: 'led_pending', scheduleId: 'sched_mix', mode: '真实发布', docUrl, targetSheetId: 's1', targetCell: 'H8', postUrl: '', fullContent: '同格正文A', submittedWithoutReceipt: true, writeBackOk: false },
+    ],
+    __unwrittenReceipts__: [
+      { id: 'led_done', scheduleId: 'sched_mix', mode: '真实发布', docUrl, targetSheetId: 's1', targetCell: 'H8', postUrl: 'https://weibo.com/111/A', fullContent: '同格正文A', writeBackOk: false },
+      { id: 'led_pending', scheduleId: 'sched_mix', mode: '真实发布', docUrl, targetSheetId: 's1', targetCell: 'H8', postUrl: '', fullContent: '同格正文A', submittedWithoutReceipt: true, writeBackOk: false },
+    ],
+  });
+  h.run(`findOrCreateTab = async () => ({ id: 81 }); waitForTabLoaded = async () => {}; writeTencentCellQuietly = async () => ({ ok: true });`);
+  const res = await h.run(`handleRetryWriteBack(${JSON.stringify({
+    ledgerId: 'led_done',
+    scheduleId: 'sched_mix',
+    docUrl,
+    targetSheetId: 's1',
+    targetCell: 'H8',
+    postUrl: 'https://weibo.com/111/A',
+  })})`);
+  assert.equal(res.ok, true);
+  assert.equal(h.data.publishLedger.find((x) => x.id === 'led_done').writeBackOk, true);
+  assert.equal(h.data.scheduledTasks[0].writeBackOk, false);
+  assert.match(h.data.scheduledTasks[0].writeBackError, /待核对/);
+});
+
+test('handleRetryWriteBack 仅传 scheduleId 且排程缺少 writeSnapshot 时仍从 publishLedger.scheduleId 取回快照', async () => {
+  const docUrl = 'https://docs.qq.com/sheet/SNAP_LOOKUP?tab=s1';
+  const snapshot = { sheetId: 's1', row: 9, headerRow: 1, accountCol: 0, contentCol: 1, linkCol: 7, account: 'Mock账号', content: '快照补写正文', link: '' };
+  const h = harness({
+    scheduledTasks: [{
+      id: 'sched_snap',
+      status: 'error',
+      error: '之前失败',
+      docUrl,
+      targetSheetId: 's1',
+      targetCell: 'H9',
+      postUrl: 'https://weibo.com/111/SNAP9',
+      writeBackOk: false,
+    }],
+    publishLedger: [{
+      id: 'led_snap',
+      scheduleId: 'sched_snap',
+      mode: '真实发布',
+      docUrl,
+      targetSheetId: 's1',
+      targetCell: 'H9',
+      postUrl: 'https://weibo.com/111/SNAP9',
+      fullContent: '快照补写正文',
+      writeSnapshot: snapshot,
+      writeBackOk: false,
+    }],
+  });
+  h.run(`
+    globalThis.__capturedSnap = null;
+    findOrCreateTab = async () => ({ id: 82 });
+    waitForTabLoaded = async () => {};
+    executeInTabDirect = async (_id, fn, args) => {
+      if (fn === directWriteCellToDoc) {
+        globalThis.__capturedSnap = args[3];
+        return { ok: true };
+      }
+      return { ok: true };
+    };
+  `);
+  const res = await h.run(`handleRetryWriteBack(${JSON.stringify({
+    scheduleId: 'sched_snap',
+    docUrl,
+    targetSheetId: 's1',
+    targetCell: 'H9',
+    postUrl: 'https://weibo.com/111/SNAP9',
+  })})`);
+  assert.equal(res.ok, true);
+  assert.equal(h.run(`globalThis.__capturedSnap?.row`), 9);
+  assert.equal(h.data.scheduledTasks[0].status, 'done');
+  assert.equal(h.data.scheduledTasks[0].writeBackOk, true);
+});
+
+test('writeTencentCellQuietly 重开文档标签页返回新 tabId，startPipeline 同步更新 currentDocTab 与 freshDocs', async () => {
+  const docUrl = 'https://docs.qq.com/sheet/REOPEN_SYNC?tab=s1';
+  const h = harness();
+  stubPipeline(h);
+  const seenVerifyTabs = [];
+  const seenFreshTabs = [];
+  h.context.recordVerifyDocTab = (tabId, freshTabId) => {
+    seenVerifyTabs.push(tabId);
+    seenFreshTabs.push(freshTabId);
+  };
+  h.chrome.tabs.get = async (id) => {
+    if (id === 70) throw new Error('No tab with id: 70');
+    return { id, url: id >= 70 && id <= 71 ? docUrl : 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' };
+  };
+  h.run(`
+    let docTabSeq = 0;
+    findOrCreateTab = async (matchUrl) => {
+      if (String(matchUrl).includes('docs.qq.com')) {
+        docTabSeq += 1;
+        return { id: docTabSeq === 1 ? 70 : 71, url: '${docUrl}', status: 'complete' };
+      }
+      return { id: 7, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' };
+    };
+    waitForTabLoaded = async (id) => ({ id, url: id >= 70 ? '${docUrl}' : 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' });
+    verifyCurrentDocumentTasks = async (docTab, _items, _resAcct, verifySession) => {
+      const fresh = verifySession?.freshDocs?.get('${docUrl.split('#')[0]}|s1');
+      recordVerifyDocTab(docTab?.id || null, fresh?.tabId || null);
+      return { tabId: docTab?.id };
+    };
+    let postSeq = 0;
+    executeInTabDirect = async (id, fn) => {
+      if (fn === directWriteCellToDoc) {
+        if (id === 70) throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+        return { ok: true, cell: 'E2' };
+      }
+      if (fn === directPostToWeiboPlatform) {
+        postSeq += 1;
+        return { ok: true, postUrl: 'https://weibo.com/123456/Reopen' + postSeq, dryRun: false };
+      }
+      return { ok: true };
+    };
+  `);
+  const t1 = { ...task, id: 't1', row: 2, targetCell: 'E2', docUrl, targetSheetId: 's1', content: '重开同步正文1' };
+  const t2 = { ...task, id: 't2', row: 3, targetCell: 'E3', docUrl, targetSheetId: 's1', content: '重开同步正文2' };
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [t1, t2] })})`);
+  assert.equal(summary.writtenBack, 2);
+  assert.deepEqual(seenVerifyTabs, [70, 71]);
+  assert.equal(seenFreshTabs[1], 71);
+});
+
+test('startPipeline 弹窗残留重试触发超时时清空旧 postRes，保留待核对账本与内容锁并注入取消标记', async () => {
+  const h = harness();
+  stubPipeline(h);
+  let cancelInjected = false;
+  h.chrome.scripting.executeScript = async ({ func, args }) => {
+    if (String(func).includes('__weiboSyncCancelledJobs') && Array.isArray(args) && args[0]) {
+      cancelInjected = true;
+    }
+    return [{ result: true }];
+  };
+  h.run(`
+    const prevExec = executeInTabDirect;
+    let postAttempt = 0;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          return { ok: false, submitted: false, error: '页面存在未关闭的弹窗，请先手动取消或关闭后重试' };
+        }
+        throw new Error('executeScript 注入异常: 页面脚本执行超时 (120秒)');
+      }
+      if (fn === directCopyPublishPageResult || fn === directRecoverPublishedWeiboUrl) {
+        return { ok: false };
+      }
+      if (typeof fn === 'function' && String(fn).includes('__weiboSyncLastSubmit')) {
+        return { submitted: null, unknown: true, reason: 'no_storage', stage: 'upload_images' };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  await assert.rejects(
+    h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [task] })})`),
+    /页面脚本执行超时/
+  );
+  assert.equal(cancelInjected, true);
+  assert.ok(h.data.publishLedger.some((item) => item.submittedWithoutReceipt === true));
+  const lockKey = `post::${task.account}::${task.content}`;
+  assert.equal(typeof h.data.__publishClaims__[lockKey], 'number');
+});
+
+test('chrome.debugger.onDetach 触发后 startPipeline 会在后续任务重新挂载防降速 debugger', async () => {
+  const detachListeners = [];
+  const debuggerCalls = [];
+  const event = { addListener() {} };
+  let data = {};
+  const chrome = {
+    storage: {
+      local: {
+        get(keys, cb) {
+          const val = Object.fromEntries(keys.filter((k) => k in data).map((k) => [k, structuredClone(data[k])]));
+          if (cb) cb(val);
+          return Promise.resolve(val);
+        },
+        async set(v) { data = { ...data, ...structuredClone(v) }; },
+        async remove(keys) { for (const k of [].concat(keys || [])) delete data[k]; },
+      },
+    },
+    declarativeNetRequest: { async updateDynamicRules() {} },
+    runtime: { onInstalled: event, onStartup: event, onMessage: { addListener() {} }, async sendMessage() {}, async getPlatformInfo() { return {}; } },
+    alarms: { get(_n, cb) { cb(undefined); }, async create() {}, async clear() { return true; }, async clearAll() {}, onAlarm: event },
+    tabs: {
+      async get(id) { return { id, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' }; },
+      async update(id, v) { return { id, ...v }; },
+      async reload() {},
+      async create(v) { return { id: 123, ...v }; },
+      async query() { return []; },
+    },
+    windows: { async remove() {}, async update() {} },
+    scripting: { async executeScript() { return [{ result: { ok: true } }]; } },
+    debugger: {
+      onDetach: { addListener(fn) { detachListeners.push(fn); } },
+      async attach(target, version) { debuggerCalls.push(['attach', target.tabId, version]); },
+      async sendCommand(target, method) { debuggerCalls.push(['cmd', target.tabId, method]); },
+      async detach(target) { debuggerCalls.push(['detach', target.tabId]); },
+    },
+  };
+  const ctx = vm.createContext({
+    chrome, console, URL, Date,
+    setTimeout: (fn, ms) => (ms <= 2000 ? (queueMicrotask(fn), 1) : 1),
+    clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    fetch() { throw new Error('Network disabled'); },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'), Uint8Array,
+  });
+  vm.runInContext(source, ctx, { filename: path.join(__dirname, '../background/service_worker.js') });
+  ctx.fireDetach = () => detachListeners.forEach((fn) => fn({ tabId: 123 }, 'canceled_by_user'));
+  vm.runInContext(`
+    verifyCurrentDocumentTasks = async () => {};
+    findOrCreateTab = async () => ({ id: 7 });
+    waitForTabLoaded = async (id) => ({ id, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' });
+    let count = 0;
+    executeInTabDirect = async (_id, fn) => {
+      if (fn === directPostToWeiboPlatform) {
+        count += 1;
+        if (count === 1) fireDetach();
+        return { ok: true, postUrl: 'https://weibo.com/detail/mock_' + count, dryRun: true };
+      }
+      return { ok: true };
+    };
+  `, ctx);
+  const t1 = { ...task, id: 'd1', row: 2, content: '第一条演练文案' };
+  const t2 = { ...task, id: 'd2', row: 3, content: '第二条演练文案' };
+  const summary = await vm.runInContext(`startPipeline(${JSON.stringify({ dryRun: true, silentMode: true, selectedTasks: [t1, t2] })})`, ctx);
+  assert.equal(summary.rehearsed, 2);
+  const attachCount = debuggerCalls.filter((c) => c[0] === 'attach' && c[1] === 123).length;
+  assert.ok(attachCount >= 2, `onDetach 后第二条任务应重新挂载 debugger，实际 attachCount=${attachCount}`);
+});
+
+test('Frame removed 遇到静默 SSO 瞬时跳转并在第2次探测回跳发稿页时自动重试发布成功', async () => {
+  const h = harness();
+  stubPipeline(h);
+  let tabGetSeq = 0;
+  h.chrome.tabs.get = async (id) => {
+    if (id === 123) {
+      tabGetSeq += 1;
+      // 首次探测处于 CAS 登录瞬跳页，第2次探测已自动跳回发稿中台
+      if (tabGetSeq === 4) {
+        return { id, url: 'https://cas.erp.sina.com.cn/sso/login?service=weibo', status: 'complete' };
+      }
+    }
+    return { id, url: 'https://ai-publish-platform.weibo.com/#/post', status: 'complete' };
+  };
+  h.run(`
+    const prevExec = executeInTabDirect;
+    let postAttempt = 0;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+        }
+        return { ok: true, postUrl: 'https://weibo.com/123456/SsoBounceOk', dryRun: false };
+      }
+      if (typeof fn === 'function' && String(fn).includes('__weiboSyncLastSubmit')) {
+        return { submitted: false, stage: 'wait_editor' };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [{ ...task, content: 'SSO瞬跳自愈正文' }] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(summary.writtenBack, 1);
+  assert.equal(h.calls.some((c) => c[0] === 'tab.update' && c[1] === 123 && c[2]?.autoDiscardable === false), true);
+});
+
+test('弹窗残留二次重试期间抛出 Frame removed 但页内已记录 submitted 时自动衔接回执提取并完成写回', async () => {
+  const h = harness();
+  stubPipeline(h);
+  h.run(`
+    const prevExec = executeInTabDirect;
+    let postAttempt = 0;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          return { ok: false, submitted: false, error: '页面存在未关闭的弹窗，请先手动取消或关闭后重试' };
+        }
+        throw new Error('executeScript 注入异常: Frame with ID 0 was removed.');
+      }
+      if (typeof fn === 'function' && String(fn).includes('__weiboSyncLastSubmit')) {
+        return { submitted: true, stage: 'before_click_publish' };
+      }
+      if (fn === directCopyPublishPageResult) {
+        return { ok: true, postUrl: 'https://weibo.com/123456/PopupFrameRecovered', source: 'publish_model' };
+      }
+      return prevExec(id, fn, args, ...rest);
+    };
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, silentMode: true, selectedTasks: [{ ...task, content: '弹窗重试Frame自愈正文' }] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(summary.writtenBack, 1);
+});
+
+test('用户已打开腾讯文档时，getOrCreateBackgroundTencentWriteTab 创建并复用独立后台写入页以触发云端实时同步', async () => {
+  const h = harness();
+  const docUrl = 'https://docs.qq.com/sheet/REALTIME_SYNC?tab=BB08J2';
+  let createdCount = 0;
+  h.chrome.tabs.create = async (opts) => {
+    createdCount += 1;
+    return { id: 900 + createdCount, url: opts.url, active: false, status: 'complete' };
+  };
+  h.chrome.tabs.get = async (id) => {
+    if (id === 501) return { id: 501, url: docUrl, active: true, status: 'complete' };
+    if (id === 901) return { id: 901, url: docUrl, active: false, status: 'complete' };
+    throw new Error(`No tab: ${id}`);
+  };
+  h.run(`waitForTabLoaded = async (id) => ({ id, url: '${docUrl}', active: false, status: 'complete' });`);
+
+  const first = await h.run(`getOrCreateBackgroundTencentWriteTab('${docUrl}', { id: 501, url: '${docUrl}', active: true })`);
+  assert.equal(first.id, 901);
+  assert.equal(createdCount, 1);
+
+  // 同一文档二次写入应直接复用后台页，不再重复创建
+  const second = await h.run(`getOrCreateBackgroundTencentWriteTab('${docUrl}', { id: 501, url: '${docUrl}', active: true })`);
+  assert.equal(second.id, 901);
+  assert.equal(createdCount, 1);
+
+  // 已经是后台托管页时不得套娃再开新页
+  const nested = await h.run(`getOrCreateBackgroundTencentWriteTab('${docUrl}', { id: 901, url: '${docUrl}', active: false })`);
+  assert.equal(nested.id, 901);
+  assert.equal(createdCount, 1);
+});
+
+test('bgTencentTabCleanup 闹钟跨 SW 休眠精准关闭空闲后台腾讯文档页，且不误关用户已激活页面', async () => {
+  const h = harness();
+  const docUrl1 = 'https://docs.qq.com/sheet/IDLE_CLOSE_1?tab=s1';
+  const docUrl2 = 'https://docs.qq.com/sheet/IDLE_CLOSE_2?tab=s1';
+  const alarmsCreated = [];
+  const removedTabs = [];
+  h.chrome.alarms.create = async (name, opts) => {
+    alarmsCreated.push({ name, opts });
+  };
+  h.chrome.tabs.remove = async (id) => {
+    removedTabs.push(id);
+  };
+  h.chrome.tabs.get = async (id) => {
+    if (id === 911) return { id: 911, url: docUrl1, active: false, status: 'complete' };
+    if (id === 912) return { id: 912, url: docUrl2, active: true, status: 'complete' };
+    throw new Error(`No tab: ${id}`);
+  };
+
+  await h.run(`scheduleBackgroundTencentTabCleanup('tencent:${docUrl1}', 911, 10000)`);
+  await h.run(`scheduleBackgroundTencentTabCleanup('tencent:${docUrl2}', 912, 10000)`);
+  assert.ok(alarmsCreated.some((a) => a.name === 'bgTencentTabCleanup'));
+
+  // 模拟 SW 重启清空内存 Map 后，闹钟在到期后触发
+  h.run(`managedBackgroundDocTabs.clear();`);
+  const res = await h.run(`cleanupExpiredBackgroundTencentTabs(Date.now() + 20000)`);
+  assert.equal(res.closed, 1);
+  assert.equal(res.remaining, 0);
+  // 911(后台非激活) 应被关闭，912(用户已激活查看) 不得被强关
+  assert.deepEqual(removedTabs, [911]);
+});
+
+test('钉钉后台写入页与静默发博托管页空闲闹钟回收：忙碌/激活态不误关，空闲到期自动关闭', async () => {
+  const h = harness();
+  const dtUrl = 'https://alidocs.dingtalk.com/i/nodes/MOCK_DT';
+  const wbUrl = 'https://ai-publish-platform.weibo.com/#/post';
+  const removedTabs = [];
+  const alarms = [];
+  h.chrome.alarms.create = async (name, opts) => { alarms.push({ name, opts }); };
+  h.chrome.tabs.remove = async (id) => { removedTabs.push(id); };
+  h.chrome.tabs.get = async (id) => {
+    if (id === 921) return { id: 921, url: dtUrl, active: false, status: 'complete' };
+    if (id === 922) return { id: 922, url: wbUrl, active: false, status: 'complete' };
+    if (id === 923) return { id: 923, url: wbUrl, active: true, status: 'complete' };
+    throw new Error(`No tab: ${id}`);
+  };
+
+  // 1) 钉钉后台页到期自动关闭
+  await h.run(`scheduleBackgroundTencentTabCleanup('dingtalk:${dtUrl}', 921, 5000)`);
+  const dtRes = await h.run(`cleanupExpiredBackgroundTencentTabs(Date.now() + 10000)`);
+  assert.equal(dtRes.closed, 1);
+  assert.deepEqual(removedTabs, [921]);
+
+  // 2) 静默发博页在流水线运行中时不得关闭，应顺延
+  h.run(`managedSilentWeiboTabId = 922; state.isRunning = true;`);
+  await h.run(`scheduleIdleSilentWeiboTabCleanup(922, 5000)`);
+  const busyRes = await h.run(`cleanupIdleSilentWeiboTab(Date.now() + 10000)`);
+  assert.equal(busyRes.closed, false);
+  assert.equal(busyRes.reason, 'pipeline_busy');
+  assert.deepEqual(removedTabs, [921]);
+
+  // 3) 流水线空闲且到期后关闭非激活静默发博页
+  h.run(`state.isRunning = false;`);
+  await h.run(`scheduleIdleSilentWeiboTabCleanup(922, 5000)`);
+  const idleRes = await h.run(`cleanupIdleSilentWeiboTab(Date.now() + 10000)`);
+  assert.equal(idleRes.closed, true);
+  assert.deepEqual(removedTabs, [921, 922]);
+
+  // 4) 若用户主动切到静默发博页查看（active=true），到期时不强关
+  h.run(`managedSilentWeiboTabId = 923;`);
+  await h.run(`scheduleIdleSilentWeiboTabCleanup(923, 5000)`);
+  const activeRes = await h.run(`cleanupIdleSilentWeiboTab(Date.now() + 10000)`);
+  assert.equal(activeRes.closed, false);
+  assert.equal(activeRes.reason, 'user_active');
+  assert.deepEqual(removedTabs, [921, 922]);
+  assert.ok(alarms.some((a) => a.name === 'silentWeiboTabCleanup'));
+});
+
+
 
 
 

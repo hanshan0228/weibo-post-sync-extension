@@ -6,7 +6,7 @@
  */
 
 if (typeof importScripts === "function") {
-  importScripts("topic_pinner.js", "hotsearch_writer.js");
+  importScripts("core/receipt_store.js", "core/diagnostics.js", "topic_pinner.js", "hotsearch_writer.js");
 }
 
 let state = {
@@ -20,12 +20,49 @@ let state = {
 let activeJob = null;
 let pipelineReservation = null;
 
-const stateReady = chrome.storage.local.get(["pipelineState"]).then((res) => {
+const RUN_LOGS_MAX = 400;
+const ERROR_LOGS_MAX = 500;
+const ERROR_LOGS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+let errorLogsCache = [];
+let errorLogMutationQueue = Promise.resolve();
+
+function formatLogTime(ts = Date.now()) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function pruneErrorLogs(logs, now = Date.now()) {
+  const list = Array.isArray(logs) ? logs : [];
+  const kept = list.filter((item) => item && item.detail && (!Number.isFinite(item.timestamp) || now - item.timestamp <= ERROR_LOGS_RETENTION_MS));
+  return kept.length > ERROR_LOGS_MAX ? kept.slice(kept.length - ERROR_LOGS_MAX) : kept;
+}
+
+let stateHydrated = false;
+let stateSyncPending = false;
+const stateReady = chrome.storage.local.get(["pipelineState", "errorLogs"]).then((res) => {
+  const earlyLogs = Array.isArray(state.logs) ? state.logs.slice() : [];
   if (res.pipelineState) {
     state = { ...state, ...res.pipelineState, isRunning: false };
+    const restoredLogs = Array.isArray(state.logs) ? state.logs : [];
+    const mergedLogs = earlyLogs.length > 0 ? [...restoredLogs, ...earlyLogs] : restoredLogs;
+    state.logs = mergedLogs.length > RUN_LOGS_MAX ? mergedLogs.slice(mergedLogs.length - RUN_LOGS_MAX) : mergedLogs;
     if (res.pipelineState.isRunning) state.stage = "上次任务已中断，请核对发布回执";
   }
-}).catch((error) => console.error("恢复流水线状态失败:", error));
+  if (Array.isArray(res.errorLogs)) {
+    const seenErr = new Set(res.errorLogs.map((e) => `${e?.timestamp || ""}|${e?.detail || ""}`));
+    const earlyErrs = errorLogsCache.filter((e) => !seenErr.has(`${e?.timestamp || ""}|${e?.detail || ""}`));
+    errorLogsCache = pruneErrorLogs([...res.errorLogs, ...earlyErrs]);
+  }
+  stateHydrated = true;
+  if (stateSyncPending || earlyLogs.length > 0) {
+    stateSyncPending = false;
+    syncState();
+  }
+}).catch((error) => {
+  stateHydrated = true;
+  console.error("恢复流水线状态失败:", error);
+});
 
 // 仅内存态：标记当前确实在执行提交的待核对记录，防止运行期间被人工补录/解除。
 // Service Worker 重启后自动清空，此时流水线已中断，记录转为可人工核对的待确认状态。
@@ -114,20 +151,51 @@ function initRefererRules() {
     addRules: rules
   }).catch((e) => console.warn("DeclarativeNetRequest init:", e));
 }
-initRefererRules();
+if (chrome.storage?.session?.get) {
+  chrome.storage.session.get(["__refererRulesReady"]).then((res) => {
+    if (!res?.__refererRulesReady) {
+      initRefererRules();
+      chrome.storage.session.set({ __refererRulesReady: true }).catch(() => {});
+    }
+  }).catch(() => initRefererRules());
+} else {
+  initRefererRules();
+}
 if (chrome.runtime.onInstalled) chrome.runtime.onInstalled.addListener(initRefererRules);
 if (chrome.runtime.onStartup) chrome.runtime.onStartup.addListener(initRefererRules);
 
 function syncState() {
+  if (!stateHydrated) {
+    stateSyncPending = true;
+    return;
+  }
   chrome.storage.local.set({ pipelineState: state }).catch((error) => console.error("保存流水线状态失败:", error));
 }
 
+function persistErrorLogEntry(entry) {
+  errorLogsCache = pruneErrorLogs([...errorLogsCache, entry]);
+  errorLogMutationQueue = errorLogMutationQueue.then(async () => {
+    await stateReady.catch(() => {});
+    const stored = await chrome.storage.local.get(["errorLogs"]).catch(() => ({}));
+    const existing = Array.isArray(stored?.errorLogs) ? stored.errorLogs : [];
+    const seen = new Set(existing.map((e) => `${e?.timestamp || ""}|${e?.detail || ""}`));
+    const key = `${entry?.timestamp || ""}|${entry?.detail || ""}`;
+    const merged = seen.has(key) ? pruneErrorLogs(existing) : pruneErrorLogs([...existing, entry]);
+    errorLogsCache = merged;
+    await chrome.storage.local.set({ errorLogs: merged });
+  }).catch((error) => console.warn("保存异常日志失败:", error?.message || error));
+}
+
 function appendLog(detail, level = "info") {
-  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  const entry = { time, detail, level };
+  const now = Date.now();
+  const time = formatLogTime(now);
+  const entry = { time, timestamp: now, detail, level };
   state.logs.push(entry);
-  if (state.logs.length > 150) state.logs.shift();
+  if (state.logs.length > RUN_LOGS_MAX) state.logs.shift();
   syncState();
+  if (level === "error") {
+    persistErrorLogEntry(entry);
+  }
 
   chrome.runtime.sendMessage({
     action: "PIPELINE_LOG",
@@ -211,8 +279,78 @@ function isMissingTabError(error) {
   return /No tab with id/i.test(String(error?.message || error || ""));
 }
 
+function isTabGoneError(error) {
+  return isMissingTabError(error) || /已关闭或不存在|不存在或已被关闭/i.test(String(error?.message || error || ""));
+}
+
+function isTransientDocInjectError(error) {
+  if (isTabGoneError(error)) return true;
+  const msg = String(error?.message || error || "");
+  return /Frame with ID \d+ was removed|No frame with id|The frame was removed|The tab was closed|Frame with ID \d+ is showing error page|Cannot access contents of|目标标签页 .* 尚未就绪|加载超时，尚未进入可注入|页面执行函数返回了空结果|页面脚本执行超时/i.test(msg);
+}
+
+function isDocLoginRedirectUrl(url) {
+  const u = String(url || "").trim().toLowerCase();
+  return (
+    u.includes("docs.qq.com/desktop/login") ||
+    u.includes("graph.qq.com/") ||
+    u.includes("xui.ptlogin2.qq.com/") ||
+    u.includes("open.weixin.qq.com/") ||
+    u.includes("login.dingtalk.com/")
+  );
+}
+
+const ephemeralDocTabIds = new Set();
+const managedBackgroundDocTabs = new Map();
+if (typeof chrome !== "undefined" && chrome?.tabs?.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
+  chrome.tabs.onRemoved.addListener((closedTabId) => {
+    ephemeralDocTabIds.delete(closedTabId);
+    for (const [docKey, trackedId] of managedBackgroundDocTabs.entries()) {
+      if (trackedId === closedTabId) {
+        managedBackgroundDocTabs.delete(docKey);
+      }
+    }
+  });
+}
+const replacedTabIdMap = new Map();
+
+function resolveLiveTabId(tabId) {
+  let cur = tabId;
+  const now = Date.now();
+  const seen = new Set();
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const entry = replacedTabIdMap.get(cur);
+    if (!entry || now - entry.ts > 120000) break;
+    cur = entry.nextId;
+  }
+  return cur;
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onReplaced?.addListener) {
+  chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    const now = Date.now();
+    replacedTabIdMap.set(removedTabId, { nextId: addedTabId, ts: now });
+    if (ephemeralDocTabIds.has(removedTabId)) {
+      ephemeralDocTabIds.delete(removedTabId);
+      ephemeralDocTabIds.add(addedTabId);
+    }
+    for (const [docKey, trackedId] of managedBackgroundDocTabs.entries()) {
+      if (trackedId === removedTabId) {
+        managedBackgroundDocTabs.set(docKey, addedTabId);
+      }
+    }
+    if (replacedTabIdMap.size > 100) {
+      for (const [k, v] of replacedTabIdMap.entries()) {
+        if (now - v.ts > 120000) replacedTabIdMap.delete(k);
+      }
+    }
+  });
+}
+
 async function waitForTabLoaded(tabId, maxWaitMs = 12000, expectNav = false) {
   const startTime = Date.now();
+  let activeTabId = resolveLiveTabId(tabId);
 
   // 若刚刚发起了 update/reload 导航，先短暂停顿等待浏览器广播 loading 状态，杜绝误读旧页面的 complete 状态！
   if (expectNav) {
@@ -220,10 +358,10 @@ async function waitForTabLoaded(tabId, maxWaitMs = 12000, expectNav = false) {
   }
 
   try {
-    const initialTab = await chrome.tabs.get(tabId);
+    const initialTab = await chrome.tabs.get(activeTabId);
     if (initialTab && (initialTab.discarded || initialTab.status === "unloaded")) {
-      appendLog(`检测到标签页 [${initialTab.title || initialTab.url || tabId}] 处于休眠状态，正在后台唤醒重载...`, "info");
-      await chrome.tabs.reload(tabId).catch(() => {});
+      appendLog(`检测到标签页 [${initialTab.title || initialTab.url || activeTabId}] 处于休眠状态，正在后台唤醒重载...`, "info");
+      await chrome.tabs.reload(activeTabId).catch(() => {});
       await new Promise((r) => setTimeout(r, 500));
     } else if (
       !expectNav &&
@@ -237,15 +375,22 @@ async function waitForTabLoaded(tabId, maxWaitMs = 12000, expectNav = false) {
       return initialTab;
     }
   } catch (error) {
-    if (isMissingTabError(error)) throw new Error(`标签页 [${tabId}] 已关闭或不存在，无法继续注入`);
+    if (isMissingTabError(error)) {
+      const replacedId = resolveLiveTabId(activeTabId);
+      if (replacedId !== activeTabId) {
+        activeTabId = replacedId;
+      } else {
+        throw new Error(`标签页 [${activeTabId}] 已关闭或不存在，无法继续注入`);
+      }
+    }
   }
 
   while (Date.now() - startTime < maxWaitMs) {
     try {
-      const tab = await chrome.tabs.get(tabId);
+      const tab = await chrome.tabs.get(activeTabId);
       if (tab) {
         if (tab.discarded || tab.status === "unloaded") {
-          await chrome.tabs.reload(tabId).catch(() => {});
+          await chrome.tabs.reload(activeTabId).catch(() => {});
         } else if (
           tab.status === "complete" &&
           tab.url &&
@@ -253,20 +398,27 @@ async function waitForTabLoaded(tabId, maxWaitMs = 12000, expectNav = false) {
         ) {
           // 二次确认：停顿 200ms 再次核对仍为 complete，确保主 Frame 0 没有发生瞬时二次重定向
           await new Promise((r) => setTimeout(r, 200));
-          const verifyTab = await chrome.tabs.get(tabId).catch(() => null);
+          const verifyTab = await chrome.tabs.get(activeTabId).catch(() => null);
           if (verifyTab && verifyTab.status === "complete" && !verifyTab.discarded && !verifyTab.pendingUrl && !isProtectedBrowserUrl(verifyTab.url) && verifyTab.url === tab.url) {
             return verifyTab;
           }
         }
       }
     } catch (error) {
-      if (isMissingTabError(error)) throw new Error(`标签页 [${tabId}] 已关闭或不存在，无法继续注入`);
+      if (isMissingTabError(error)) {
+        const replacedId = resolveLiveTabId(activeTabId);
+        if (replacedId !== activeTabId) {
+          activeTabId = replacedId;
+          continue;
+        }
+        throw new Error(`标签页 [${activeTabId}] 已关闭或不存在，无法继续注入`);
+      }
       break;
     }
     await new Promise((r) => setTimeout(r, 350));
   }
 
-  throw new Error(`标签页 [${tabId}] 加载超时，尚未进入可注入的就绪状态`);
+  throw new Error(`标签页 [${activeTabId}] 加载超时，尚未进入可注入的就绪状态`);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -285,20 +437,22 @@ async function executeInTabDirect(tabId, func, args = [], world = "MAIN", reload
         func: func,
         args: args,
       });
-      const injectStart = Date.now();
+      const monotonicNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+      const injectStart = monotonicNow();
       const racers = [execPromise];
       if (timeoutMs > 0) {
         racers.push(
           new Promise((_, reject) => {
+            let syncGuard = true;
             timerId = setTimeout(() => {
-              if (timeoutMs <= 1000 || Date.now() - injectStart >= timeoutMs - 50) {
-                reject(new Error(`页面脚本执行超时 (${Math.round(timeoutMs / 1000)}秒)`));
-              }
+              if (syncGuard) return;
+              reject(new Error(`页面脚本执行超时 (${Math.round(timeoutMs / 1000)}秒)`));
             }, timeoutMs);
+            syncGuard = false;
           })
         );
       }
-      if (allowRetry && typeof isCancelled === "function") {
+      if ((allowRetry || (timeoutMs > 0 && timeoutMs < 120000)) && typeof isCancelled === "function") {
         racers.push(
           new Promise((_, reject) => {
             cancelTimerId = setInterval(() => {
@@ -309,6 +463,7 @@ async function executeInTabDirect(tabId, func, args = [], world = "MAIN", reload
           })
         );
       }
+      if (racers.length > 1) execPromise.catch(() => {});
       injectionResults = racers.length > 1 ? await Promise.race(racers) : await execPromise;
     } catch (e) {
       throw new Error(`executeScript 注入异常: ${e.message || String(e)}`);
@@ -351,36 +506,56 @@ async function executeInTabDirect(tabId, func, args = [], world = "MAIN", reload
     return first.result;
   }
 
-  // 1. 注入前检查标签页是否休眠、空白或正处于 loading 导航切换态（绝对避免撞在 Frame 0 销毁瞬间注入！）
-  let tab;
-  try {
-    tab = await chrome.tabs.get(tabId);
-  } catch (error) {
-    if (isMissingTabError(error)) throw new Error(`标签页 [${tabId}] 已关闭或不存在，无法继续注入`);
-    throw error;
-  }
-  if (!tab) {
-    throw new Error(`目标标签页 [${tabId}] 不存在或已被关闭`);
-  }
-
-  if (tab.discarded || tab.status === "unloaded" || !tab.url || isProtectedBrowserUrl(tab.url)) {
-    appendLog(`正在唤醒并加载目标页面...`, "info");
-    if (reloadUrl && reloadUrl.startsWith("http")) {
-      await chrome.tabs.update(tabId, { url: reloadUrl }).catch(() => {});
-      tab = await waitForTabLoaded(tabId, 12000, true);
-    } else {
-      await chrome.tabs.reload(tabId).catch(() => {});
-      tab = await waitForTabLoaded(tabId, 12000, true);
+  // 1. 注入前检查标签页是否休眠、空白或正处于 loading/pendingUrl 导航切换态（绝对避免撞在 Frame 0 销毁瞬间注入！）
+  let tab = null;
+  for (let readyPass = 0; readyPass < 3; readyPass++) {
+    if (isCancelled && isCancelled()) throw new Error("流水线已手动取消，未注入发布操作");
+    tabId = resolveLiveTabId(tabId);
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (error) {
+      if (isMissingTabError(error)) {
+        const replacedId = resolveLiveTabId(tabId);
+        if (replacedId !== tabId) {
+          tabId = replacedId;
+          tab = await chrome.tabs.get(tabId).catch((retryErr) => {
+            if (isMissingTabError(retryErr)) throw new Error(`标签页 [${tabId}] 已关闭或不存在，无法继续注入`);
+            throw retryErr;
+          });
+        } else {
+          throw new Error(`标签页 [${tabId}] 已关闭或不存在，无法继续注入`);
+        }
+      } else {
+        throw error;
+      }
     }
-    await new Promise((r) => setTimeout(r, 1000));
-  } else if (tab.status === "loading") {
-    tab = await waitForTabLoaded(tabId, 10000, false);
-    await new Promise((r) => setTimeout(r, 500));
-  }
-
-  tab = await chrome.tabs.get(tabId);
-  if (!tab || tab.status !== "complete" || tab.discarded || tab.pendingUrl || isProtectedBrowserUrl(tab.url)) {
-    throw new Error(`目标标签页 [${tabId}] 尚未就绪，已阻断注入`);
+    if (!tab) {
+      throw new Error(`目标标签页 [${tabId}] 不存在或已被关闭`);
+    }
+    if (tab.status === "complete" && !tab.discarded && !tab.pendingUrl && tab.url && !isProtectedBrowserUrl(tab.url)) {
+      break;
+    }
+    if (readyPass === 2) {
+      throw new Error(
+        `目标标签页 [${tabId}] 尚未就绪，已阻断注入 (status=${tab.status || "空"}, discarded=${Boolean(tab.discarded)}, pending=${tab.pendingUrl ? "1" : "0"}, url=${String(tab.url || "").slice(0, 80)})`
+      );
+    }
+    if (tab.discarded || tab.status === "unloaded" || !tab.url || isProtectedBrowserUrl(tab.url)) {
+      appendLog(`正在唤醒并加载目标页面...`, "info");
+      if (reloadUrl && reloadUrl.startsWith("http")) {
+        await chrome.tabs.update(tabId, { url: reloadUrl }).catch(() => {});
+        tab = await waitForTabLoaded(tabId, 15000, true);
+      } else {
+        await chrome.tabs.reload(tabId).catch(() => {});
+        tab = await waitForTabLoaded(tabId, 15000, true);
+      }
+      if (tab?.id) tabId = tab.id;
+      await new Promise((r) => setTimeout(r, 800));
+    } else {
+      tab = await waitForTabLoaded(tabId, 15000, false);
+      if (tab?.id) tabId = tab.id;
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
 
   try {
@@ -399,7 +574,7 @@ async function executeInTabDirect(tabId, func, args = [], world = "MAIN", reload
       } else {
         await chrome.tabs.reload(tabId).catch(() => {});
       }
-      await waitForTabLoaded(tabId, 12000);
+      await waitForTabLoaded(tabId, 12000, true);
       await new Promise((r) => setTimeout(r, 1500));
 
       try {
@@ -594,7 +769,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
               const hCell = target.getCellDataAtPosition(headerRow - 1, c);
               headerRaw = normHeader(hCell ? tools.getCellEditValue(wb, headerRow - 1, c, sid, hCell) : "");
             } catch (_) {}
-            if (["素材", "配图", "物料", "图片", "参考"].some((w) => headerRaw.includes(w))) continue;
+            if (["素材", "配图", "物料", "图片", "参考", "账号链接", "账号主页"].some((w) => headerRaw.includes(w))) continue;
             let weiboHits = 0;
             let httpHits = 0;
             for (let r = headerRow; r < sampleEndRow; r++) {
@@ -701,12 +876,39 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           }
         } catch (_) {}
 
+        const normalizeDocImageUrl = (raw, allowRelative = false) => {
+          const u = String(raw || "").trim().replace(/["'<>)\];,]+$/, "");
+          if (!u) return "";
+          if (/^tdimg:\/\//i.test(u)) return u;
+          if (/^https?:\/\//i.test(u)) return u;
+          if (u.startsWith("//")) return "https:" + u;
+          if (/^(?:docimg\d*\.docs\.qq\.com\/|img\.)/i.test(u)) return "https://" + u;
+          const drv = u.match(/^drive:\/\/([a-f0-9]{16,})(?:\/([^?\s"'<>\\]+))?/i);
+          if (drv) {
+            const objKey = drv[1].toLowerCase();
+            const fileName = drv[2] || "";
+            if (fileName && !/\.(?:png|jpe?g|webp|gif|bmp)$/i.test(fileName)) return "";
+            return driveSignedUrlMap.get(objKey) || `https://drive.docs.qq.com/${drv[1]}`;
+          }
+          if (allowRelative) {
+            if (u.startsWith("/")) {
+              if (!/(?:^\/image\/|\.(?:png|jpe?g|webp|gif|bmp)(?:\?|$))/i.test(u)) return "";
+              const origin = (typeof window !== "undefined" && window.location && /^https?:/i.test(window.location.origin || ""))
+                ? window.location.origin
+                : "https://docs.qq.com";
+              return origin + u;
+            }
+            if (/^img\//i.test(u)) return `tdimg://${u}`;
+          }
+          return "";
+        };
+
         // 提取单元格中的图片/物料 URL 辅助函数 (全面覆盖 docimg、=IMAGE公式、drive://附件、多层属性与附件)
-        const extractImagesFromCell = (cData, cVal) => {
+        const extractImagesFromCell = (cData, cVal, allowRelative = false) => {
           const found = [];
           if (!cData && !cVal) return found;
 
-          const grabUrlsFromText = (raw) => {
+          const grabUrlsFromText = (raw, allowRelForField = false) => {
             if (!raw || typeof raw !== "string") return;
             // 1. 规范的 http/https 图片直链
             const urls = raw.match(/https?:\/\/[^\s"'<>\\]+/g) || [];
@@ -735,27 +937,26 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             // 3. 匹配腾讯文档单元格附件 drive://<obj_key>/<filename>
             const driveMatches = raw.match(/drive:\/\/([a-f0-9]{16,})\/[^\s"'<>\\]+/gi) || [];
             for (const drv of driveMatches) {
-              const cleanDrv = drv.replace(/["'<>)\];,]+$/, "");
-              const m = cleanDrv.match(/^drive:\/\/([a-f0-9]{16,})\/([^?\s"'<>\\]+)/i);
-              if (!m) continue;
-              const objKey = m[1].toLowerCase();
-              const fileName = m[2] || "";
-              if (!/\.(?:png|jpe?g|webp|gif|bmp)$/i.test(fileName)) continue;
-              const resolved = driveSignedUrlMap.get(objKey) || `https://drive.docs.qq.com/${m[1]}`;
-              if (!found.includes(resolved)) found.push(resolved);
+              const resolved = normalizeDocImageUrl(drv, false);
+              if (resolved && !found.includes(resolved)) found.push(resolved);
+            }
+            // 4. 仅针对扩展图片对象/专用字段，兼容相对路径 /... 与 img/... 资源键
+            if (allowRelForField) {
+              const normRel = normalizeDocImageUrl(raw, true);
+              if (normRel && !found.includes(normRel)) found.push(normRel);
             }
           };
 
           // A. 文本与公式值扫描 (包含 =IMAGE("...") 等函数)
-          grabUrlsFromText(cVal);
+          grabUrlsFromText(cVal, false);
 
           // B. 单元格对象内部属性防循环安全扫描 (避免 cData 存在循环引用导致 JSON.stringify 报错漏图)
           if (cData && typeof cData === "object") {
             const seenObjs = new WeakSet();
-            const scanObj = (obj, depth) => {
+            const scanObj = (obj, depth, allowRel) => {
               if (!obj || depth > 5) return;
               if (typeof obj === "string") {
-                grabUrlsFromText(obj);
+                grabUrlsFromText(obj, allowRel);
                 return;
               }
               if (typeof obj !== "object") return;
@@ -763,14 +964,15 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
               seenObjs.add(obj);
               if (Array.isArray(obj)) {
                 for (let idx = 0; idx < Math.min(obj.length, 30); idx++) {
-                  scanObj(obj[idx], depth + 1);
+                  scanObj(obj[idx], depth + 1, allowRel);
                 }
                 return;
               }
               for (const k of Object.keys(obj)) {
                 if (/^(?:sheet|workbook|parent|_sheet|_workbook|_parent|context|app)$/i.test(k)) continue;
                 try {
-                  scanObj(obj[k], depth + 1);
+                  const childRel = allowRel || /^(?:url|src|imageUrl|imgUrl|uri|link|embed|embeddedLink|image|cellImage)$/i.test(k);
+                  scanObj(obj[k], depth + 1, childRel);
                 } catch (_) {}
               }
             };
@@ -788,9 +990,9 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
                 typeof cData.getFormattedValue === "function" ? cData.getFormattedValue() : null,
               ];
               for (const cd of candidates) {
-                scanObj(cd, 0);
+                scanObj(cd, 0, allowRelative);
               }
-              scanObj(cData, 0);
+              scanObj(cData, 0, allowRelative);
             } catch (_) {}
 
             // C. 单元格超链接属性
@@ -800,7 +1002,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
                 if (hl && Array.isArray(hl.hyperlinksInfo)) {
                   for (const item of hl.hyperlinksInfo) {
                     const u = item.hyperlink?.url;
-                    if (u) grabUrlsFromText(u);
+                    if (u) grabUrlsFromText(u, false);
                   }
                 }
               } catch (_) {}
@@ -810,44 +1012,92 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           return found;
         };
 
-        // 探测工作表浮动图片层 (如直接粘贴在表格上方的 OverGridImage / FloatImage / target.picture / drawingManager)
+        // 探测工作表浮动图片层 (支持 Tencent SpreadsheetApp.workbook.drawingManager.egAnchorDmlXdr 及传统 OverGridImage / FloatImage)
         const floatingImagesByRow = new Map();
-        const collectSheetImageEntries = (source, out) => {
+        const addFloatingRowUrl = (rowIdx, rawUrl) => {
+          if (!Number.isInteger(rowIdx) || rowIdx < 0) return;
+          const fullUrl = normalizeDocImageUrl(rawUrl, true);
+          if (!fullUrl) return;
+          const arr = floatingImagesByRow.get(rowIdx) || [];
+          if (!arr.includes(fullUrl)) arr.push(fullUrl);
+          floatingImagesByRow.set(rowIdx, arr);
+        };
+        const collectSheetImageEntries = (source, out, filterSheetId = "") => {
           if (!source) return;
           if (Array.isArray(source)) {
-            for (const item of source) out.push(item);
+            for (const item of source) {
+              if (item && (!filterSheetId || !item.sheetId || item.sheetId === filterSheetId)) out.push(item);
+            }
           } else if (source instanceof Map) {
-            for (const item of source.values()) out.push(item);
+            for (const item of source.values()) {
+              if (item && (!filterSheetId || !item.sheetId || item.sheetId === filterSheetId)) out.push(item);
+            }
           } else if (typeof source === "object") {
-            const nested = source.pictures || source.items || source.list || source.drawings || source.images;
+            const nested = source.pictures || source.items || source.list || source.drawings || source.images || source.drawingMap;
             if (nested && nested !== source) {
-              collectSheetImageEntries(nested, out);
+              collectSheetImageEntries(nested, out, filterSheetId);
             } else {
               for (const val of Object.values(source)) {
-                if (val && typeof val === "object") out.push(val);
+                if (val && typeof val === "object" && (!filterSheetId || !val.sheetId || val.sheetId === filterSheetId)) {
+                  out.push(val);
+                }
               }
             }
           }
         };
         const extractFirstUrlFromObj = (obj, depth = 0, seen = new WeakSet()) => {
-          if (!obj || depth > 4) return "";
+          if (!obj || depth > 9) return "";
           if (typeof obj === "string") {
+            const direct = normalizeDocImageUrl(obj, false);
+            if (direct) return direct;
             const m = obj.match(/https?:\/\/[^\s"'<>\\]+/i) || obj.match(/(?:https?:\/\/)?(docimg\d*\.docs\.qq\.com\/image\/[^\s"'<>\\]+)/i);
             if (m) {
-              let u = m[0].replace(/["'<>)\];,]+$/, "");
-              if (!/^https?:\/\//i.test(u)) u = "https://" + u;
-              return u;
+              return normalizeDocImageUrl(m[0], false);
             }
             return "";
           }
           if (typeof obj !== "object" || seen.has(obj)) return "";
           seen.add(obj);
-          const vals = Array.isArray(obj) ? obj : Object.values(obj);
-          for (const v of vals) {
+          if (Array.isArray(obj)) {
+            for (const v of obj) {
+              const hit = extractFirstUrlFromObj(v, depth + 1, seen);
+              if (hit) return hit;
+            }
+            return "";
+          }
+          for (const [k, v] of Object.entries(obj)) {
+            if (/^(?:sheet|workbook|parent|_sheet|_workbook|_parent|context|app)$/i.test(k)) continue;
+            if (typeof v === "string" && /^(?:link|embed|embeddedLink|url|src|imageUrl|imgUrl|uri)$/i.test(k)) {
+              const relHit = normalizeDocImageUrl(v, true);
+              if (relHit) return relHit;
+            }
             const hit = extractFirstUrlFromObj(v, depth + 1, seen);
             if (hit) return hit;
           }
           return "";
+        };
+        const collectDmlNodeUrls = (node, outUrls, depth = 0, seenNodes = new WeakSet()) => {
+          if (!node || typeof node !== "object" || depth > 8 || seenNodes.has(node)) return;
+          seenNodes.add(node);
+          if (Array.isArray(node)) {
+            for (const item of node) collectDmlNodeUrls(item, outUrls, depth + 1, seenNodes);
+            return;
+          }
+          const blip = node.blipFill?.blip || node.spPr?.blipFill?.blip;
+          if (blip && typeof blip === "object") {
+            for (const cand of [blip.link, blip.embed]) {
+              const norm = normalizeDocImageUrl(cand, true);
+              if (norm && !outUrls.includes(norm)) outUrls.push(norm);
+            }
+          }
+          const imgFillSrc = node.shapeProperties?.fill?.imageFill?.src || node.spPr?.imageFill?.src;
+          if (imgFillSrc) {
+            const norm = normalizeDocImageUrl(imgFillSrc, true);
+            if (norm && !outUrls.includes(norm)) outUrls.push(norm);
+          }
+          for (const childKey of ["pic", "sp", "grpSp", "children"]) {
+            if (node[childKey]) collectDmlNodeUrls(node[childKey], outUrls, depth + 1, seenNodes);
+          }
         };
         try {
           const sheetImgs = [
@@ -855,40 +1105,73 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             ...(typeof target.getFloatImages === "function" ? (target.getFloatImages() || []) : []),
             ...(typeof target.getOverGridImages === "function" ? (target.getOverGridImages() || []) : []),
           ];
-          collectSheetImageEntries(target.picture, sheetImgs);
+          collectSheetImageEntries(target.picture, sheetImgs, sid);
           if (wb?.drawingManager) {
+            let fetchedFromManager = false;
             if (typeof wb.drawingManager.getDrawingsBySheetId === "function") {
-              collectSheetImageEntries(wb.drawingManager.getDrawingsBySheetId(sid), sheetImgs);
+              collectSheetImageEntries(wb.drawingManager.getDrawingsBySheetId(sid), sheetImgs, sid);
+              fetchedFromManager = true;
             }
             if (typeof wb.drawingManager.getDrawings === "function") {
-              collectSheetImageEntries(wb.drawingManager.getDrawings(sid), sheetImgs);
+              collectSheetImageEntries(wb.drawingManager.getDrawings(sid), sheetImgs, sid);
+              fetchedFromManager = true;
             }
             if (typeof wb.drawingManager.getSheetDrawings === "function") {
-              collectSheetImageEntries(wb.drawingManager.getSheetDrawings(sid), sheetImgs);
+              collectSheetImageEntries(wb.drawingManager.getSheetDrawings(sid), sheetImgs, sid);
+              fetchedFromManager = true;
             }
-            collectSheetImageEntries(wb.drawingManager.drawings, sheetImgs);
+            if (wb.drawingManager.drawings) {
+              collectSheetImageEntries(wb.drawingManager.drawings, sheetImgs, sid);
+              fetchedFromManager = true;
+            }
+            if (!fetchedFromManager && wb.drawingManager.drawingMap) {
+              collectSheetImageEntries(wb.drawingManager.drawingMap, sheetImgs, sid);
+            }
           }
           for (const imgObj of sheetImgs) {
             if (!imgObj || typeof imgObj !== "object") continue;
+            if (imgObj.sheetId && imgObj.sheetId !== sid) continue;
+            if (imgObj.drawingType === 3 || imgObj.drawingType === 7) continue; // 跳过图表/切片器
+
+            const dmlAnchors = Array.isArray(imgObj.drawing?.egAnchorDmlXdr)
+              ? imgObj.drawing.egAnchorDmlXdr
+              : (Array.isArray(imgObj.drawing?.egAnchorDmlCdr) ? imgObj.drawing.egAnchorDmlCdr : null);
+            if (dmlAnchors && dmlAnchors.length > 0) {
+              let handledDml = false;
+              for (const dmlItem of dmlAnchors) {
+                const anchorObj = dmlItem?.oneCellAnchor || dmlItem?.twoCellAnchor || dmlItem?.absoluteAnchor;
+                if (!anchorObj) continue;
+                const fromMarker = anchorObj.from || dmlItem.from;
+                const dmlRow = typeof fromMarker?.getRow === "function"
+                  ? fromMarker.getRow()
+                  : (Number.isInteger(fromMarker?.row) ? fromMarker.row : (Number.isInteger(fromMarker?.rowIndex) ? fromMarker.rowIndex : (Number.isInteger(fromMarker?.r) ? fromMarker.r : -1)));
+                if (dmlRow < 0) continue;
+                const dmlUrls = [];
+                collectDmlNodeUrls(anchorObj, dmlUrls);
+                if (dmlUrls.length > 0) {
+                  for (const du of dmlUrls) addFloatingRowUrl(dmlRow, du);
+                  handledDml = true;
+                }
+              }
+              if (handledDml) continue;
+            }
+
             const rawUrl = String(
               (typeof imgObj.getUrl === "function" ? imgObj.getUrl() : "") ||
               (typeof imgObj.getSrc === "function" ? imgObj.getSrc() : "") ||
               imgObj.url || imgObj.src || imgObj.imageUrl || imgObj.imgUrl || imgObj.uri ||
+              imgObj.picture?.url || imgObj.picture?.embeddedLink ||
               extractFirstUrlFromObj(imgObj) || ""
             ).trim();
             if (!rawUrl) continue;
-            const fullUrl = rawUrl.startsWith("//") ? "https:" + rawUrl : rawUrl;
-            if (!/^https?:\/\//i.test(fullUrl)) continue;
             const anchor = (typeof imgObj.getAnchorCell === "function" ? imgObj.getAnchorCell() : null) ||
+              (typeof imgObj.getRange === "function" ? imgObj.getRange() : null) ||
               imgObj.anchor || imgObj.from || imgObj.position || imgObj.range || imgObj;
-            const aRow = typeof anchor?.getRow === "function"
-              ? anchor.getRow()
-              : (Number.isInteger(anchor?.row) ? anchor.row : (Number.isInteger(anchor?.rowIndex) ? anchor.rowIndex : (Number.isInteger(anchor?.startRow) ? anchor.startRow : (Number.isInteger(anchor?.r) ? anchor.r : -1))));
-            if (aRow >= 0) {
-              const arr = floatingImagesByRow.get(aRow) || [];
-              if (!arr.includes(fullUrl)) arr.push(fullUrl);
-              floatingImagesByRow.set(aRow, arr);
-            }
+            const anchorMarker = anchor?.from || anchor;
+            const aRow = typeof anchorMarker?.getRow === "function"
+              ? anchorMarker.getRow()
+              : (Number.isInteger(anchorMarker?.row) ? anchorMarker.row : (Number.isInteger(anchorMarker?.rowIndex) ? anchorMarker.rowIndex : (Number.isInteger(anchorMarker?.startRow) ? anchorMarker.startRow : (Number.isInteger(anchorMarker?.r) ? anchorMarker.r : -1))));
+            addFloatingRowUrl(aRow, rawUrl);
           }
         } catch (_) {}
 
@@ -903,43 +1186,13 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           if (acctVal) carriedAccount = acctVal;
           else acctVal = carriedAccount;
 
-          const contentCell = target.getCellDataAtPosition(r, contentCol);
-          let contentVal = "";
-          try {
-            contentVal = (tools.getCellEditValue(wb, r, contentCol, sid, contentCell) || "").toString().trim();
-          } catch (error) { if (strictRead) throw error; }
-          if (!contentVal) {
-            skippedByEmptyContent++;
-            continue;
-          }
-
-          const linkCell = target.getCellDataAtPosition(r, linkCol);
-          let linkVal = "";
-          try {
-            linkVal = (tools.getCellEditValue(wb, r, linkCol, sid, linkCell) || "").toString().trim();
-          } catch (error) { if (strictRead) throw error; }
-          if (!linkVal && linkCell && linkCell.getCellHyperlinksInfo) {
-            try {
-              const hl = linkCell.getCellHyperlinksInfo();
-              if (hl && hl.hyperlinksInfo && hl.hyperlinksInfo[0]) {
-                linkVal = hl.hyperlinksInfo[0].hyperlink?.url || "";
-              }
-            } catch (error) { if (strictRead) throw error; }
-          }
-          if (!linkVal && linkCell && typeof linkCell === "object") {
-            const rawFallback = [linkCell.v, linkCell.val, linkCell.text, linkCell.displayValue, linkCell.formula, linkCell.f]
-              .find((x) => typeof x === "string" && x.trim());
-            if (rawFallback) linkVal = rawFallback.trim();
-          }
-          if (linkVal) {
-            skippedByLink++;
-            continue;
-          }
-
-          const formatTimeSerial = (value, forceZero = false) => {
+          const formatTimeSerial = (value, forceZero = false, fromFormula = false) => {
             if (!Number.isFinite(value)) return "";
             if (value === 0 && !forceZero) return "";
             const pad = (x) => String(x).padStart(2, "0");
+            if (!fromFormula && value >= 1 && value < 20000 && Number.isInteger(value)) {
+              return "";
+            }
             if (value >= 0 && value < 20000) {
               const frac = ((value % 1) + 1) % 1;
               const totalSeconds = Math.round(frac * 86400) % 86400;
@@ -1028,7 +1281,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             for (const item of candidates) {
               if (typeof item === "number") {
                 if (!Number.isFinite(serial)) serial = item;
-                const formatted = formatTimeSerial(item, false);
+                const formatted = formatTimeSerial(item, cc === timeCol);
                 if (formatted) return { display: formatted, formula: "", serial: item };
                 continue;
               }
@@ -1038,7 +1291,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
               }
               if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(item)) {
                 const num = Number(item);
-                const formatted = formatTimeSerial(num, false);
+                const formatted = formatTimeSerial(num, cc === timeCol);
                 if (formatted) return { display: formatted, formula: "", serial: num };
               }
               return { display: item, formula: "", serial: parseTimeStrToSerial(item) };
@@ -1138,19 +1391,21 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
                 if (fn === "TEXT") return numArg(0);
                 return NaN;
               }
-              const refM = src.slice(pos).match(/^(?:(?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
+              const refM = src.slice(pos).match(/^((?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
               if (refM) {
                 pos += refM[0].length;
-                const rc = refM[1].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
+                if (refM[1]) return NaN;
+                const rc = refM[2].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
                 if (!rc) return NaN;
                 const refCol = Array.from(rc[1].toUpperCase()).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
                 const refRow = parseInt(rc[2], 10) - 1;
                 const key = `${refRow}:${refCol}`;
                 if (visited.has(key)) return NaN;
-                visited.add(key);
+                const nextVisited = new Set(visited);
+                nextVisited.add(key);
                 const info = readCellRawForTime(refRow, refCol);
                 if (info.display) return Number.isFinite(info.serial) ? info.serial : parseTimeStrToSerial(info.display);
-                if (info.formula) return evalTimeFormula(info.formula, visited);
+                if (info.formula) return evalTimeFormula(info.formula, nextVisited);
                 return info.serial;
               }
               return NaN;
@@ -1167,10 +1422,43 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
               timeVal = info.display;
             } else if (info.formula) {
               const serial = evalTimeFormula(info.formula, new Set([`${r}:${timeCol}`]));
-              timeVal = Number.isFinite(serial) ? formatTimeSerial(serial, true) : info.formula;
+              timeVal = Number.isFinite(serial) ? formatTimeSerial(serial, true, true) : info.formula;
             }
             if (timeVal) carriedTime = timeVal;
             else timeVal = carriedTime;
+          }
+
+          const contentCell = target.getCellDataAtPosition(r, contentCol);
+          let contentVal = "";
+          try {
+            contentVal = (tools.getCellEditValue(wb, r, contentCol, sid, contentCell) || "").toString().trim();
+          } catch (error) { if (strictRead) throw error; }
+          if (!contentVal) {
+            skippedByEmptyContent++;
+            continue;
+          }
+
+          const linkCell = target.getCellDataAtPosition(r, linkCol);
+          let linkVal = "";
+          try {
+            linkVal = (tools.getCellEditValue(wb, r, linkCol, sid, linkCell) || "").toString().trim();
+          } catch (error) { if (strictRead) throw error; }
+          if (!linkVal && linkCell && linkCell.getCellHyperlinksInfo) {
+            try {
+              const hl = linkCell.getCellHyperlinksInfo();
+              if (hl && hl.hyperlinksInfo && hl.hyperlinksInfo[0]) {
+                linkVal = hl.hyperlinksInfo[0].hyperlink?.url || "";
+              }
+            } catch (error) { if (strictRead) throw error; }
+          }
+          if (!linkVal && linkCell && typeof linkCell === "object") {
+            const rawFallback = [linkCell.v, linkCell.val, linkCell.text, linkCell.displayValue, linkCell.formula, linkCell.f]
+              .find((x) => typeof x === "string" && x.trim());
+            if (rawFallback) linkVal = rawFallback.trim();
+          }
+          if (linkVal) {
+            skippedByLink++;
+            continue;
           }
 
           if (filterAccount) {
@@ -1178,6 +1466,24 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           }
 
           // 提取该行的配图与物料 (多图与全行探测支持)
+          const readExtendedCellImages = (rowIdx, colIdx) => {
+            if (!wb?.cellExtendedManager) return [];
+            try {
+              let extVal = null;
+              if (typeof wb.cellExtendedManager.getCellExtendedValueGrid === "function") {
+                extVal = wb.cellExtendedManager.getCellExtendedValueGrid(sid)?.get?.(rowIdx, colIdx);
+              } else if (typeof wb.cellExtendedManager.getCellExtendedValueAtPosition === "function") {
+                // 原生 getCellExtendedValueAtPosition(row, col) 仅接收两个参数，仅在当前活动子表时安全使用
+                if (!wb.activeSheetId || wb.activeSheetId === sid) {
+                  extVal = wb.cellExtendedManager.getCellExtendedValueAtPosition(rowIdx, colIdx);
+                }
+              }
+              return extVal ? extractImagesFromCell(extVal, "", true) : [];
+            } catch (_) {
+              return [];
+            }
+          };
+
           const rowImages = [];
           if (materialCol !== -1) {
             const matCell = target.getCellDataAtPosition(r, materialCol);
@@ -1185,24 +1491,29 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             try {
               matVal = (tools.getCellEditValue(wb, r, materialCol, sid, matCell) || "").toString().trim();
             } catch (_) {}
-            const imgs = extractImagesFromCell(matCell, matVal);
+            const imgs = extractImagesFromCell(matCell, matVal, false);
             for (const img of imgs) {
               if (!rowImages.includes(img)) rowImages.push(img);
             }
-            if (wb?.cellExtendedManager && typeof wb.cellExtendedManager.getCellExtendedValueAtPosition === "function") {
-              try {
-                const extVal = wb.cellExtendedManager.getCellExtendedValueAtPosition(sid, r, materialCol);
-                for (const img of extractImagesFromCell(extVal, "")) {
-                  if (!rowImages.includes(img)) rowImages.push(img);
-                }
-              } catch (_) {}
+            for (const img of readExtendedCellImages(r, materialCol)) {
+              if (!rowImages.includes(img)) rowImages.push(img);
             }
           }
 
           // 弹性全行探测：扫描整行除内容/链接/账号/时间列外的其他单元格，收集整行配图 (不提前 break，支持多图)
+          // 若已明确存在配图/物料列，则跳过链接列右侧的备注/说明列；未识别出配图列时也跳过显式备注/素材包/参考说明列
           const maxScan = Math.min(colCount, 35);
           for (let c = 0; c < maxScan; c++) {
             if (c === contentCol || c === linkCol || c === accountCol || c === timeCol || c === materialCol) continue;
+            if (materialCol !== -1 && linkCol !== -1 && c > linkCol) continue;
+            let colHeaderText = "";
+            if (headerRow > 0) {
+              try {
+                const hCell = target.getCellDataAtPosition(headerRow - 1, c);
+                colHeaderText = hCell ? String(tools.getCellEditValue(wb, headerRow - 1, c, sid, hCell) || "").trim() : "";
+              } catch (_) {}
+            }
+            if (colHeaderText && /备注|说明|注意|要求|规则|提示|参考|网盘|素材包/i.test(colHeaderText)) continue;
             const otherCell = target.getCellDataAtPosition(r, c);
             let otherVal = "";
             if (otherCell) {
@@ -1210,17 +1521,12 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
                 otherVal = (tools.getCellEditValue(wb, r, c, sid, otherCell) || "").toString().trim();
               } catch (_) {}
             }
-            const imgs = otherCell ? extractImagesFromCell(otherCell, otherVal) : [];
+            const imgs = otherCell ? extractImagesFromCell(otherCell, otherVal, false) : [];
             for (const img of imgs) {
               if (!rowImages.includes(img)) rowImages.push(img);
             }
-            if (wb?.cellExtendedManager && typeof wb.cellExtendedManager.getCellExtendedValueAtPosition === "function") {
-              try {
-                const extVal = wb.cellExtendedManager.getCellExtendedValueAtPosition(sid, r, c);
-                for (const img of extractImagesFromCell(extVal, "")) {
-                  if (!rowImages.includes(img)) rowImages.push(img);
-                }
-              } catch (_) {}
+            for (const img of readExtendedCellImages(r, c)) {
+              if (!rowImages.includes(img)) rowImages.push(img);
             }
           }
 
@@ -1356,19 +1662,39 @@ async function directCheckWeiboPlatformReady() {
 
 async function directPostToWeiboPlatform(task, isDryRun) {
   let submitted = false;
+  const monoNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : 0);
+  const scriptStart = monoNow();
+  const isJobCancelled = () => Boolean(
+    (task?.__submitToken && window.__weiboSyncCancelledTokens?.[task.__submitToken]) ||
+    (task?.__syncJobId && window.__weiboSyncCancelledJobs?.[task.__syncJobId])
+  );
+  const markPostStage = (stage, detail = "") => {
+    try {
+      window.__weiboSyncPostStage = {
+        stage,
+        detail: String(detail || "").slice(0, 80),
+        ts: Date.now(),
+        submitToken: task?.__submitToken || "",
+      };
+    } catch (_) {}
+  };
   try {
+    markPostStage("init");
     // 0. 检查当前页面是否处于登录页或无权限页
-    const currentHref = String(window.location.href || "");
+    const currentHref = String(window.location.href || "").toLowerCase();
     const bodyText = String(document.body?.innerText || "");
     if (
       currentHref.includes("cas.erp.sina.com.cn") ||
       currentHref.includes("passport.weibo.com") ||
       currentHref.includes("login.sina.com.cn") ||
+      currentHref.includes("login.php") ||
       bodyText.includes("统一登录") ||
       bodyText.includes("暂无权限")
     ) {
       return {
         ok: false,
+        submitted: false,
+        needLogin: true,
         error: `发稿中台当前未登录或处于登录跳转页 [${window.location.hostname}]，请先在该标签页完成登录！`,
       };
     }
@@ -1402,9 +1728,13 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       }
     } catch (_) {}
 
-    // 等待发博页核心组件 (textarea + 账号复选框) 渲染就绪（最多等待 10 秒）
+    // 等待发博页核心组件 (textarea + 账号复选框) 渲染就绪（最多等待 10 秒 / 12秒实际耗时）
+    markPostStage("wait_editor");
     let textarea = null;
+    const editorWaitStart = monoNow();
     for (let retry = 0; retry < 20; retry++) {
+      if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
+      if (retry > 0 && monoNow() - editorWaitStart >= 12000) break;
       textarea =
         document.querySelector('textarea[placeholder*="微博内容"]') ||
         document.querySelector('textarea[placeholder*="新鲜事"]') ||
@@ -1418,6 +1748,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     if (!textarea) {
       return {
         ok: false,
+        submitted: false,
         error: `未找到发稿中台的内容输入框 (当前页面: ${document.title || window.location.href})，请确认已登录并具有发博权限`,
       };
     }
@@ -1427,8 +1758,8 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       : (task.account ? [task.account] : []);
     const targetAccounts = Array.from(new Set(
       rawAccountList
-        .flatMap((a) => String(a || "").split(/[/、，,\r\n+]+/))
-        .map((a) => a.trim())
+        .flatMap((a) => String(a || "").split(/[、，,\r\n+]+/))
+        .map((a) => (String(a || "").split(/[/／]+/).map((s) => s.trim()).filter(Boolean)[0] || ""))
         .filter(Boolean)
     ));
     const targetAccount = targetAccounts[0] || "";
@@ -1443,20 +1774,34 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         .replace(/[^0-9a-z一-鿿]/g, "");
 
     const stripParens = (str) => String(str || "").replace(/[（(].*?[）)]/g, "").trim();
+    const hasParens = (str) => /[（(].*?[）)]/.test(String(str || ""));
     const targetSpecs = targetAccounts.map((raw) => {
       const clean = stripParens(raw);
       return {
         raw,
         clean,
+        hasParens: hasParens(raw),
         norm: norm(raw),
         baseNorm: norm(clean),
       };
     }).filter((s) => s.norm || s.baseNorm);
+    if (targetAccounts.length > 0 && targetSpecs.length === 0) {
+      return { ok: false, submitted: false, error: `目标账号名称无效 [${targetAccounts.join("、")}]，已阻断发送` };
+    }
     const targetNormSet = new Set();
     for (const s of targetSpecs) {
       if (s.norm) targetNormSet.add(s.norm);
-      if (s.baseNorm) targetNormSet.add(s.baseNorm);
+      if (!s.hasParens && s.baseNorm) targetNormSet.add(s.baseNorm);
     }
+    const matchesTargetSpec = (acctLabel, spec) => {
+      const labelNorm = norm(acctLabel);
+      if (!labelNorm || !spec) return false;
+      if (labelNorm === spec.norm) return true;
+      if (hasParens(acctLabel) && spec.hasParens) return false;
+      const labelBaseNorm = norm(stripParens(acctLabel));
+      return Boolean(labelBaseNorm && spec.baseNorm && labelBaseNorm === spec.baseNorm);
+    };
+    const isTargetAccountLabel = (acctLabel) => targetSpecs.some((spec) => matchesTargetSpec(acctLabel, spec));
 
     const isBoxChecked = (el) => {
       const root = el.closest?.('.n-checkbox, [role="checkbox"], label') || el;
@@ -1469,7 +1814,16 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       );
     };
 
-    // 1. 先清理当前页面已勾选的非目标账号复选框（严格仅清除账号列表项，不影响“同时评论”等配置）
+    // 1. 先清理当前页面已勾选的非目标账号复选框（严格仅清除账号列表项，不影响“同时评论”等配置，避免误伤含“评论”二字的真实账号）
+    const nonAccountCheckboxRe = /(?:同时评论|评论原微博|评论给原微博|仅蓝v|仅视频|^全选$|^反选$|^全不选$|仅自己可见)/i;
+    const extractAccountLabel = (cb) => {
+      const labelEl = cb.querySelector?.('.n-checkbox__label');
+      const raw = (labelEl ? (labelEl.innerText || labelEl.textContent) : (cb.innerText || cb.textContent)) || "";
+      const lines = raw.trim().split(/\n/).map((line) => line.trim()).filter(Boolean);
+      if (!labelEl && lines.length !== 1 && !cb.classList?.contains("account_selector_checkbox")) return "";
+      return lines[0] || "";
+    };
+    const isTargetAccountNorm = (acctNorm) => Boolean(acctNorm && targetNormSet.has(acctNorm));
     const clearOtherCheckedAccounts = async () => {
       const checkedBoxes = Array.from(document.querySelectorAll(
         '.account_selector_checkbox.n-checkbox--checked, .account_selector_checkbox[aria-checked="true"], .n-checkbox.n-checkbox--checked, .n-checkbox.is-checked, [role="checkbox"][aria-checked="true"]'
@@ -1479,12 +1833,10 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       if (targetNormSet.size > 0) {
         for (const cb of outermostChecked) {
           if (!isVisible(cb)) continue;
-          const txt = (cb.innerText || cb.textContent || "").trim();
-          const lines = txt.split(/\n/).map((line) => line.trim()).filter(Boolean);
-          if (lines.length !== 1) continue;
-          const checkedNorm = norm(lines[0]);
-          if (!checkedNorm || targetNormSet.has(checkedNorm)) continue;
-          if (/评论|仅蓝v|仅视频|^全选$|仅自己可见/i.test(lines[0])) continue;
+          const acctLabel = extractAccountLabel(cb);
+          if (!acctLabel || nonAccountCheckboxRe.test(acctLabel)) continue;
+          const checkedNorm = norm(acctLabel);
+          if (!checkedNorm || isTargetAccountLabel(acctLabel)) continue;
           cb.click();
           clickedAny = true;
         }
@@ -1495,6 +1847,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
     // 2. 账号定位与安全勾选系统 (支持单号及多号群发、跨分类Tab勾选与异步渲染等待)
     let accountMatched = targetSpecs.length === 0;
+    const resolvedAccountMap = {};
 
     function findAccountInCurrentDom(spec, includeHidden = false) {
       if (!spec) return null;
@@ -1511,11 +1864,12 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           if (!includeHidden && !isVisible(node)) continue;
           const rawTxt = String(node.innerText || node.textContent || "").trim();
           const firstLine = rawTxt.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
-          const matched =
-            norm(rawTxt) === expected ||
-            norm(firstLine) === expected ||
-            (allowStripDomParens && norm(stripParens(firstLine)) === expected);
-          if (!matched) continue;
+          const exactHit = norm(rawTxt) === expected || norm(firstLine) === expected;
+          const strippedHit =
+            allowStripDomParens &&
+            !(hasParens(firstLine) && spec.hasParens) &&
+            norm(stripParens(firstLine)) === expected;
+          if (!exactHit && !strippedHit) continue;
           const canonical = node.closest('.n-checkbox, [role="checkbox"], .account_selector_checkbox') || node.closest('label') || node;
           roots.add(canonical);
         }
@@ -1556,9 +1910,13 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     }
 
     if (targetSpecs.length > 0) {
+      markPostStage("select_accounts", targetSpecs.map((s) => s.raw).join(","));
       // 前置等待：确保中台账号列表已完成异步挂载（防止刚刷新/重定向后误报“可见账号示例: 未加载”）
+      const accWaitStart = monoNow();
       for (let waitAcc = 0; waitAcc < 20; waitAcc++) {
+        if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
         if (document.querySelectorAll('.account_selector_checkbox, .n-checkbox__label').length > 0) break;
+        if (waitAcc > 0 && monoNow() - accWaitStart >= 8000) break;
         await new Promise((r) => setTimeout(r, 250));
       }
 
@@ -1619,8 +1977,11 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           return name && !el.classList.contains("ai_match_tab_item") && !name.includes("hot") && !name.includes("time");
         });
 
+        const phase2Start = monoNow();
         for (const tabBtn of tabNodes) {
+          if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
           if (checkedSet.size >= targetSpecs.length) break;
+          if (monoNow() - phase2Start >= 25000) break;
           const tName = String(tabBtn.getAttribute("data-name") || tabBtn.innerText || tabBtn.textContent || "").trim();
           if (tName) scannedTabNames.push(tName);
           tabBtn.scrollIntoView?.({ block: "nearest", behavior: "instant" });
@@ -1633,7 +1994,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           if (clickTarget !== tabBtn) tabBtn.click?.();
 
           // 弹性等待 Naive UI 异步挂载该分类下的所有账号 (最多轮询 12 次，每 100ms 探测一次)
+          const tabPollStart = monoNow();
           for (let poll = 0; poll < 12; poll++) {
+            if (poll > 0 && monoNow() - tabPollStart >= 2200) break;
             await new Promise((r) => setTimeout(r, 100));
             const anyPending = targetSpecs.some((s) => !checkedSet.has(s.raw) && findAccountInCurrentDom(s));
             if (anyPending) break;
@@ -1649,7 +2012,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       if (checkedSet.size < targetSpecs.length) {
         const primaryCatNames = ["热点", "垂类", "军事", "填充", "游戏"];
         for (const catName of primaryCatNames) {
+          if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
           if (checkedSet.size >= targetSpecs.length) break;
+          if (scannedTabNames.some((n) => n.includes(catName))) continue;
           const allTabs = Array.from(document.querySelectorAll('.n-tabs-tab'));
           const targetTab = allTabs.find((t) => {
             const tText = (t.getAttribute("data-name") || t.innerText || t.textContent || "").trim();
@@ -1659,7 +2024,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
             const clickTarget = targetTab.querySelector?.(".n-tabs-tab__label") || targetTab;
             clickTarget.click?.();
             if (clickTarget !== targetTab) targetTab.click?.();
+            const catPollStart = monoNow();
             for (let poll = 0; poll < 10; poll++) {
+              if (poll > 0 && monoNow() - catPollStart >= 1800) break;
               await new Promise((r) => setTimeout(r, 100));
               const anyPending = targetSpecs.some((s) => !checkedSet.has(s.raw) && findAccountInCurrentDom(s));
               if (anyPending) break;
@@ -1673,8 +2040,11 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
       // 第四阶段：若中台提供了账号搜索框，逐个尝试对未命中的账号过滤后匹配
       if (checkedSet.size < targetSpecs.length) {
+        const phase4Start = monoNow();
         const searchInputs = Array.from(document.querySelectorAll('input[placeholder*="搜索"], input[placeholder*="账号"]')).filter(isVisible);
         for (const sInp of searchInputs) {
+          if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
+          if (monoNow() - phase4Start >= 12000) break;
           const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
           const setVal = (v) => {
             if (setter) setter.call(sInp, v);
@@ -1684,9 +2054,14 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           };
           const prevVal = sInp.value || "";
           for (const spec of targetSpecs) {
+            if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
+            if (monoNow() - phase4Start >= 12000) break;
             if (checkedSet.has(spec.raw)) continue;
             setVal(spec.clean || spec.raw);
+            const searchPollStart = monoNow();
             for (let poll = 0; poll < 8; poll++) {
+              if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
+              if (poll > 0 && monoNow() - searchPollStart >= 1800) break;
               await new Promise((r) => setTimeout(r, 120));
               if (findAccountInCurrentDom(spec)) break;
             }
@@ -1708,6 +2083,65 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           const hiddenMatch = findAccountInCurrentDom(spec, true);
           if (hiddenMatch && await ensureChecked(hiddenMatch)) {
             checkedSet.add(spec.raw);
+          }
+        }
+      }
+
+      // 第六阶段：安全唯一英文后缀兜底（如文档简称“时刻”/“对焦”对应中台“时刻TIMEVIDEO”/“对焦Focus”）
+      // 仅当目标为>=2字中文简称、全部可见账号中仅有唯一一个以该简称开头、且去掉末尾ASCII字母/数字后与目标完全相等时才允许命中
+      if (checkedSet.size < targetSpecs.length) {
+        collectVisibleLabels();
+        const visiblePool = Array.from(seenAccountLabels).filter((lbl) => lbl && !nonAccountCheckboxRe.test(lbl));
+        for (const spec of targetSpecs) {
+          if (checkedSet.has(spec.raw)) continue;
+          const targetKey = spec.baseNorm || spec.norm;
+          if (!targetKey || targetKey.length < 2 || !/[\u4e00-\u9fff]/.test(targetKey)) continue;
+          const prefixCandidates = visiblePool.filter((lbl) => norm(stripParens(lbl)).startsWith(targetKey));
+          if (prefixCandidates.length !== 1) continue;
+          const candLabel = prefixCandidates[0];
+          const candBaseNorm = norm(stripParens(candLabel));
+          if (candBaseNorm === targetKey) continue;
+          if (candBaseNorm.replace(/[a-z0-9]+$/i, "") !== targetKey) continue;
+          const fallbackSpec = {
+            raw: candLabel,
+            clean: stripParens(candLabel),
+            hasParens: hasParens(candLabel),
+            norm: norm(candLabel),
+            baseNorm: candBaseNorm,
+          };
+          let fbEl = findAccountInCurrentDom(fallbackSpec) || findAccountInCurrentDom(fallbackSpec, true);
+          if (!fbEl) {
+            const tabNodes = Array.from(
+              document.querySelectorAll('.n-tabs-tab[data-name], .n-tabs-tab, [role="tab"]')
+            ).filter((el) => {
+              const name = String(el.getAttribute("data-name") || el.innerText || el.textContent || "").trim();
+              return name && !el.classList.contains("ai_match_tab_item") && !name.includes("hot") && !name.includes("time");
+            });
+            for (const tabBtn of tabNodes) {
+              if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
+              const clickTarget = tabBtn.querySelector?.(".n-tabs-tab__label") || tabBtn;
+              clickTarget.click?.();
+              if (clickTarget !== tabBtn) tabBtn.click?.();
+              for (let poll = 0; poll < 8; poll++) {
+                await new Promise((r) => setTimeout(r, 100));
+                fbEl = findAccountInCurrentDom(fallbackSpec);
+                if (fbEl) break;
+              }
+              if (fbEl) break;
+            }
+          }
+          if (fbEl && await ensureChecked(fbEl)) {
+            spec.clean = fallbackSpec.clean;
+            spec.hasParens = fallbackSpec.hasParens;
+            spec.norm = fallbackSpec.norm;
+            spec.baseNorm = fallbackSpec.baseNorm;
+            resolvedAccountMap[spec.raw] = candLabel;
+            if (spec.norm) targetNormSet.add(spec.norm);
+            if (!spec.hasParens && spec.baseNorm) targetNormSet.add(spec.baseNorm);
+            checkedSet.add(spec.raw);
+            foundUncheckedDiag.delete(spec.raw);
+          } else if (fbEl) {
+            recordUncheckable(spec, fbEl);
           }
         }
       }
@@ -1738,18 +2172,17 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       await clearOtherCheckedAccounts();
 
       const extraChecked = [];
-      const checkedNow = document.querySelectorAll(
+      const checkedNow = Array.from(document.querySelectorAll(
         '.account_selector_checkbox.n-checkbox--checked, .account_selector_checkbox[aria-checked="true"], .n-checkbox.n-checkbox--checked, .n-checkbox.is-checked, [role="checkbox"][aria-checked="true"]'
-      );
-      for (const node of checkedNow) {
+      ));
+      const outermostCheckedNow = checkedNow.filter((cb) => !checkedNow.some((other) => other !== cb && typeof other.contains === "function" && other.contains(cb)));
+      for (const node of outermostCheckedNow) {
         if (!isVisible(node)) continue;
-        const label = String(node.innerText || node.textContent || "").trim();
-        const lines = label.split(/\n/).map((line) => line.trim()).filter(Boolean);
-        if (lines.length !== 1) continue;
-        const checkedNorm = norm(lines[0]);
-        if (!checkedNorm || targetNormSet.has(checkedNorm)) continue;
-        if (/评论|仅蓝v|仅视频|^全选$|仅自己可见/i.test(lines[0])) continue;
-        extraChecked.push(lines[0]);
+        const acctLabel = extractAccountLabel(node);
+        if (!acctLabel || nonAccountCheckboxRe.test(acctLabel)) continue;
+        const checkedNorm = norm(acctLabel);
+        if (!checkedNorm || isTargetAccountLabel(acctLabel)) continue;
+        extraChecked.push(acctLabel);
       }
       if (extraChecked.length) {
         return {
@@ -1769,6 +2202,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
     textarea.focus();
     const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+    markPostStage("fill_content");
     if (nativeSetter) {
       nativeSetter.call(textarea, content);
     } else {
@@ -1779,26 +2213,32 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     await new Promise((r) => setTimeout(r, 300));
 
     const repostUrl = String(task.repostUrl || "").trim();
+    const findRepostInput = () =>
+      document.querySelector('input[placeholder*="转发链接"]') ||
+      document.querySelector('textarea[placeholder*="转发链接"]');
+    const findCommentOriginalBox = () =>
+      Array.from(document.querySelectorAll('.n-checkbox, label, [role="checkbox"]'))
+        .find((el) => /同时评论|评论原微博|评论给原微博/.test(String(el.innerText || el.textContent || "")));
+    const setInputReactValue = (el, val) => {
+      const valueProto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
+      const valueSetter = valueProto && Object.getOwnPropertyDescriptor(valueProto.prototype, "value")?.set;
+      if (valueSetter) valueSetter.call(el, val);
+      else el.value = val;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
     if (repostUrl) {
-      const repostInput =
-        document.querySelector('input[placeholder*="转发链接"]') ||
-        document.querySelector('textarea[placeholder*="转发链接"]');
+      const repostInput = findRepostInput();
       if (!repostInput) {
         return { ok: false, submitted: false, error: `未找到发稿页的转发链接输入框，已阻断以免发成原创 (${repostUrl})` };
       }
       repostInput.focus?.();
-      const valueProto = repostInput.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
-      const valueSetter = valueProto && Object.getOwnPropertyDescriptor(valueProto.prototype, "value")?.set;
-      if (valueSetter) valueSetter.call(repostInput, repostUrl);
-      else repostInput.value = repostUrl;
-      repostInput.dispatchEvent(new Event("input", { bubbles: true }));
-      repostInput.dispatchEvent(new Event("change", { bubbles: true }));
+      setInputReactValue(repostInput, repostUrl);
       if (String(repostInput.value || "").trim() !== repostUrl) {
         return { ok: false, submitted: false, error: "转发链接未能写入输入框，已阻断发布" };
       }
+      const commentBox = findCommentOriginalBox();
       if (task.commentOriginal) {
-        const commentBox = Array.from(document.querySelectorAll('.n-checkbox, label, [role="checkbox"]'))
-          .find((el) => /同时评论|评论原微博|评论给原微博/.test(String(el.innerText || el.textContent || "")));
         if (!commentBox) {
           return { ok: false, submitted: false, error: "未找到“同时评论原微博”选项，已阻断发布" };
         }
@@ -1809,12 +2249,44 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         if (!isBoxChecked(commentBox)) {
           return { ok: false, submitted: false, error: "未能勾选“同时评论原微博”，已阻断发布" };
         }
+      } else if (commentBox && isBoxChecked(commentBox)) {
+        commentBox.click?.();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } else {
+      // 复用标签页发原创时，必须清理上一条可能残留的转发链接与“同时评论原微博”勾选
+      const staleRepostInput = findRepostInput();
+      if (staleRepostInput && String(staleRepostInput.value || "").trim()) {
+        setInputReactValue(staleRepostInput, "");
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const staleCommentBox = findCommentOriginalBox();
+      if (staleCommentBox && isBoxChecked(staleCommentBox)) {
+        staleCommentBox.click?.();
+        await new Promise((r) => setTimeout(r, 100));
       }
     }
 
+    // 3.4 无论本次是否有配图，复用标签页前都必须清理上次可能残留的缩略图（如演练/前序有图任务遗留）
+    try {
+      const container = document.querySelector('.n-upload, .weibo-editor-upload, [class*="upload"], .weibo_editor');
+      if (container) {
+        const delBtns = container.querySelectorAll('.n-upload-file-info__action button, .n-upload-file-info__action, [class*="delete"], [class*="remove"], [title*="删除"]');
+        for (const btn of delBtns) {
+          if (!isVisible(btn)) continue;
+          btn.click?.();
+          await new Promise((r) => setTimeout(r, 60));
+        }
+      }
+    } catch (_) {}
+
     // 3.5 上传配图物料 (完全对齐 5000 端口 server.py:4930-4989 注入与弹性轮询校验)
     let uploadedImageCount = 0;
+    if (Array.isArray(task.imgUrls) && task.imgUrls.length > 0 && (!task.imagesData || task.imagesData.length < Math.min(task.imgUrls.length, 9))) {
+      return { ok: false, submitted: false, error: `配图准备不完整（预期 ${Math.min(task.imgUrls.length, 9)} 张，实际 ${task.imagesData?.length || 0} 张），已阻断发布` };
+    }
     if (task.imagesData && task.imagesData.length > 0) {
+      markPostStage("upload_images");
       try {
         const files = [];
         for (let idx = 0; idx < Math.min(task.imagesData.length, 9); idx++) {
@@ -1835,18 +2307,6 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         }
 
         if (files.length > 0) {
-          // 清理此前残留的缩略图 (如草稿遗留图片)
-          try {
-            const container = document.querySelector('.n-upload, .weibo-editor-upload, [class*="upload"], .weibo_editor');
-            if (container) {
-              const delBtns = container.querySelectorAll('.n-upload-file-info__action, [class*="delete"], [class*="remove"], [title*="删除"]');
-              for (const btn of delBtns) {
-                btn.click?.();
-                await new Promise((r) => setTimeout(r, 60));
-              }
-            }
-          } catch (_) {}
-
           let fileInput =
             document.querySelector('input[type="file"][accept*="image"]') ||
             document.querySelector('.n-upload input[type="file"]') ||
@@ -1879,7 +2339,10 @@ async function directPostToWeiboPlatform(task, isDryRun) {
             // 弹性小步长轮询等待缩略图渲染完成（对齐 server.py:4954-4984）
             const expectedCount = files.length;
             let uploadErrorMsg = "";
+            const imgWaitStart = monoNow();
             for (let waitI = 0; waitI < 60; waitI++) {
+              if (isJobCancelled()) throw new Error("用户已停止任务");
+              if (waitI > 0 && monoNow() - imgWaitStart >= 45000) break;
               await new Promise((r) => setTimeout(r, 250));
               try {
                 const container =
@@ -1990,17 +2453,18 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       const targetMode = wantScatter ? "散列发布" : "立即发布";
       const modeCandidates = Array.from(
         document.querySelectorAll('.n-radio, [role="radio"], [role="tab"], .n-tabs-tab, label')
-      ).filter((el) => !el.closest?.(".post_footer, footer, .weibo-editor-footer"));
+      ).filter((el) => !el.closest?.(".post_footer, footer, .weibo-editor-footer") && isVisible(el));
+      const isModeNodeSelected = (mb) => (
+        mb.classList.contains("n-radio--checked") ||
+        mb.classList.contains("is-active") ||
+        mb.getAttribute("aria-checked") === "true" ||
+        Boolean(mb.querySelector?.('input[type="radio"]:checked'))
+      );
       for (const mb of modeCandidates) {
         const t = (mb.innerText || mb.textContent || "").trim();
         const matched = wantScatter ? (t === "散列发布" || t === "散列" || t.includes("散列发布")) : (t === "立即发布");
         if (!matched) continue;
-        const isSelected =
-          mb.classList.contains("n-radio--checked") ||
-          mb.classList.contains("is-active") ||
-          mb.getAttribute("aria-checked") === "true" ||
-          Boolean(mb.querySelector?.('input[type="radio"]:checked'));
-        if (!isSelected) {
+        if (!isModeNodeSelected(mb)) {
           mb.click();
           await new Promise((r) => setTimeout(r, 200));
         }
@@ -2008,6 +2472,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       }
       return false;
     };
+    markPostStage("select_mode");
     const modeSelected = await selectPublishMode();
     if (wantScatter && !modeSelected) {
       return { ok: false, submitted: false, error: "未在发稿页找到【散列发布】模式选项，已阻断以免按立即发布发出" };
@@ -2041,15 +2506,17 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     // 5. 真实发布模式（对齐 server.py 两阶段确认 + 剪贴板拦截提取）
     window.__clipCaptured = "";
 
-    // 5.0 精准博文直链解析器：严格限定为真实已发博文 URL，彻底杜绝匹配到用户主页 (/u/)、ajax 或系统杂乱链接！
+    // 5.0 精准博文直链解析器：严格限定为真实已发博文 URL，彻底杜绝匹配到用户主页 (/u/、/profile 等)、ajax 或系统杂乱链接！
+    const nonPostSlugRe = /^(?:profile|follow|fans|home|about|info|manage|myfollow|mygroups|friends|like|likes|album|p|u|n)$/i;
     const extractWeiboPostUrl = (rawText) => {
       if (!rawText) return "";
       const lines = String(rawText).split(/\r?\n/);
       for (const line of lines) {
-        // 1. 经典个人博文直链：https://weibo.com/<UID>/<MID> (UID 为 5 位以上纯数字，MID 为字母数字)
-        const m1 = line.match(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/i);
-        if (m1) {
-          return `https://weibo.com/${m1[1]}/${m1[2]}`;
+        // 1. 经典个人博文直链：https://weibo.com/<UID>/<MID> (UID 为 5 位以上纯数字，MID 为字母数字且排除主页导航路径)
+        for (const m1 of line.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/gi)) {
+          if (!nonPostSlugRe.test(m1[2])) {
+            return `https://weibo.com/${m1[1]}/${m1[2]}`;
+          }
         }
 
         // 2. 详情页直链：https://weibo.com/detail/<MID>
@@ -2067,10 +2534,31 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       return "";
     };
 
-    const previousUrls = new Set(Array.from(document.querySelectorAll('a[href], input, .publish_model_link'))
-      .map((el) => extractWeiboPostUrl(el.href || el.value || el.innerText || el.textContent || "")).filter(Boolean));
+    const collectAllSeedUrls = (rawText, outSet) => {
+      if (!rawText) return;
+      const str = String(rawText);
+      for (const m1 of str.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/gi)) {
+        if (!nonPostSlugRe.test(m1[2])) outSet.add(`https://weibo.com/${m1[1]}/${m1[2]}`);
+      }
+      for (const m2 of str.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/detail\/([0-9A-Za-z]+)/gi)) {
+        outSet.add(`https://weibo.com/detail/${m2[1]}`);
+      }
+      for (const m3 of str.matchAll(/https?:\/\/m\.weibo\.cn\/(?:status|detail)\/([0-9A-Za-z]+)/gi)) {
+        outSet.add(`https://m.weibo.cn/status/${m3[1]}`);
+      }
+      for (const m4 of str.matchAll(/https?:\/\/t\.cn\/([0-9A-Za-z]+)/gi)) {
+        outSet.add(`https://t.cn/${m4[1]}`);
+      }
+    };
+    const previousUrls = new Set();
+    for (const el of document.querySelectorAll('a[href], input, textarea, .publish_model_link')) {
+      collectAllSeedUrls(el.href || el.value || el.innerText || el.textContent || "", previousUrls);
+    }
+    for (const seedTxt of [content, repostUrl]) {
+      collectAllSeedUrls(seedTxt, previousUrls);
+    }
     window.__weiboSyncSubmission = { account: targetAccount, accounts: targetAccounts, content, startedAt: Date.now(), submitted: false,
-      previousUrls: Array.from(previousUrls) };
+      previousUrls: Array.from(previousUrls), resolvedAccountMap: Object.keys(resolvedAccountMap || {}).length ? resolvedAccountMap : undefined };
     try {
       if (typeof sessionStorage !== "undefined") sessionStorage.removeItem("__weiboSyncSubmission");
     } catch (_) {}
@@ -2083,9 +2571,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         const hooked = async (text) => {
           const t = String(text || "").trim();
           window.__clipCaptured = t;
-          try {
-            return await origWrite(text);
-          } catch (_) {}
+          // 仅页内拦截捕获回执，不调用 origWrite 覆盖用户系统剪贴板
         };
         clipboardHook = hooked;
         navigator.clipboard.writeText = hooked;
@@ -2149,12 +2635,19 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
       // 页内指纹级防重复发布锁：同时写入 window 与 sessionStorage（120秒内即使页面跳转/刷新也不二次点击发布相同正文）
       // 只在真正点击前写入。按钮不可用或用户已停止时不能占锁，否则合法重试会被误拦。
-      const postFingerprint = `${targetAccounts.join(",") || targetAccount}::${content}`;
+      const sortedAccts = (targetAccounts.length ? [...targetAccounts].sort() : [targetAccount]).join(",");
+      const imgSig = Array.isArray(task.images) && task.images.length
+        ? task.images.map((im) => im?.url || im?.filename || "").join("|")
+        : (Array.isArray(task.imgUrls) && task.imgUrls.length
+          ? task.imgUrls.slice(0, 9).join("|")
+          : (Array.isArray(task.imagesData) ? task.imagesData.map((im) => im?.url || im?.filename || "").join("|") : ""));
+      const postFingerprint = `${sortedAccts}::${content}::${String(task.repostUrl || "").trim()}::${wantScatter ? "scatter" : "std"}::${imgSig}`;
       const fpNow = Date.now();
       window.__weiboPostedFingerprints = window.__weiboPostedFingerprints || {};
       try {
-        if (typeof sessionStorage !== "undefined") {
-          const savedFp = JSON.parse(sessionStorage.getItem("__weiboPostedFingerprints") || "{}");
+        for (const store of [typeof sessionStorage !== "undefined" ? sessionStorage : null, typeof localStorage !== "undefined" ? localStorage : null]) {
+          if (!store) continue;
+          const savedFp = JSON.parse(store.getItem("__weiboPostedFingerprints") || "{}");
           for (const [k, ts] of Object.entries(savedFp)) {
             if (typeof ts === "number" && fpNow - ts < 120000) {
               if (!window.__weiboPostedFingerprints[k] || ts > window.__weiboPostedFingerprints[k]) {
@@ -2176,19 +2669,59 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       if (task.__syncJobId && window.__weiboSyncCancelledJobs?.[task.__syncJobId]) {
         return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
       }
+      if (monoNow() - scriptStart >= 100000) {
+        return { ok: false, submitted: false, error: "发博前页面准备耗时过长，已主动中止以免超时（未提交发布）" };
+      }
+      if (targetNormSet.size > 0) {
+        const checkedBeforeSubmit = Array.from(document.querySelectorAll(
+          '.account_selector_checkbox.n-checkbox--checked, .account_selector_checkbox[aria-checked="true"], .n-checkbox.n-checkbox--checked, .n-checkbox.is-checked, [role="checkbox"][aria-checked="true"]'
+        ));
+        const outermostBeforeSubmit = checkedBeforeSubmit.filter((cb) => !checkedBeforeSubmit.some((other) => other !== cb && typeof other.contains === "function" && other.contains(cb)));
+        const unexpectedAccounts = [];
+        const checkedAccountLabels = [];
+        for (const cb of outermostBeforeSubmit) {
+          const acctLabel = extractAccountLabel(cb);
+          if (!acctLabel || nonAccountCheckboxRe.test(acctLabel)) continue;
+          checkedAccountLabels.push(acctLabel);
+          const checkedNorm = norm(acctLabel);
+          if (checkedNorm && !isTargetAccountLabel(acctLabel)) {
+            unexpectedAccounts.push(acctLabel);
+          }
+        }
+        if (unexpectedAccounts.length > 0) {
+          return {
+            ok: false,
+            submitted: false,
+            error: `检测到残留已选账号 [${unexpectedAccounts.join("、")}]，与目标账号不一致，已阻断发送`,
+          };
+        }
+        const missingTargetsBeforeSubmit = targetSpecs.length === 1
+          ? targetSpecs.filter((spec) => !checkedAccountLabels.some((lbl) => matchesTargetSpec(lbl, spec)))
+          : [];
+        if (checkedAccountLabels.length > 0 && missingTargetsBeforeSubmit.length > 0) {
+          return {
+            ok: false,
+            submitted: false,
+            error: `发前最终核验发现目标账号 [${missingTargetsBeforeSubmit.map((s) => s.raw).join("、")}] 勾选已丢失，已阻断发送`,
+          };
+        }
+      }
+      markPostStage("before_click_publish");
       submitted = true;
       window.__weiboSyncSubmission.submitted = true;
       window.__weiboPostedFingerprints[postFingerprint] = Date.now();
       try {
+        const prunedFp = {};
+        for (const [k, ts] of Object.entries(window.__weiboPostedFingerprints)) {
+          if (typeof ts === "number" && Date.now() - ts < 120000) prunedFp[k] = ts;
+        }
+        const prunedFpJson = JSON.stringify(prunedFp);
         if (typeof sessionStorage !== "undefined") {
-          const prunedFp = {};
-          for (const [k, ts] of Object.entries(window.__weiboPostedFingerprints)) {
-            if (typeof ts === "number" && Date.now() - ts < 120000) prunedFp[k] = ts;
-          }
-          sessionStorage.setItem("__weiboPostedFingerprints", JSON.stringify(prunedFp));
+          sessionStorage.setItem("__weiboPostedFingerprints", prunedFpJson);
           sessionStorage.setItem("__weiboSyncSubmission", JSON.stringify(window.__weiboSyncSubmission));
         }
         if (typeof localStorage !== "undefined") {
+          localStorage.setItem("__weiboPostedFingerprints", prunedFpJson);
           localStorage.setItem("__weiboSyncSubmission", JSON.stringify(window.__weiboSyncSubmission));
         }
         const submitPayload = JSON.stringify({
@@ -2207,10 +2740,120 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       } catch (_) {}
       publishBtn.click();
 
+      // 散列发布无需提取即时博文链接：短确认是否有风控弹窗并关闭“抓取微博”遮罩后直接返回已提交
+      if (wantScatter) {
+        const scatterClickedBtns = new WeakSet();
+        const scatterClickedModals = new WeakSet();
+        const scatterClickedSigs = new Set();
+        const scatterConfirmKeywords = ["确认发布", "继续发布", "仍要发布", "确认发送", "继续发送", "仍要发送", "确认", "继续", "确定"];
+        const scatterErrorModalRe = /失败|敏感|上限|频繁|违规|过期|错误|拦截|无权|异常|禁止|拒绝/;
+        const scatterAllowConfirmRe = /确认发布|是否发布|确定发布|继续发布|仍要发布|确认发送|是否发送|确定发送|继续发送|仍要发送|是否继续(?:发布|发送)?|点击[【\[“"' ]*(?:确认|确定)[】\]”"' ]*继续/;
+        const scatterHardBlockRe = /禁止继续|无法继续|不可继续|不允许继续|已拦截/;
+        const scatterStart = monoNow();
+        for (let sp = 0; sp < 20; sp++) {
+          if (sp > 0 && monoNow() - scatterStart >= 10000) break;
+          await new Promise((r) => setTimeout(r, 350));
+          const scatterCancelled = isJobCancelled();
+          try {
+            const crawDlg = document.querySelector(".n-dialog.craw");
+            const mask = document.querySelector(".n-modal-mask");
+            if (crawDlg && (!mask || isVisible(mask))) {
+              const cBtn = crawDlg.querySelector(".n-base-close, .n-dialog__close")
+                || Array.from(crawDlg.querySelectorAll("button")).find((b) => (b.innerText || "").trim() === "取消");
+              cBtn?.click?.();
+            }
+          } catch (_) {}
+          const errToast = Array.from(document.querySelectorAll(".n-message--error, .n-alert--error, [role='alert']"))
+            .filter(isVisible)
+            .filter((el) => {
+              const dlg = el.closest?.('.n-dialog, .n-modal, [role="dialog"]');
+              if (!dlg) return true;
+              const dTxt = String(dlg.innerText || dlg.textContent || "");
+              return !(scatterAllowConfirmRe.test(dTxt) && !scatterHardBlockRe.test(dTxt));
+            })
+            .map((el) => String(el.innerText || el.textContent || "").trim())
+            .find((txt) => /失败|敏感|违规|上限|频繁|拦截|无权|错误|禁止|拒绝/.test(txt));
+          if (errToast) {
+            return { ok: false, submitted: true, scatterPublish: true, error: `散列发布被平台拦截: ${errToast.slice(0, 120)}` };
+          }
+          const rawScatterModals = Array.from(
+            document.querySelectorAll('.n-dialog, .n-modal, [role="dialog"], .modal, div[class*="dialog"]')
+          ).filter((m) => !m.classList?.contains?.("craw") && !m.closest?.(".craw") && !m.closest?.(".publish_model") && isVisible(m));
+          const scatterModals = rawScatterModals.filter(
+            (m) => !rawScatterModals.some((other) => other !== m && typeof other.contains === "function" && other.contains(m))
+          );
+          let clickedThisRound = false;
+          for (const modal of scatterModals) {
+            if (scatterClickedModals.has(modal)) continue;
+            const modalText = modal.innerText || modal.textContent || "";
+            if (/publish_model|复制/.test(modalText)) continue;
+            if (scatterErrorModalRe.test(modalText) && (!scatterAllowConfirmRe.test(modalText) || scatterHardBlockRe.test(modalText))) {
+              return {
+                ok: false,
+                submitted: true,
+                scatterPublish: true,
+                error: `散列发布被平台弹窗拦截: ${modalText.replace(/\s+/g, " ").trim().slice(0, 120)}`,
+              };
+            }
+            if (scatterCancelled) continue;
+            const modalBtns = Array.from(modal.querySelectorAll('button, .n-button, [role="button"]')).filter(isVisible);
+            for (const btn of modalBtns) {
+              const bTxt = (btn.innerText || btn.textContent || "").replace(/\s+/g, "").trim();
+              if (!scatterConfirmKeywords.some((kw) => bTxt === kw)) continue;
+              if (
+                btn.disabled ||
+                btn.getAttribute?.("aria-disabled") === "true" ||
+                btn.classList?.contains?.("n-button--loading") ||
+                scatterClickedBtns.has(btn)
+              ) {
+                continue;
+              }
+              const sig = `${modalText.replace(/\s+/g, " ").trim().slice(0, 80)}::${bTxt}`;
+              if (scatterClickedSigs.has(sig)) continue;
+              scatterClickedBtns.add(btn);
+              scatterClickedModals.add(modal);
+              scatterClickedSigs.add(sig);
+              btn.click();
+              clickedThisRound = true;
+              await new Promise((r) => setTimeout(r, 300));
+              break;
+            }
+            if (clickedThisRound) break;
+          }
+          if (scatterCancelled) break;
+          if (!clickedThisRound && sp >= 5 && scatterModals.length === 0) break;
+        }
+        return {
+          ok: true,
+          postUrl: "",
+          postUrlsByAccount: {},
+          postEntries: [],
+          scatterPublish: true,
+          skipLinkExtraction: true,
+          dryRun: false,
+          submitted: true,
+          accountMatched,
+          imageCount: uploadedImageCount,
+        };
+      }
+
       // 5.3 智能等待确认弹窗并提取回执链接（支持单号及多号批量提取，基础 35 秒，若按钮仍在 loading 最多延至 55 秒）
       const copyKeywords = ["复制全部昵称/链接", "复制全部昵称链接", "复制全部链接", "复制全部账号/链接", "复制全部", "复制链接"];
-      const intermediateConfirmKeywords = ["确认发布", "继续发布", "仍要发布", "确认", "继续", "确定"];
+      const intermediateConfirmKeywords = ["确认发布", "继续发布", "仍要发布", "确认发送", "继续发送", "仍要发送", "确认", "继续", "确定"];
 
+      const dialogNoiseRe = /^(?:发布成功|已发布|部分发布成功|发布失败|发送成功|复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开|链接|详情|成功)$/;
+      const extractNickFromSegs = (segs) => {
+        for (let idx = segs.length - 1; idx >= 0; idx--) {
+          const s = segs[idx].replace(/[:：\s、,，]+$/g, "").trim();
+          if (!s || dialogNoiseRe.test(s) || /^\d+$/.test(s) || /^https?:\/\//i.test(s)) continue;
+          return s
+            .replace(/^(?:复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开)\s+/g, "")
+            .replace(/^\d+[.、)\s]+/, "")
+            .replace(/^@+/, "")
+            .trim();
+        }
+        return "";
+      };
       const parseMultiLinkEntriesFromText = (rawText) => {
         const entries = [];
         if (!rawText) return entries;
@@ -2224,12 +2867,13 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           const prefix = text.slice(cursor, match.index);
           cursor = match.index + match[0].length;
           if (!url || previousUrls.has(url)) continue;
-          const segments = prefix.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-          let nick = segments.length ? segments[segments.length - 1] : "";
+          const segments = prefix.split(/[\r\n\t]+/).map((s) => s.trim()).filter(Boolean);
+          let nick = extractNickFromSegs(segments);
           if (!nick) {
-            const prevLineIdx = text.slice(0, match.index).trimEnd().split(/\r?\n/);
+            const prevLineIdx = text.slice(0, match.index).trimEnd().split(/[\r\n\t]+/);
             const prevLine = prevLineIdx.length > 1 ? prevLineIdx[prevLineIdx.length - 2] : "";
-            nick = /^https?:\/\//i.test(prevLine.trim()) ? "" : prevLine.trim();
+            const trimmedPrev = prevLine.trim();
+            nick = /^https?:\/\//i.test(trimmedPrev) || dialogNoiseRe.test(trimmedPrev) ? "" : trimmedPrev;
           }
           nick = nick.replace(/[:：\s、,，]+$/g, "").trim();
           entries.push({ nick, normNick: norm(nick), baseNormNick: norm(stripParens(nick)), url });
@@ -2279,7 +2923,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       };
 
       const entryMatchesSpec = (entry, spec) => {
-        if (!entry) return false;
+        if (!entry || !spec) return false;
+        if (entry.normNick && entry.normNick === spec.norm) return true;
+        if (hasParens(entry.nick) && spec.hasParens) return false;
         const candidates = [entry.normNick, entry.baseNormNick].filter(Boolean);
         if (!candidates.length) return false;
         return candidates.some((n) => n === spec.norm || (spec.baseNorm && n === spec.baseNorm));
@@ -2315,10 +2961,27 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       let lastEntriesCount = 0;
       const isMultiTarget = targetSpecs.length > 1;
       const clickedConfirmBtns = new WeakSet();
+      const clickedConfirmModals = new WeakSet();
       const clickedConfirmSignatures = new Set();
 
+      markPostStage("poll_result");
+      const postPollStart = monoNow();
+      let postPollBudgetMs = 40000;
       for (let poll = 0; poll < maxPostPolls; poll++) {
+        if (poll > 0 && (monoNow() - postPollStart >= postPollBudgetMs || monoNow() - scriptStart >= 110000)) break;
         await new Promise((r) => setTimeout(r, 500));
+        try {
+          const crawDlg = document.querySelector(".n-dialog.craw");
+          const mask = document.querySelector(".n-modal-mask");
+          if (crawDlg && (!mask || isVisible(mask))) {
+            const cBtn = crawDlg.querySelector(".n-base-close, .n-dialog__close")
+              || Array.from(crawDlg.querySelectorAll("button")).find((b) => (b.innerText || "").trim() === "取消");
+            if (cBtn) {
+              cBtn.click();
+              await new Promise((r) => setTimeout(r, 200));
+            }
+          }
+        } catch (_) {}
         try {
           const noticeEl = Array.from(document.querySelectorAll('.n-message, .n-alert, [role="alert"]')).find(isVisible);
           const noticeTxt = noticeEl ? (noticeEl.innerText || noticeEl.textContent || "").trim() : "";
@@ -2355,8 +3018,16 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         if (currentEntries.length > 0) {
           extractedEntries = mergeCollectedEntries(extractedEntries, currentEntries);
           postUrlsByAccount = mapEntriesToTargets(extractedEntries);
-          if (!extractedUrl) extractedUrl = extractedEntries[0].url;
-          if (!isMultiTarget) break;
+          const firstTargetMapped = targetSpecs[0]?.raw ? postUrlsByAccount[targetSpecs[0].raw] : "";
+          const hasAnyNamed = extractedEntries.some((e) => e.normNick || e.baseNormNick);
+          if (firstTargetMapped) {
+            extractedUrl = firstTargetMapped;
+          } else if (!extractedUrl && (isMultiTarget || !hasAnyNamed)) {
+            extractedUrl = extractedEntries[0].url;
+          }
+          if (!isMultiTarget) {
+            if (!hasAnyNamed || firstTargetMapped) break;
+          }
           const matchedAll = Object.keys(postUrlsByAccount).length >= targetSpecs.length;
           if (matchedAll) break;
           const bodyTextNow = String((document.body && (document.body.innerText || document.body.textContent)) || "");
@@ -2392,7 +3063,9 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
         const modals = Array.from(
           document.querySelectorAll('.publish_model, .n-dialog, .n-modal, [role="dialog"], .modal, div[class*="dialog"]')
-        );
+        ).filter((m) => !m.classList?.contains?.("craw") && !m.closest?.(".craw"));
+        const visibleModals = modals.filter(isVisible);
+        let clickedConfirmThisPoll = false;
 
         for (const modal of modals) {
           const modalText = modal.innerText || modal.textContent || "";
@@ -2404,81 +3077,123 @@ async function directPostToWeiboPlatform(task, isDryRun) {
               if (parsedModalEntries.length > 0) {
                 extractedEntries = mergeCollectedEntries(extractedEntries, parsedModalEntries);
                 postUrlsByAccount = mapEntriesToTargets(extractedEntries);
-                if (!extractedUrl) extractedUrl = parsedModalEntries[0].url;
+                const mappedFirst = targetSpecs[0]?.raw ? postUrlsByAccount[targetSpecs[0].raw] : "";
+                const modalHasNamed = extractedEntries.some((e) => e.normNick || e.baseNormNick);
+                if (mappedFirst) {
+                  extractedUrl = mappedFirst;
+                } else if (!extractedUrl && (isMultiTarget || !modalHasNamed)) {
+                  extractedUrl = parsedModalEntries[0].url;
+                }
               } else if (!extractedUrl) {
                 extractedUrl = modalUrl;
               }
-              if (!isMultiTarget || Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
+              if ((!isMultiTarget && extractedUrl) || Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
             }
           }
 
-          if (!resultPresent && !modalText.includes("复制") &&
+          const isNestedModal = visibleModals.some((other) => other !== modal && typeof other.contains === "function" && other.contains(modal));
+          if (modalVisible && !clickedConfirmThisPoll && !isNestedModal && !clickedConfirmModals.has(modal) &&
+              !modal.closest?.(".publish_model") && !resultPresent && !modalText.includes("复制") &&
               !(task.__syncJobId && window.__weiboSyncCancelledJobs?.[task.__syncJobId])) {
-            const modalBtns = Array.from(modal.querySelectorAll('button, .n-button, [role="button"]')).filter(isVisible);
-            for (const btn of modalBtns) {
-              const bTxt = (btn.innerText || btn.textContent || "").trim();
-              if (!intermediateConfirmKeywords.some((kw) => bTxt === kw)) continue;
-              if (
-                btn.disabled ||
-                btn.getAttribute?.("aria-disabled") === "true" ||
-                btn.classList?.contains("n-button--loading") ||
-                clickedConfirmBtns.has(btn)
-              ) {
-                continue;
+            const modalErrorRe = /失败|敏感|上限|频繁|违规|过期|错误|拦截|无权|异常|禁止|拒绝/;
+            const allowRiskConfirmRe = /确认发布|是否发布|确定发布|继续发布|仍要发布|确认发送|是否发送|确定发送|继续发送|仍要发送|是否继续(?:发布|发送)?|点击[【\[“"' ]*(?:确认|确定)[】\]”"' ]*继续/;
+            const hardBlockModalRe = /禁止继续|无法继续|不可继续|不允许继续|已拦截/;
+            if (modalErrorRe.test(modalText) && (!allowRiskConfirmRe.test(modalText) || hardBlockModalRe.test(modalText))) {
+              lastPlatformNotice = modalText.replace(/\s+/g, " ").trim().slice(0, 140);
+            } else {
+              const modalBtns = Array.from(modal.querySelectorAll('button, .n-button, [role="button"]')).filter(isVisible);
+              for (const btn of modalBtns) {
+                const bTxt = (btn.innerText || btn.textContent || "").replace(/\s+/g, "").trim();
+                if (!intermediateConfirmKeywords.some((kw) => bTxt === kw)) continue;
+                if (
+                  btn.disabled ||
+                  btn.getAttribute?.("aria-disabled") === "true" ||
+                  btn.classList?.contains("n-button--loading") ||
+                  clickedConfirmBtns.has(btn)
+                ) {
+                  continue;
+                }
+                const sig = `${modalText.replace(/\s+/g, " ").trim().slice(0, 80)}::${bTxt}`;
+                if (clickedConfirmSignatures.has(sig)) continue;
+                clickedConfirmBtns.add(btn);
+                clickedConfirmModals.add(modal);
+                clickedConfirmSignatures.add(sig);
+                if (window.__weiboSyncSubmission) {
+                  window.__weiboSyncSubmission.clickedConfirmSigs = Array.from(clickedConfirmSignatures);
+                }
+                btn.click();
+                clickedConfirmThisPoll = true;
+                await new Promise((r) => setTimeout(r, 400));
+                break;
               }
-              const sig = `${modalText.replace(/\s+/g, " ").trim().slice(0, 80)}::${bTxt}`;
-              if (clickedConfirmSignatures.has(sig)) continue;
-              clickedConfirmBtns.add(btn);
-              clickedConfirmSignatures.add(sig);
-              btn.click();
-              await new Promise((r) => setTimeout(r, 400));
-              break;
             }
           }
         }
 
-        if (extractedUrl && !isMultiTarget) break;
+        if (!isMultiTarget && extractedUrl && (!extractedEntries.some((e) => e.normNick || e.baseNormNick) || (targetSpecs[0]?.raw && postUrlsByAccount[targetSpecs[0].raw]))) break;
         if (isMultiTarget && Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
 
-        if (poll >= maxPostPolls - 5 && maxPostPolls < 110 && document.querySelector('.publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading')) {
-          maxPostPolls = Math.min(maxPostPolls + 10, 110);
+        const loadingPollEl = document.querySelector('.publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading');
+        if (poll >= maxPostPolls - 5 && maxPostPolls < 150 && loadingPollEl) {
+          maxPostPolls = Math.min(maxPostPolls + 15, 150);
+          postPollBudgetMs = Math.min(postPollBudgetMs + 10000, 75000);
+        } else if (loadingPollEl && postPollBudgetMs < 75000 && monoNow() - postPollStart >= postPollBudgetMs - 3000) {
+          postPollBudgetMs = Math.min(postPollBudgetMs + 10000, 75000);
         }
       }
 
       if (!isMultiTarget && targetSpecs.length === 1 && extractedEntries.some((entry) => entry.normNick) && !postUrlsByAccount[targetSpecs[0].raw]) {
         extractedUrl = "";
       }
+      const resolvedAccountMapOut = Object.keys(resolvedAccountMap).length ? resolvedAccountMap : undefined;
       if (!extractedUrl) {
         return {
           ok: false,
           submitted: true,
+          resolvedAccountMap: resolvedAccountMapOut,
           error: `已触发发布动作，但在 35 秒内未捕获到回执微博链接${lastPlatformNotice ? `（页面提示：${lastPlatformNotice}）` : ""}，请检查发稿中台弹窗提示（如频繁发送风控或敏感词提示）`,
         };
       }
 
       // 关键修复：成功提取链接后，立即主动关闭“发布成功/复制链接”弹窗，避免下一条任务被弹窗遮罩阻断！
       try {
-        const resultModals = Array.from(document.querySelectorAll('.n-dialog, .n-modal, [role="dialog"], .n-modal-container'));
+        const rawResultModals = Array.from(document.querySelectorAll('.n-dialog, .n-modal, [role="dialog"], .n-modal-container'))
+          .filter(isVisible);
+        const resultModals = rawResultModals.filter(
+          (m) => !rawResultModals.some((other) => other !== m && typeof other.contains === "function" && other.contains(m))
+        );
         for (const m of resultModals) {
-          const closeBtns = Array.from(m.querySelectorAll('.n-dialog__close, .n-base-close, .n-modal-close, button, .n-button, [aria-label="close"]'));
-          for (const btn of closeBtns) {
-            const bTxt = (btn.innerText || btn.textContent || "").trim();
-            if (["关闭", "取消", "知道了", "确定", "完成"].includes(bTxt) || btn.classList.contains("n-dialog__close") || btn.classList.contains("n-base-close")) {
-              btn.click?.();
-              break;
-            }
+          const closeBtns = Array.from(m.querySelectorAll('.n-dialog__close, .n-base-close, .n-modal-close, [aria-label="close"], button, .n-button'))
+            .filter(isVisible);
+          const preferredClose = closeBtns.find((btn) =>
+            btn.classList?.contains("n-dialog__close") ||
+            btn.classList?.contains("n-base-close") ||
+            btn.classList?.contains("n-modal-close") ||
+            btn.getAttribute?.("aria-label") === "close" ||
+            ["关闭", "取消", "知道了", "完成"].includes((btn.innerText || btn.textContent || "").replace(/\s+/g, "").trim())
+          );
+          if (preferredClose) {
+            preferredClose.click?.();
+            continue;
           }
+          const fallbackOk = closeBtns.find((btn) =>
+            ["确定", "确认"].includes((btn.innerText || btn.textContent || "").replace(/\s+/g, "").trim()) &&
+            /发布成功|复制|publish_model/.test(`${m.className || ""} ${m.innerText || m.textContent || ""}`)
+          );
+          fallbackOk?.click?.();
         }
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
         window.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
         await new Promise((r) => setTimeout(r, 250));
       } catch (_) {}
 
+      markPostStage("done");
       return {
         ok: true,
         postUrl: extractedUrl,
         postUrlsByAccount,
         postEntries: extractedEntries,
+        resolvedAccountMap: resolvedAccountMapOut,
         dryRun: false,
         submitted: true,
         accountMatched,
@@ -2639,12 +3354,14 @@ async function directPostPollToWeiboHome(task, isDryRun) {
         }
         return false;
       };
+      const editorBottom = editor?.getBoundingClientRect ? editor.getBoundingClientRect().bottom : 450;
+      const maxMoreY = Math.max(450, editorBottom + 220);
       const nodes = Array.from(document.querySelectorAll('.woo-pop-ctrl, button, [role="button"], span, div, li, a'));
       for (const node of nodes) {
         if (!isVisible(node) || textOf(node) !== "更多") continue;
         if (!inToolbar(node)) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.y > 450) continue;
+        if (rect.y > maxMoreY) continue;
         const target = node.querySelector("svg") || node.closest(".woo-pop-ctrl") || node;
         fireMouse(target);
         return true;
@@ -2776,10 +3493,10 @@ async function directPostPollToWeiboHome(task, isDryRun) {
       return { ok: false, error: "未能在投票弹窗中找到任何投票选项输入框" };
     }
 
-    if (optionInputs.length < pollOptions.length) {
-      return { ok: false, error: `投票选项装配不完整：需要 ${pollOptions.length} 项，当前仅 ${optionInputs.length} 个输入框` };
+    if (optionInputs.length < wantedCount) {
+      return { ok: false, error: `投票选项装配不完整：需要 ${wantedCount} 项，当前仅 ${optionInputs.length} 个输入框` };
     }
-    const fillCount = pollOptions.length;
+    const fillCount = wantedCount;
     for (let idx = 0; idx < fillCount; idx++) {
       setNativeValue(optionInputs[idx], pollOptions[idx]);
       await new Promise((r) => setTimeout(r, 120));
@@ -2829,7 +3546,6 @@ async function directPostPollToWeiboHome(task, isDryRun) {
         const msRoot = deadlineTrigger.closest?.(".multiselect") || deadlineTrigger;
         msRoot.focus?.();
         fireMouse(deadlineTrigger);
-        deadlineTrigger.click?.();
       };
 
       openTrigger();
@@ -2867,7 +3583,6 @@ async function directPostPollToWeiboHome(task, isDryRun) {
           const pointEl = (typeof document.elementFromPoint === "function" ? document.elementFromPoint(cx, cy) : null) || targetOpt;
           const clickTarget = pointEl.closest?.('.multiselect__option, .multiselect__element, li, [role="option"]') || targetOpt;
           fireMouse(clickTarget);
-          clickTarget.click?.();
           picked = true;
         }
       }
@@ -2948,7 +3663,7 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
 
     const normAddr = String(cellAddr).trim().toUpperCase();
     if (!/^[A-Z]+[1-9][0-9]*$/.test(normAddr)) return { ok: false, error: "无效的回写单元格地址" };
-    linkValue = String(linkValue).trim();
+    linkValue = String(linkValue).replace(/\r\n?/g, "\n").trim();
     const colMatch = normAddr.match(/^[A-Z]+/);
     const rowMatch = normAddr.match(/[0-9]+$/);
     const targetRow1 = rowMatch ? parseInt(rowMatch[0], 10) : 0;
@@ -2979,13 +3694,13 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
       }
     }
 
-    if (targetSheetId && !list.some((s) => s.getSheetId && s.getSheetId() === targetSheetId)) {
-      return { ok: false, error: `未找到指定回写子表 [${targetSheetId}]，已阻断写入` };
-    }
     if (!Number.isSafeInteger(targetRow0) || !Number.isSafeInteger(targetCol0)) {
       return { ok: false, error: "单元格地址超出支持范围" };
     }
     if (wb && tools && list.length && targetRow0 >= 0 && targetCol0 >= 0) {
+      if (targetSheetId && !list.some((s) => s.getSheetId && s.getSheetId() === targetSheetId)) {
+        return { ok: false, error: `未找到指定回写子表 [${targetSheetId}]，已阻断写入` };
+      }
       let targetSheet = null;
       if (targetSheetId) {
         targetSheet = list.find((s) => s.getSheetId && s.getSheetId() === targetSheetId);
@@ -3037,14 +3752,22 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
           if (content !== snapshot.content.trim() || account !== snapshot.account.trim()) {
             return { ok: false, error: "文档行正文或账号与任务快照不一致，已阻断写回；请核对回执后手动补写，勿重新发布" };
           }
-          const normCellText = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
+          const normCellText = (s) => String(s || "").replace(/\r\n?/g, "\n").trim();
           const expectedUrls = new Set(linkValue.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
-          const allHrefsMatch = hrefs.length > 0 && hrefs.every((href) => expectedUrls.has(href));
-          if (hrefs.some((href) => !expectedUrls.has(href)) || (pre.text && normCellText(pre.text) !== linkValue && !allHrefsMatch)) {
+          const preNormText = normCellText(pre.text);
+          const preLines = preNormText ? preNormText.split("\n").map((s) => s.trim()).filter(Boolean) : [];
+          const preTextAllExpected = preLines.length > 0 && preLines.every((line) => expectedUrls.has(line));
+          const hrefsAllExpected = hrefs.length > 0 && hrefs.every((href) => expectedUrls.has(href));
+          const allExpectedInHrefs = expectedUrls.size > 0 && hrefsAllExpected && Array.from(expectedUrls).every((u) => hrefs.includes(u));
+          if (hrefs.some((href) => !expectedUrls.has(href))) {
             return { ok: false, error: "回写单元格已有不同内容或链接，已阻断覆盖；请人工核对回执" };
           }
-          if (normCellText(pre.text) === linkValue || (expectedUrls.size === 1 && hrefs.includes(linkValue))) {
+          if (preNormText === linkValue || allExpectedInHrefs) {
             return { ok: true, provider: "SpreadsheetApp.behaviorApi", cell: cellAddr, verified: linkValue, idempotent: true };
+          }
+          const hasUnexpectedText = Boolean(preNormText) && !preTextAllExpected;
+          if (hasUnexpectedText) {
+            return { ok: false, error: "回写单元格已有不同内容或链接，已阻断覆盖；请人工核对回执" };
           }
         } catch (readErr) {
           return { ok: false, error: `读取文档行快照失败，已阻断写回: ${readErr.message || readErr}` };
@@ -3155,40 +3878,76 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
           }
 
           if (verifiedVal === linkValue) {
-            // 等待文档头部保存状态完成（若页面存在“正在保存”提示），再做一次落盘复读以防只读/断连被服务端回滚
+            // 等待文档头部保存状态完成（若页面存在明确保存/权限失败提示则拦截，但不因普通 UI 刷新误判失败）
             if (typeof document !== "undefined" && document.querySelector) {
               const saveWaitStart = Date.now();
               while (Date.now() - saveWaitStart < 2500) {
                 const statusEl = document.querySelector('[class*="save-status"], [class*="sync-status"], [data-testid*="save-status"]');
                 const statusText = String(statusEl?.textContent || "").trim();
+                if (/保存失败|同步失败|无编辑权限|无权限|只读/.test(statusText)) {
+                  return { ok: false, error: `文档云端保存异常（${statusText}），请核对权限后手动补写` };
+                }
                 if (!statusText || !/正在保存|保存中|同步中/.test(statusText)) break;
                 await new Promise((r) => setTimeout(r, 250));
               }
-              const recheckCell = targetSheet.getCellDataAtPosition(targetRow0, targetCol0);
-              let recheckVal = "";
-              try {
-                recheckVal = normVerified(tools.getCellEditValue(wb, targetRow0, targetCol0, sid, recheckCell));
-              } catch (_) {}
-              if (!recheckVal && recheckCell) {
-                recheckVal = normVerified(recheckCell.formattedValue || recheckCell.text || recheckCell.m || "");
-              }
-              if (recheckVal !== linkValue && recheckCell?.getCellHyperlinksInfo) {
-                try {
-                  const hrefsFound = (recheckCell.getCellHyperlinksInfo()?.hyperlinksInfo || [])
-                    .map((item) => String(item?.hyperlink?.url || "").trim())
-                    .filter(Boolean);
-                  if (hrefsFound.join("\n") === linkValue || (linkLines.length === 1 && hrefsFound[0] === linkValue)) {
-                    recheckVal = linkValue;
-                  }
-                } catch (_) {}
-              }
-              if (recheckVal !== linkValue) {
-                return { ok: false, error: "写回后未能确认云端落盘（单元格被回滚或未保存），请核对权限后手动补写" };
-              }
             }
             try {
-              if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof Event === "function") {
-                window.dispatchEvent(new Event("resize"));
+              const triggerCanvasRepaint = (targetApp) => {
+                try {
+                  const canvas = targetApp?.view?.canvas;
+                  let repainted = false;
+                  if (canvas && typeof canvas.refresh === "function") {
+                    canvas.refresh();
+                    repainted = true;
+                  }
+                  if (canvas?.renderApi && typeof canvas.renderApi.renderNextTick === "function") {
+                    canvas.renderApi.renderNextTick({ isFreshRender: true });
+                    repainted = true;
+                  } else if (canvas?.renderApi && typeof canvas.renderApi.renderTable === "function") {
+                    canvas.renderApi.renderTable({ isFreshRender: true });
+                    repainted = true;
+                  }
+                  if (!repainted && typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof Event === "function") {
+                    window.dispatchEvent(new Event("resize"));
+                  }
+                } catch (_) {}
+              };
+              const activeSheetObj = wb?.worksheetManager?.getActiveWorksheet?.() || wb?.getActiveSheet?.();
+              const activeSheetId = String(activeSheetObj?.getSheetId?.() || wb?.activeSheetId || "").trim();
+              if (!activeSheetId || !sid || activeSheetId === sid) {
+                triggerCanvasRepaint((typeof window !== "undefined" && window.SpreadsheetApp) || app);
+              }
+              if (
+                typeof document !== "undefined" &&
+                document.visibilityState &&
+                document.visibilityState !== "visible" &&
+                typeof document.addEventListener === "function" &&
+                typeof window !== "undefined"
+              ) {
+                if (!(window.__weiboSyncPendingRepaintSheets instanceof Set)) {
+                  window.__weiboSyncPendingRepaintSheets = new Set();
+                }
+                window.__weiboSyncPendingRepaintSheets.add(sid || "");
+                if (!window.__weiboSyncRepaintBound) {
+                  window.__weiboSyncRepaintBound = true;
+                  const onVisibleRepaint = () => {
+                    if (document.visibilityState !== "visible") return;
+                    document.removeEventListener("visibilitychange", onVisibleRepaint);
+                    window.__weiboSyncRepaintBound = false;
+                    const pending = window.__weiboSyncPendingRepaintSheets;
+                    window.__weiboSyncPendingRepaintSheets = new Set();
+                    try {
+                      const curApp = window.SpreadsheetApp;
+                      const curWb = curApp?.workbook;
+                      const curActiveObj = curWb?.worksheetManager?.getActiveWorksheet?.() || curWb?.getActiveSheet?.();
+                      const curActiveId = String(curActiveObj?.getSheetId?.() || curWb?.activeSheetId || "").trim();
+                      if (!curActiveId || pending.has("") || pending.has(curActiveId)) {
+                        triggerCanvasRepaint(curApp);
+                      }
+                    } catch (_) {}
+                  };
+                  document.addEventListener("visibilitychange", onVisibleRepaint);
+                }
               }
             } catch (_) {}
             return {
@@ -3215,7 +3974,7 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
         error: "指定子表的原生写回运行时尚未就绪（已阻断跨表 DOM 兜底）",
       };
     }
-    return { ok: false, error: "未能通过表格运行时确认写回，已阻断公式栏盲写以免覆盖当前选中单元格" };
+    return { ok: false, runtimePending: true, error: "未能通过表格运行时确认写回，已阻断公式栏盲写以免覆盖当前选中单元格" };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
@@ -3224,16 +3983,47 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
 // ─────────────────────────────────────────────────────────────
 // 对齐 weibo-poster：从 publish_model 的 HTML 取链接，再点复制。不看元素是否可见，也不离开当前页。
 async function directCopyPublishPageResult() {
+  const nonPostSlugRe = /^(?:profile|follow|fans|home|about|info|manage|myfollow|mygroups|friends|like|likes|album|p|u|n)$/i;
   const extractFirstPublishResultUrl = (text) => {
     const decoded = String(text || "")
       .replace(/&amp;/g, "&")
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&quot;/g, "\"");
-    const matched = decoded.match(/https?:\/\/(?:www\.)?(?:weibo\.com|m\.weibo\.cn|weibo\.cn|t\.cn)\/[^\s"<]+/i);
-    return matched ? matched[0].replace(/[.,;)]+$/g, "") : "";
+    for (const m1 of decoded.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{3,})\/([A-Za-z0-9]+)/gi)) {
+      if (!nonPostSlugRe.test(m1[2])) return `https://weibo.com/${m1[1]}/${m1[2]}`;
+    }
+    const m2 = decoded.match(/https?:\/\/(?:www\.)?weibo\.com\/detail\/([0-9A-Za-z]+)/i);
+    if (m2) return `https://weibo.com/detail/${m2[1]}`;
+    const m3 = decoded.match(/https?:\/\/m\.weibo\.cn\/(?:status|detail)\/([0-9A-Za-z]+)/i);
+    if (m3) return `https://m.weibo.cn/status/${m3[1]}`;
+    const m4 = decoded.match(/https?:\/\/t\.cn\/([0-9A-Za-z]+)/i);
+    if (m4) return `https://t.cn/${m4[1]}`;
+    return "";
   };
+  const previousUrls = new Set(
+    Array.isArray(window.__weiboSyncSubmission?.previousUrls) ? window.__weiboSyncSubmission.previousUrls : []
+  );
+  const subContentStr = String(window.__weiboSyncSubmission?.content || "");
+  if (subContentStr) {
+    for (const m1 of subContentStr.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/gi)) {
+      if (!nonPostSlugRe.test(m1[2])) previousUrls.add(`https://weibo.com/${m1[1]}/${m1[2]}`);
+    }
+    for (const m2 of subContentStr.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/detail\/([0-9A-Za-z]+)/gi)) {
+      previousUrls.add(`https://weibo.com/detail/${m2[1]}`);
+    }
+    for (const m3 of subContentStr.matchAll(/https?:\/\/m\.weibo\.cn\/(?:status|detail)\/([0-9A-Za-z]+)/gi)) {
+      previousUrls.add(`https://m.weibo.cn/status/${m3[1]}`);
+    }
+    for (const m4 of subContentStr.matchAll(/https?:\/\/t\.cn\/([0-9A-Za-z]+)/gi)) {
+      previousUrls.add(`https://t.cn/${m4[1]}`);
+    }
+  }
+  const isFreshResultUrl = (url) => Boolean(url && !previousUrls.has(url));
   const normNickKey = (s) => String(s || "").replace(/\s+/g, "").trim().toLowerCase().replace(/[^0-9a-z一-鿿]/g, "");
+  const stripParens = (s) => String(s || "").replace(/[（(].*?[）)]/g, "").trim();
+  const monoNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : 0);
+  const copyDlgNoiseRe = /^(?:发布成功|已发布|部分发布成功|发布失败|发送成功|复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开|链接|详情|成功)$/;
   const parseEntriesFromText = (rawText) => {
     const entries = [];
     if (!rawText) return entries;
@@ -3245,16 +4035,28 @@ async function directCopyPublishPageResult() {
       const url = extractFirstPublishResultUrl(match[0]);
       const prefix = text.slice(cursor, match.index);
       cursor = match.index + match[0].length;
-      if (!url) continue;
-      const segments = prefix.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      let nick = segments.length ? segments[segments.length - 1] : "";
+      if (!isFreshResultUrl(url)) continue;
+      const segments = prefix.split(/[\r\n\t]+/).map((s) => s.trim()).filter(Boolean);
+      let nick = "";
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const s = segments[i]
+          .replace(/^(?:复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开)\s+/g, "")
+          .replace(/^\d+[.、)\s]+/, "")
+          .replace(/^@+/, "")
+          .replace(/[:：\s、,，]+$/g, "")
+          .trim();
+        if (!s || copyDlgNoiseRe.test(s) || /^\d+$/.test(s) || /^https?:\/\//i.test(s)) continue;
+        nick = s;
+        break;
+      }
       if (!nick) {
-        const prevLineIdx = text.slice(0, match.index).trimEnd().split(/\r?\n/);
+        const prevLineIdx = text.slice(0, match.index).trimEnd().split(/[\r\n\t]+/);
         const prevLine = prevLineIdx.length > 1 ? prevLineIdx[prevLineIdx.length - 2] : "";
-        nick = /^https?:\/\//i.test(prevLine.trim()) ? "" : prevLine.trim();
+        const trimmedPrev = prevLine.trim();
+        nick = /^https?:\/\//i.test(trimmedPrev) || copyDlgNoiseRe.test(trimmedPrev) ? "" : trimmedPrev;
       }
       nick = nick.replace(/[:：\s、,，]+$/g, "").trim();
-      entries.push({ nick, normNick: normNickKey(nick), url });
+      entries.push({ nick, normNick: normNickKey(nick), baseNormNick: normNickKey(stripParens(nick)), url });
     }
     return entries;
   };
@@ -3262,12 +4064,12 @@ async function directCopyPublishPageResult() {
     const entries = [];
     const seen = new Set();
     const pushEntry = (nick, url) => {
-      if (!url) return;
+      if (!isFreshResultUrl(url)) return;
       const cleanNick = String(nick || "").replace(/[:：\s]+$/g, "").trim();
       const key = `${normNickKey(cleanNick)}::${url}`;
       if (seen.has(key) || (!cleanNick && entries.some((entry) => entry.url === url))) return;
       seen.add(key);
-      entries.push({ nick: cleanNick, normNick: normNickKey(cleanNick), url });
+      entries.push({ nick: cleanNick, normNick: normNickKey(cleanNick), baseNormNick: normNickKey(stripParens(cleanNick)), url });
     };
     for (const item of document.querySelectorAll(".publish_model_item, .weibo-link-item")) {
       const nickEl = item.querySelector(".publish_model_nickname, .nickname");
@@ -3299,12 +4101,14 @@ async function directCopyPublishPageResult() {
         const hrefMatch = body.match(/href="(?<href>https?:\/\/[^"]+)"/i);
         if (hrefMatch) url = extractFirstPublishResultUrl(hrefMatch.groups?.href || "");
       }
-      if (url) found.push(url);
+      if (isFreshResultUrl(url)) found.push(url);
     }
     if (!found.length) {
       for (const node of document.querySelectorAll(".publish_model_link, .publish_model a[href], .publish_model input, .weibo-links-dialog a.link, .weibo-link-item a.link, .n-dialog a[href], .n-modal a[href], [role='dialog'] a[href]")) {
+        const inGenericDialog = !node.closest?.(".publish_model, .weibo-links-dialog, .weibo-link-item");
+        if (inGenericDialog && !isNodeVisible(node)) continue;
         const url = extractFirstPublishResultUrl(node.getAttribute?.("href") || node.value || node.textContent || "");
-        if (url) found.push(url);
+        if (isFreshResultUrl(url)) found.push(url);
       }
     }
     return found;
@@ -3313,10 +4117,8 @@ async function directCopyPublishPageResult() {
     window.__clipCaptured = window.__clipCaptured || "";
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
         navigator.clipboard.writeText = async (text) => {
           window.__clipCaptured = String(text || "");
-          try { return await origWrite(text); } catch (_) {}
         };
       }
     } catch (_) {}
@@ -3335,6 +4137,7 @@ async function directCopyPublishPageResult() {
     const nodes = document.querySelectorAll("button, [role='button'], .n-button, .publish_model span, .n-dialog span");
     for (const keyword of keywords) {
       for (const node of nodes) {
+        if (!isNodeVisible(node)) continue;
         if (dialogOnly && !node.closest(".publish_model, .n-dialog, .n-modal, [role='dialog']")) continue;
         const text = (node.innerText || node.textContent || "").replace(/\s+/g, "");
         if (text !== keyword && !(text.length <= 20 && text.includes(keyword))) continue;
@@ -3348,31 +4151,172 @@ async function directCopyPublishPageResult() {
     }
     return false;
   };
-  for (let attempt = 0; attempt < 40; attempt++) {
+  const clickedConfirmBtns = new WeakSet();
+  const clickedConfirmModals = new WeakSet();
+  const clickedConfirmSigs = new Set(
+    Array.isArray(window.__weiboSyncSubmission?.clickedConfirmSigs) ? window.__weiboSyncSubmission.clickedConfirmSigs : []
+  );
+  const isNodeVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
+      if (el.getBoundingClientRect) {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }
+      return true;
+    } catch (_) {
+      return true;
+    }
+  };
+  let maxAttempts = 40;
+  const copyStart = monoNow();
+  let copyBudgetMs = 28000;
+  const expectedBatchCount = Array.isArray(window.__weiboSyncSubmission?.accounts) ? window.__weiboSyncSubmission.accounts.length : 1;
+  let lastPartialResult = null;
+  let partialSince = 0;
+  let partialStableAttempts = 0;
+  let lastPartialCount = 0;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0 && monoNow() - copyStart >= copyBudgetMs) break;
     const modelEntries = entriesFromPublishModel();
     const modelUrls = urlsFromPublishModel();
+    const subResolvedMap = window.__weiboSyncSubmission?.resolvedAccountMap;
+    const isMultiBatch = expectedBatchCount > 1;
+    const loadingElNow = Boolean(
+      document.querySelector(".publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading")
+    );
+    const readyToReturnMulti = (entries, urlsCount) => {
+      if (!isMultiBatch) return true;
+      const gotCount = Math.max(new Set(entries.map((e) => e.url).filter(Boolean)).size, urlsCount);
+      if (gotCount >= expectedBatchCount) return true;
+      if (!partialSince) partialSince = monoNow() || Date.now();
+      const nowTick = monoNow() || Date.now();
+      if (nowTick - partialSince >= 10000) return true;
+      if (!loadingElNow) {
+        if (gotCount === lastPartialCount) partialStableAttempts++;
+        else partialStableAttempts = 0;
+        lastPartialCount = gotCount;
+        if (partialStableAttempts >= 6) return true;
+      } else {
+        partialStableAttempts = 0;
+        lastPartialCount = gotCount;
+      }
+      return false;
+    };
     if (modelUrls.length) {
-      return { ok: true, postUrl: modelUrls[0], postEntries: modelEntries, source: "publish_model" };
+      const candidate = { ok: true, postUrl: modelUrls[0], postEntries: modelEntries, source: "publish_model", resolvedAccountMap: subResolvedMap };
+      lastPartialResult = candidate;
+      if (readyToReturnMulti(modelEntries, modelUrls.length)) return candidate;
     }
     const copiedAlready = extractFirstPublishResultUrl(window.__clipCaptured);
-    if (copiedAlready) {
-      return { ok: true, postUrl: copiedAlready, postEntries: parseEntriesFromText(window.__clipCaptured), source: "剪贴板" };
+    if (isFreshResultUrl(copiedAlready)) {
+      const parsedClip = parseEntriesFromText(window.__clipCaptured);
+      const candidate = { ok: true, postUrl: copiedAlready, postEntries: parsedClip, source: "剪贴板", resolvedAccountMap: subResolvedMap };
+      lastPartialResult = candidate;
+      if (readyToReturnMulti(parsedClip, parsedClip.length || 1)) return candidate;
     }
     clickByText(copyKeywords, false);
     await new Promise((resolve) => setTimeout(resolve, 150));
     const copied = extractFirstPublishResultUrl(window.__clipCaptured);
-    if (copied) {
-      return { ok: true, postUrl: copied, postEntries: parseEntriesFromText(window.__clipCaptured), source: "复制按钮" };
+    if (isFreshResultUrl(copied)) {
+      const parsedClip = parseEntriesFromText(window.__clipCaptured);
+      const candidate = { ok: true, postUrl: copied, postEntries: parsedClip, source: "复制按钮", resolvedAccountMap: subResolvedMap };
+      lastPartialResult = candidate;
+      if (readyToReturnMulti(parsedClip, parsedClip.length || 1)) return candidate;
+    }
+
+    const dialogsNow = Array.from(document.querySelectorAll(".publish_model, .n-dialog, .n-modal, [role='dialog']"))
+      .filter((d) => !d.classList?.contains?.("craw") && !d.closest?.(".craw"));
+    try {
+      const crawDlg = document.querySelector(".n-dialog.craw");
+      if (crawDlg && isNodeVisible(crawDlg)) {
+        const cBtn = crawDlg.querySelector(".n-base-close, .n-dialog__close")
+          || Array.from(crawDlg.querySelectorAll("button")).find((b) => (b.innerText || "").trim() === "取消");
+        cBtn?.click?.();
+      }
+    } catch (_) {}
+    const hasVisibleDlgNow = dialogsNow.some(isNodeVisible);
+    const hasLoadingNow = Boolean(
+      document.querySelector(".publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading")
+    ) || dialogsNow.some((d) => isNodeVisible(d) && /(?:正在发布|发布中|发送中)/.test(String(d.innerText || d.textContent || "")));
+    if (attempt >= maxAttempts - 5 && maxAttempts < 75 && (hasLoadingNow || hasVisibleDlgNow)) {
+      maxAttempts = Math.min(maxAttempts + 15, 75);
+      copyBudgetMs = Math.min(copyBudgetMs + 7000, 42000);
+    } else if ((hasLoadingNow || hasVisibleDlgNow) && copyBudgetMs < 42000 && monoNow() - copyStart >= copyBudgetMs - 2000) {
+      copyBudgetMs = Math.min(copyBudgetMs + 7000, 42000);
+    }
+    const copyJobId = window.__weiboSyncSubmission?.syncJobId || "";
+    const copyCancelled = Boolean(copyJobId && window.__weiboSyncCancelledJobs?.[copyJobId]);
+    if (!document.querySelector(".publish_model") && !copyCancelled) {
+      const visibleDialogsNow = dialogsNow.filter(isNodeVisible);
+      const outerDialogsNow = visibleDialogsNow.filter(
+        (d) => !visibleDialogsNow.some((other) => other !== d && typeof other.contains === "function" && other.contains(d))
+      );
+      let clickedConfirmThisAttempt = false;
+      for (const dlg of outerDialogsNow) {
+        if (clickedConfirmModals.has(dlg) || dlg.closest?.(".publish_model")) continue;
+        const dTxt = String(dlg.innerText || dlg.textContent || "");
+        if (/复制|weibo\.com/.test(dTxt)) continue;
+        const copyAllowConfirmRe = /确认发布|是否发布|确定发布|继续发布|仍要发布|确认发送|是否发送|确定发送|继续发送|仍要发送|是否继续(?:发布|发送)?|点击[【\[“"' ]*(?:确认|确定)[】\]”"' ]*继续/;
+        const copyHardBlockRe = /禁止继续|无法继续|不可继续|不允许继续|已拦截/;
+        if (/失败|敏感|上限|频繁|违规|过期|错误|拦截|无权|异常|禁止|拒绝/.test(dTxt) && (!copyAllowConfirmRe.test(dTxt) || copyHardBlockRe.test(dTxt))) {
+          continue;
+        }
+        const confirmBtns = Array.from(dlg.querySelectorAll("button, .n-button, [role='button']")).filter(isNodeVisible);
+        for (const btn of confirmBtns) {
+          if (
+            btn.disabled ||
+            btn.getAttribute?.("aria-disabled") === "true" ||
+            btn.classList?.contains?.("n-button--loading") ||
+            clickedConfirmBtns.has(btn)
+          ) {
+            continue;
+          }
+          const bTxt = String(btn.innerText || btn.textContent || "").replace(/\s+/g, "").trim();
+          if (!["确认发布", "继续发布", "仍要发布", "确认发送", "继续发送", "仍要发送", "确认", "继续", "确定"].includes(bTxt)) continue;
+          const sig = `${dTxt.replace(/\s+/g, " ").trim().slice(0, 80)}::${bTxt}`;
+          if (clickedConfirmSigs.has(sig)) continue;
+          clickedConfirmBtns.add(btn);
+          clickedConfirmModals.add(dlg);
+          clickedConfirmSigs.add(sig);
+          if (window.__weiboSyncSubmission) {
+            window.__weiboSyncSubmission.clickedConfirmSigs = Array.from(clickedConfirmSigs);
+          }
+          btn.click();
+          clickedConfirmThisAttempt = true;
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          break;
+        }
+        if (clickedConfirmThisAttempt) break;
+      }
+    }
+    if (attempt >= 6 && !hasLoadingNow && !hasVisibleDlgNow) {
+      const htmlNow = (document.body && document.body.innerHTML) || "";
+      const editorMarkersNow = ["保存并发布", "确认发布", "weibo_editor", "post_footer_btn", "n-input-word-count"];
+      if (!htmlNow.includes("publish_model") && editorMarkersNow.filter((marker) => htmlNow.includes(marker)).length >= 2) {
+        const msgEl = document.querySelector(".n-message, .n-dialog, .n-alert, [role='alert']");
+        const msg = msgEl ? (msgEl.innerText || msgEl.textContent || "").trim() : "";
+        return { ok: false, error: msg ? `发布被平台提示拦截：${msg}` : "发布后仍停在编辑页，没有进入结果页" };
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
+  if (lastPartialResult) return lastPartialResult;
   const html = (document.body && document.body.innerHTML) || "";
+  const visibleDlgAfter = Array.from(document.querySelectorAll(".publish_model, .n-dialog, .n-modal, [role='dialog']"))
+    .filter((d) => isNodeVisible(d) && !d.classList?.contains?.("craw"));
   const editorMarkers = ["保存并发布", "确认发布", "weibo_editor", "post_footer_btn", "n-input-word-count"];
-  const stillEditor = !html.includes("publish_model") && editorMarkers.filter((marker) => html.includes(marker)).length >= 2;
+  const stillEditor = !html.includes("publish_model") && visibleDlgAfter.length === 0 && editorMarkers.filter((marker) => html.includes(marker)).length >= 2;
   if (stillEditor) {
     const msgEl = document.querySelector(".n-message, .n-dialog, .n-alert, [role='alert']");
     const msg = msgEl ? (msgEl.innerText || msgEl.textContent || "").trim() : "";
     return { ok: false, error: msg ? `发布被平台提示拦截：${msg}` : "发布后仍停在编辑页，没有进入结果页" };
+  }
+  if (visibleDlgAfter.length > 0) {
+    const dlgSnippet = visibleDlgAfter.map((d) => String(d.innerText || d.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" | ").slice(0, 90);
+    return { ok: false, error: `结果弹窗已显示但暂未提取到链接${dlgSnippet ? `（弹窗内容：${dlgSnippet}）` : ""}` };
   }
   return { ok: false, error: "已点击发布，但结果页的 publish_model 里没有链接" };
 }
@@ -3381,16 +4325,24 @@ async function directCopyPublishPageResult() {
 // ─────────────────────────────────────────────────────────────
 async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
   try {
+    const monoNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : 0);
+    const recoverStart = monoNow();
+    const recoverBudgetMs = 28000;
+    const nonPostSlugRe = /^(?:profile|follow|fans|home|about|info|manage|myfollow|mygroups|friends|like|likes|album|p|u|n)$/i;
     const extractWeiboPostUrl = (rawText, excludedText = "", allowShortUrl = true) => {
       if (!rawText) return "";
       const lines = String(rawText).split(/\r?\n/);
       const excludedUrls = new Set((String(excludedText).match(/https?:\/\/(?:www\.)?(?:weibo\.com|m\.weibo\.cn|t\.cn)\/[^\s"'<>]+/ig) || []).map((url) => url.replace(/[),，。]+$/, "")));
+      const excludedShortCodes = new Set(
+        Array.from(String(excludedText || "").matchAll(/https?:\/\/t\.cn\/([A-Za-z0-9]+)/gi)).map((m) => m[1].toLowerCase())
+      );
       let shortUrlFallback = "";
       for (const line of lines) {
-        // 1. 经典个人博文直链：https://weibo.com/<UID>/<MID>
-        const m1 = line.match(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/i);
-        if (m1 && !Array.from(excludedUrls).some((url) => url.includes(`/${m1[1]}/${m1[2]}`))) {
-          return `https://weibo.com/${m1[1]}/${m1[2]}`;
+        // 1. 经典个人博文直链：https://weibo.com/<UID>/<MID>（排除主页导航路径）
+        for (const m1 of line.matchAll(/https?:\/\/(?:www\.)?weibo\.com\/([0-9]{5,})\/([A-Za-z0-9]+)/gi)) {
+          if (!nonPostSlugRe.test(m1[2]) && !Array.from(excludedUrls).some((url) => url.includes(`/${m1[1]}/${m1[2]}`))) {
+            return `https://weibo.com/${m1[1]}/${m1[2]}`;
+          }
         }
         // 2. 详情页直链：https://weibo.com/detail/<MID>
         const m2 = line.match(/https?:\/\/(?:www\.)?weibo\.com\/detail\/([0-9A-Za-z]+)/i);
@@ -3402,12 +4354,11 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
         if (m3 && !Array.from(excludedUrls).some((url) => url.includes(`/${m3[1]}`))) {
           return `https://m.weibo.cn/status/${m3[1]}`;
         }
-        // 4. 微博短链兜底（如列表正文末尾附带的 http://t.cn/AXYuhH3q，排除原正文自带短链）
+        // 4. 微博短链兜底（如列表正文末尾附带的 http://t.cn/AXYuhH3q，排除原正文自带短链并归一化为 https）
         if (allowShortUrl && !shortUrlFallback) {
-          const shortMatches = line.match(/https?:\/\/t\.cn\/[A-Za-z0-9]+/ig) || [];
-          for (const sm of shortMatches) {
-            if (!excludedText || !String(excludedText).includes(sm)) {
-              shortUrlFallback = sm;
+          for (const sm of line.matchAll(/https?:\/\/t\.cn\/([A-Za-z0-9]+)/gi)) {
+            if (!excludedShortCodes.has(sm[1].toLowerCase())) {
+              shortUrlFallback = `https://t.cn/${sm[1]}`;
               break;
             }
           }
@@ -3420,12 +4371,8 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
     window.__clipCaptured = window.__clipCaptured || "";
     try {
       if (navigator.clipboard && navigator.clipboard.writeText && !navigator.clipboard.__hookedRecover) {
-        const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
         navigator.clipboard.writeText = async (t) => {
           window.__clipCaptured = String(t || "").trim();
-          try {
-            return await origWrite(t);
-          } catch (_) {}
         };
         navigator.clipboard.__hookedRecover = true;
       }
@@ -3433,7 +4380,9 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
 
     const onCopy = (e) => {
       try {
-        const t = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
+        const clipText = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
+        const selText = (typeof window.getSelection === "function" && window.getSelection()?.toString()) || "";
+        const t = clipText || selText;
         if (t) window.__clipCaptured = t.trim();
       } catch (_) {}
     };
@@ -3443,21 +4392,11 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
       const normalize = (text) => String(text || "").replace(/\s+/g, "").toLowerCase();
       const normalizeAcct = (text) => String(text || "").replace(/\s+/g, "").trim().toLowerCase().replace(/[^0-9a-z一-鿿]/g, "");
       const stripAcctParens = (text) => String(text || "").replace(/[（(].*?[）)]/g, "").trim();
+      const hasAcctParens = (text) => /[（(].*?[）)]/.test(String(text || ""));
       const account = normalize(targetAccount);
       const accountKey = normalizeAcct(targetAccount);
+      const accountHasParens = hasAcctParens(targetAccount);
       const accountBaseKey = normalizeAcct(stripAcctParens(targetAccount));
-      const acctMatchesTarget = (candidate) => {
-        if (!candidate) return false;
-        if (normalize(candidate) === account) return true;
-        const k1 = normalizeAcct(candidate);
-        const k2 = normalizeAcct(stripAcctParens(candidate));
-        return Boolean(
-          (k1 && (k1 === accountKey || (accountBaseKey && k1 === accountBaseKey))) ||
-          (k2 && (k2 === accountKey || (accountBaseKey && k2 === accountBaseKey)))
-        );
-      };
-      const content = normalize(targetContent);
-      if (!content) return { ok: false, error: "缺少目标正文，无法核对回执归属" };
       let submission = window.__weiboSyncSubmission;
       if (!submission) {
         const readSubFrom = (store) => {
@@ -3470,6 +4409,26 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
         submission = readSubFrom(typeof sessionStorage !== "undefined" ? sessionStorage : null)
           || readSubFrom(typeof localStorage !== "undefined" ? localStorage : null);
       }
+      const mappedAccount = String(submission?.resolvedAccountMap?.[targetAccount] || "").trim();
+      const mappedNorm = mappedAccount ? normalize(mappedAccount) : "";
+      const mappedKey = mappedAccount ? normalizeAcct(mappedAccount) : "";
+      const mappedBaseKey = mappedAccount ? normalizeAcct(stripAcctParens(mappedAccount)) : "";
+      const acctMatchesTarget = (candidate) => {
+        if (!candidate) return false;
+        const candNorm = normalize(candidate);
+        if (candNorm === account || (mappedNorm && candNorm === mappedNorm)) return true;
+        const k1 = normalizeAcct(candidate);
+        if (k1 && (k1 === accountKey || (mappedKey && k1 === mappedKey))) return true;
+        if (accountHasParens && hasAcctParens(candidate)) return false;
+        const k2 = normalizeAcct(stripAcctParens(candidate));
+        return Boolean(
+          (k1 && accountBaseKey && k1 === accountBaseKey) ||
+          (k1 && mappedBaseKey && k1 === mappedBaseKey) ||
+          (k2 && (k2 === accountKey || (accountBaseKey && k2 === accountBaseKey) || (mappedKey && k2 === mappedKey) || (mappedBaseKey && k2 === mappedBaseKey)))
+        );
+      };
+      const content = normalize(targetContent);
+      if (!content) return { ok: false, error: "缺少目标正文，无法核对回执归属" };
       const sameSubmission = submission && submission.submitted &&
         [submission.account, ...(Array.isArray(submission.accounts) ? submission.accounts : [])].some((value) => acctMatchesTarget(value)) &&
         normalize(submission.content) === content;
@@ -3484,6 +4443,33 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
       }
 
       // 列表回执必须同时满足账号、正文、提交时间和旧链接排除条件。
+      let serverOffsetMs = 0;
+      try {
+        const curOrigin = typeof location !== "undefined"
+          ? String(location?.origin || "")
+          : String((typeof window !== "undefined" && window?.location?.origin) || "");
+        if (typeof fetch === "function" && /^https?:/i.test(curOrigin)) {
+          const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+          const timer = ctrl ? setTimeout(() => ctrl.abort(), 1200) : null;
+          try {
+            const headResp = await fetch(`${curOrigin}/`, {
+              method: "HEAD",
+              cache: "no-store",
+              signal: ctrl ? ctrl.signal : undefined,
+            });
+            const dateHdr = headResp?.headers?.get?.("date");
+            if (dateHdr) {
+              const serverMs = Date.parse(dateHdr);
+              if (Number.isFinite(serverMs)) {
+                serverOffsetMs = serverMs - Date.now();
+              }
+            }
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+      } catch (_) {}
+
       let lastRowCount = 0;
       let topRowSample = "";
       let diagHasAccountCol = false;
@@ -3491,6 +4477,15 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
       let diagAccountHits = 0;
       let diagTimeHits = 0;
       let diagRowStatus = "";
+      let diagHitRowDetail = "";
+      let diagDialogInfo = "";
+      const dlgNoiseRe = /^(?:发布成功|已发布|部分发布成功|发布失败|发送成功|复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开|链接|详情|成功)$/;
+      const cleanDlgNick = (raw) => String(raw || "")
+        .replace(/^(?:复制全部(?:昵称\/?链接|账号\/?链接)?|复制微博链接|复制链接|复制|查看|打开)\s+/g, "")
+        .replace(/^\d+[.、)\s]+/, "")
+        .replace(/^@+/, "")
+        .replace(/[:：\s、,，]+$/g, "")
+        .trim();
       const parseDialogTextEntries = (rawText) => {
         const parsed = [];
         if (!rawText) return parsed;
@@ -3503,23 +4498,48 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
           const prefix = text.slice(cursor, m.index);
           cursor = m.index + m[0].length;
           if (!url || previousUrls.has(url)) continue;
-          const segs = prefix.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-          const nick = (segs.length ? segs[segs.length - 1] : "").replace(/[:：\s、,，]+$/g, "").trim();
+          const segs = prefix.split(/[\r\n\t]+/).map((s) => s.trim()).filter(Boolean);
+          let nick = "";
+          for (let sIdx = segs.length - 1; sIdx >= 0; sIdx--) {
+            const cleaned = cleanDlgNick(segs[sIdx]);
+            if (!cleaned || dlgNoiseRe.test(cleaned) || /^\d+$/.test(cleaned) || /^https?:\/\//i.test(cleaned)) continue;
+            nick = cleaned;
+            break;
+          }
           const normNick = normalizeAcct(nick) || normalize(nick);
           const baseNormNick = normalizeAcct(stripAcctParens(nick));
           if (normNick || baseNormNick) parsed.push({ rawNick: nick, normNick, baseNormNick, url });
         }
         return parsed;
       };
-      const extractUrlFromWeiboLinksDialog = (requireNamed = false) => {
-        const dialogs = Array.from(document.querySelectorAll('.weibo-links-dialog, .n-dialog, .n-modal, [role="dialog"]'));
+      const extractUrlFromWeiboLinksDialog = (requireNamed = false, closeOnMismatch = false) => {
+        const isDialogVisible = (el) => {
+          if (!el) return false;
+          try {
+            if (el.hidden) return false;
+            if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return false;
+            if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+              const cs = window.getComputedStyle(el);
+              if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+            }
+            if (typeof el.getBoundingClientRect === "function") {
+              const r = el.getBoundingClientRect();
+              if (r && r.width === 0 && r.height === 0 && el.offsetParent === null) return false;
+            }
+          } catch (_) {}
+          return true;
+        };
+        const dialogs = Array.from(document.querySelectorAll('.weibo-links-dialog, .n-dialog, .n-modal, [role="dialog"]')).filter(isDialogVisible);
         for (const dialog of dialogs) {
-          const items = Array.from(dialog.querySelectorAll('.weibo-link-item, .publish_model_item'));
+          const structuredItems = Array.from(dialog.querySelectorAll('.weibo-link-item, .publish_model_item'));
+          const items = structuredItems.length
+            ? structuredItems
+            : Array.from(dialog.querySelectorAll('.n-list-item, .n-data-table-tr, tr, li'));
           const entries = [];
           const seenEntry = new Set();
           const pushDlgEntry = (rawNick, url) => {
             if (!url || previousUrls.has(url)) return;
-            const cleanNick = String(rawNick || "").replace(/[:：\s]+$/g, "").trim();
+            const cleanNick = cleanDlgNick(rawNick);
             const normNick = normalizeAcct(cleanNick) || normalize(cleanNick);
             const baseNormNick = normalizeAcct(stripAcctParens(cleanNick));
             const key = `${normNick}::${url}`;
@@ -3528,11 +4548,26 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
             entries.push({ rawNick: cleanNick, normNick, baseNormNick, url });
           };
           for (const item of items) {
-            const nickEl = item.querySelector('.nickname, .publish_model_nickname');
-            const rawNick = String(nickEl ? (nickEl.innerText || nickEl.textContent || "") : "").replace(/[:：\s]+$/g, "");
-            const linkEl = item.querySelector('a.link, .link-wrapper a, .publish_model_link, a[href], .link');
-            const rawLink = linkEl ? (linkEl.getAttribute?.("href") || linkEl.href || linkEl.innerText || linkEl.textContent || "") : (item.innerText || item.textContent || "");
+            const nickEl = item.querySelector?.('.nickname, .publish_model_nickname');
+            let rawNick = String(nickEl ? (nickEl.innerText || nickEl.textContent || "") : "").replace(/[:：\s]+$/g, "");
+            const linkEl = item.querySelector?.('a.link, .link-wrapper a, .publish_model_link, a[href], input, textarea, .link');
+            const rawLink = linkEl
+              ? (linkEl.getAttribute?.("href") || linkEl.href || linkEl.value || linkEl.innerText || linkEl.textContent || "")
+              : (item.innerText || item.textContent || "");
             const url = extractWeiboPostUrl(rawLink, targetContent, false) || extractWeiboPostUrl(rawLink, targetContent);
+            if (!rawNick && url && item.querySelectorAll) {
+              const labelNodes = Array.from(item.querySelectorAll('td, span, div, p')).map((n) => String(n.innerText || n.textContent || "").trim()).filter(Boolean);
+              const matchedLabel = labelNodes.find((txt) => acctMatchesTarget(cleanDlgNick(txt)));
+              if (matchedLabel) {
+                rawNick = matchedLabel;
+              } else {
+                const candLabel = labelNodes.find((txt) => {
+                  const c = cleanDlgNick(txt);
+                  return c && !dlgNoiseRe.test(c) && !/^\d+$/.test(c) && !/^https?:\/\//i.test(c) && c.length <= 40;
+                });
+                if (candLabel) rawNick = candLabel;
+              }
+            }
             pushDlgEntry(rawNick, url);
           }
           if (window.__clipCaptured) {
@@ -3546,7 +4581,13 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
               pushDlgEntry(pe.rawNick, pe.url);
             }
           }
-          if (!entries.length) continue;
+          if (!entries.length) {
+            const trimmedDlg = dialogText.replace(/\s+/g, " ").trim();
+            if (trimmedDlg && !diagDialogInfo) {
+              diagDialogInfo = `弹窗无链接(${trimmedDlg.slice(0, 60)})`;
+            }
+            continue;
+          }
           let matched = null;
           if (account) {
             const exact = entries.filter((e) => acctMatchesTarget(e.rawNick));
@@ -3563,8 +4604,14 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
             } catch (_) {}
             return {
               url: matched.url,
-              entries: entries.map(({ normNick, baseNormNick, url }) => ({ normNick, baseNormNick, url })),
+              entries: entries.map(({ rawNick, normNick, baseNormNick, url }) => ({ nick: rawNick || "", normNick, baseNormNick, url })),
             };
+          }
+          diagDialogInfo = `弹窗未匹配(${entries.map((e) => e.rawNick || "无昵称").slice(0, 4).join("|")})`;
+          if (closeOnMismatch) {
+            try {
+              dialog.querySelector('.n-dialog__close, .n-base-close, [aria-label="close"]')?.click?.();
+            } catch (_) {}
           }
         }
         return null;
@@ -3573,20 +4620,125 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
         const normCell = normalize(rawCellText);
         if (!normCell) return false;
         if (normCell === content) return true;
-        // 剥离中台微博列表自动附加在正文末尾的博文短链/直链（如 "正文 http://t.cn/AXYuhH3q"）
+        // 剥离中台微博列表自动附加在正文末尾的博文短链/直链（含紧贴正文无空格的 "正文http://t.cn/AXYuhH3q"）
         const strippedTrailingUrl = String(rawCellText || "")
-          .replace(/(?:\s+https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|(?:www\.)?weibo\.com\/\S+|m\.weibo\.cn\/\S+))+\s*$/i, "")
+          .replace(/(?:\s*https?:\/\/(?:t\.cn\/[A-Za-z0-9]+|(?:www\.)?weibo\.com\/\S+|m\.weibo\.cn\/\S+))+\s*$/i, "")
           .trim();
         const normStripped = normalize(strippedTrailingUrl);
         if (normStripped && normStripped === content) return true;
-        const candidateForEllipsis = strippedTrailingUrl || String(rawCellText || "").trim();
+        const candidateForEllipsis = (strippedTrailingUrl || String(rawCellText || "").trim())
+          .replace(/(?:展开|查看)?全文\s*$/, "")
+          .trim();
         if (/(?:\.\.\.|…)$/.test(candidateForEllipsis)) {
           const prefixNorm = normalize(candidateForEllipsis.replace(/(?:\.\.\.|…)+$/, ""));
           if (prefixNorm.length >= 12 && content.startsWith(prefixNorm)) return true;
         }
         return false;
       };
+      const collectRowTimeCandidates = (row, cells, headerCells, nowMs) => {
+        const out = [];
+        const timeNode = row.querySelector('time[datetime], [data-publish-timestamp]');
+        const attrTime = timeNode?.getAttribute?.("datetime") || timeNode?.getAttribute?.("data-publish-timestamp") || "";
+        if (attrTime) {
+          const parsedAttr = /^\d{10,13}$/.test(attrTime)
+            ? Number(attrTime) * (String(attrTime).length === 10 ? 1000 : 1)
+            : Date.parse(attrTime.replace(/\//g, "-"));
+          const attrMinPrec = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}$/.test(String(attrTime).trim());
+          if (Number.isFinite(parsedAttr)) {
+            out.push({ rawTime: attrTime, publishedAt: parsedAttr, minutePrecision: attrMinPrec });
+          }
+        }
+        const timeColIdx = headerCells.findIndex((h) =>
+          /(?:创建时间|发布时间|提交时间|发送时间|时间)/.test(String(h.innerText || h.textContent || ""))
+        );
+        const orderedCells = [];
+        const seenCell = new Set();
+        const pushCell = (cell) => {
+          if (!cell || seenCell.has(cell)) return;
+          seenCell.add(cell);
+          orderedCells.push(cell);
+        };
+        if (timeColIdx >= 0 && timeColIdx < cells.length) pushCell(cells[timeColIdx]);
+        for (const cell of cells) pushCell(cell);
+
+        const nowDate = new Date(nowMs);
+        const curYear = nowDate.getFullYear();
+        const curMonth = nowDate.getMonth() + 1;
+        const curDay = nowDate.getDate();
+
+        for (const cell of orderedCells) {
+          const cellStr = String(cell.innerText || cell.textContent || "");
+          // 跳过长正文单元格（多列场景下防止正文里的活动日期抢占任务创建时间列）
+          if (cells.length > 1 && contentMatchesCell(cellStr)) continue;
+          const countBeforeCell = out.length;
+
+          let matchedFullYearDate = false;
+          for (const m of cellStr.matchAll(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?/g)) {
+            matchedFullYearDate = true;
+            const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), m[6] ? Number(m[6]) : 0).getTime();
+            out.push({ rawTime: m[0], publishedAt: ts, minutePrecision: !m[6] });
+          }
+          for (const m of cellStr.matchAll(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/g)) {
+            if (m[1]) matchedFullYearDate = true;
+            const yr = m[1] ? Number(m[1]) : curYear;
+            const ts = new Date(yr, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), m[6] ? Number(m[6]) : 0).getTime();
+            out.push({ rawTime: m[0], publishedAt: ts, minutePrecision: !m[6] });
+          }
+          if (!matchedFullYearDate) {
+            for (const m of cellStr.matchAll(/(?:^|[^\d])(\d{1,2})[-/.](\d{1,2})(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?/g)) {
+              const ts = new Date(curYear, Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), m[5] ? Number(m[5]) : 0).getTime();
+              out.push({ rawTime: `${curYear}-${String(m[1]).padStart(2, "0")}-${String(m[2]).padStart(2, "0")} ${m[3]}:${m[4]}${m[5] ? `:${m[5]}` : ""}`, publishedAt: ts, minutePrecision: !m[5] });
+            }
+          }
+          const todayM = cellStr.match(/(?:^|\s)(?:今天\s*)?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s|$)/);
+          if (todayM && cellStr.trim().length <= 20) {
+            const ts = new Date(curYear, curMonth - 1, curDay, Number(todayM[1]), Number(todayM[2]), todayM[3] ? Number(todayM[3]) : 0).getTime();
+            out.push({ rawTime: todayM[0].trim(), publishedAt: ts, minutePrecision: !todayM[3] });
+          }
+          const trimmedCell = cellStr.trim();
+          if (trimmedCell === "刚刚") {
+            out.push({ rawTime: trimmedCell, publishedAt: nowMs, minutePrecision: false });
+          } else {
+            const secAgo = trimmedCell.match(/^(\d+)\s*秒前$/);
+            if (secAgo) {
+              out.push({ rawTime: trimmedCell, publishedAt: nowMs - Number(secAgo[1]) * 1000, minutePrecision: false });
+            } else {
+              const minAgo = trimmedCell.match(/^(\d+)\s*分钟前$/);
+              if (minAgo) {
+                out.push({ rawTime: trimmedCell, publishedAt: nowMs - Number(minAgo[1]) * 60000, minutePrecision: true });
+              }
+            }
+          }
+          // 若明确表头指定的时间列已成功解析出时间，则只采信该时间列，避免旧帖被更新时间/审核时间列误放行
+          if (timeColIdx >= 0 && cell === cells[timeColIdx] && out.length > countBeforeCell) {
+            break;
+          }
+        }
+        return out;
+      };
+      const getSiblingTableRows = (row) => {
+        const siblings = [];
+        try {
+          const myTbody = row.closest?.("tbody");
+          if (!myTbody) return siblings;
+          const myRows = Array.from(myTbody.querySelectorAll("tr, .n-data-table-tr"));
+          const idx = myRows.indexOf(row);
+          if (idx < 0) return siblings;
+          const allTbodies = Array.from(document.querySelectorAll("tbody"));
+          for (const tb of allTbodies) {
+            if (tb === myTbody) continue;
+            const tbRows = Array.from(tb.querySelectorAll("tr, .n-data-table-tr"));
+            if (tbRows.length === myRows.length && tbRows[idx]) {
+              siblings.push(tbRows[idx]);
+            }
+          }
+        } catch (_) {}
+        return siblings;
+      };
+
+      const lastClickPollMap = typeof WeakMap === "function" ? new WeakMap() : null;
       for (let poll = 0; poll < 15; poll++) {
+        if (poll > 0 && monoNow() - recoverStart >= recoverBudgetMs) break;
         const headerCells = Array.from(document.querySelectorAll('thead th, thead .n-data-table-th, [role="columnheader"]'));
         const hasAccountColumn = headerCells.some((h) => /(?:发布账号|微博账号|微博名称|账号名称|发布账户|博主)/.test(String(h.innerText || h.textContent || "")));
         diagHasAccountCol = hasAccountColumn;
@@ -3603,71 +4755,114 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
           diagTimeHits = 0;
           for (let rIdx = 0; rIdx < rows.length; rIdx++) {
             const row = rows[rIdx];
-            const cells = Array.from(row.querySelectorAll('td, [role="cell"], .n-data-table-td'));
-            const rawCellTexts = cells.map((cell) => String(cell.getAttribute?.("title") || cell.innerText || cell.textContent || ""));
-            const accountHit = rawCellTexts.some((t) =>
+            const ownCells = Array.from(row.querySelectorAll('td, [role="cell"], .n-data-table-td'));
+            const ownCellTexts = ownCells.map((cell) => String(cell.getAttribute?.("title") || cell.innerText || cell.textContent || ""));
+            const contentHit = ownCellTexts.some((raw) => contentMatchesCell(raw));
+            const ownAccountHit = ownCellTexts.some((t) =>
               acctMatchesTarget(t)
               || String(t || "").split(/[\r\n、,，/|;；]+/).some((part) => acctMatchesTarget(part.trim()))
             );
-            const contentHit = rawCellTexts.some((raw) => contentMatchesCell(raw));
             if (contentHit) diagContentHits++;
+            if (!contentHit) {
+              if (ownAccountHit) diagAccountHits++;
+              continue;
+            }
+            const siblingRows = getSiblingTableRows(row);
+            const siblingCells = siblingRows.flatMap((sr) => Array.from(sr.querySelectorAll('td, [role="cell"], .n-data-table-td')));
+            const cells = siblingCells.length ? [...ownCells, ...siblingCells] : ownCells;
+            const rawCellTexts = cells.map((cell) => String(cell.getAttribute?.("title") || cell.innerText || cell.textContent || ""));
+            const accountHit = siblingCells.length
+              ? rawCellTexts.some((t) =>
+                  acctMatchesTarget(t)
+                  || String(t || "").split(/[\r\n、,，/|;；]+/).some((part) => acctMatchesTarget(part.trim()))
+                )
+              : ownAccountHit;
             if (accountHit) diagAccountHits++;
-            if (!contentHit) continue;
+            const statusCellNow = rawCellTexts.find((t) => /^(?:发布中|待发布|待审核|发布成功|部分发布成功|发布失败)$/.test(String(t || "").trim()));
+            if (statusCellNow) diagRowStatus = String(statusCellNow).trim();
             if (hasAccountColumn && !accountHit) continue;
-            const timeNode = row.querySelector('time[datetime], [data-publish-timestamp]');
-            let rawTime = timeNode?.getAttribute?.("datetime") || timeNode?.getAttribute?.("data-publish-timestamp") || "";
-            if (!rawTime) {
-              for (const cell of cells) {
-                const cellStr = String(cell.innerText || cell.textContent || "");
-                const m = cellStr.match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)/);
-                if (m) {
-                  rawTime = `${m[1]} ${m[2]}`;
-                  break;
-                }
-                const mNoYear = cellStr.match(/(?:^|[^\d])(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)/);
-                if (mNoYear) {
-                  rawTime = `${new Date().getFullYear()}-${mNoYear[1].padStart(2, "0")}-${mNoYear[2].padStart(2, "0")} ${mNoYear[3]}`;
-                  break;
-                }
+
+            const effectiveNow = Date.now() + serverOffsetMs;
+            const effectiveStartedAt = submission.startedAt + serverOffsetMs;
+            const timeCands = collectRowTimeCandidates(row, cells, headerCells, effectiveNow);
+            if (!timeCands.length && siblingRows.length) {
+              for (const sr of siblingRows) {
+                timeCands.push(...collectRowTimeCandidates(sr, cells, headerCells, effectiveNow));
               }
             }
-            const publishedAt = /^\d{10,13}$/.test(rawTime || "")
-              ? Number(rawTime) * (String(rawTime).length === 10 ? 1000 : 1) : Date.parse(rawTime.replace(/\//g, "-") || "");
-            const minutePrecision = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}$/.test(String(rawTime).trim());
-            const minAllowedAt = minutePrecision ? (Math.floor(submission.startedAt / 60000) * 60000) : (submission.startedAt - 1000);
-            if (!Number.isFinite(publishedAt) || publishedAt < minAllowedAt || publishedAt > Date.now() + 10000) continue;
+            const validTime = timeCands.find((cand) => {
+              const minAllowedAt = cand.minutePrecision
+                ? (Math.floor(effectiveStartedAt / 60000) * 60000)
+                : (effectiveStartedAt - 5000);
+              const maxAllowedAt = effectiveNow + 30000;
+              return Number.isFinite(cand.publishedAt) && cand.publishedAt >= minAllowedAt && cand.publishedAt <= maxAllowedAt;
+            });
+            if (!validTime) {
+              if (!diagHitRowDetail) {
+                const otherCells = rawCellTexts
+                  .filter((t) => !contentMatchesCell(t))
+                  .map((s) => s.replace(/\s+/g, " ").trim().slice(0, 32))
+                  .filter(Boolean)
+                  .slice(0, 4);
+                diagHitRowDetail = `cells=${cells.length}, time="${timeCands[0]?.rawTime || "空"}", cols=[${otherCells.join("|")}]`;
+              }
+              continue;
+            }
             diagTimeHits++;
 
             // 1. 优先查找直链超链接
-            const aLink = row.querySelector('a[href*="weibo.com"], a[href*="m.weibo.cn"]');
+            const aLink = row.querySelector('a[href*="weibo.com"], a[href*="m.weibo.cn"]')
+              || siblingRows.map((sr) => sr.querySelector('a[href*="weibo.com"], a[href*="m.weibo.cn"]')).find(Boolean)
+              || null;
             if (hasAccountColumn && aLink && aLink.href) {
               const u = extractWeiboPostUrl(aLink.href, targetContent);
-              if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, source: "已核对账号正文与发布时间的列表链接" };
+              if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, resolvedAccountMap: submission?.resolvedAccountMap, source: "已核对账号正文与发布时间的列表链接" };
             }
 
             // 2. 检查行内 HTML 中是否有直链（先仅查完整直链，不抢跑 t.cn 短链）
-            const rowHtml = row.innerHTML || "";
+            const rowHtml = `${row.innerHTML || ""}${siblingRows.map((sr) => sr.innerHTML || "").join("")}`;
             const htmlFullUrl = extractWeiboPostUrl(rowHtml, targetContent, false);
-            if (hasAccountColumn && htmlFullUrl && !previousUrls.has(htmlFullUrl)) return { ok: true, postUrl: htmlFullUrl, source: "微博列表行HTML" };
+            if (hasAccountColumn && htmlFullUrl && !previousUrls.has(htmlFullUrl)) return { ok: true, postUrl: htmlFullUrl, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表行HTML" };
 
-            // 3. 点击操作列的“获取链接”弹窗或“复制链接”按钮
-            const btns = Array.from(row.querySelectorAll('button, .n-button, a, span, [role="button"]'));
+            // 3. 点击操作列的“获取链接”弹窗或“复制链接”按钮（按实际点击目标去重，避免嵌套 span 重复触发等待）
+            const rawBtns = [
+              ...siblingRows.flatMap((sr) => Array.from(sr.querySelectorAll('button, .n-button, a, span, [role="button"]'))),
+              ...Array.from(row.querySelectorAll('button, .n-button, a, span, [role="button"]')),
+            ];
+            const seenBtnTargets = new Set();
+            const btns = [];
+            for (const b of rawBtns) {
+              const bText = (b.innerText || b.textContent || "").trim();
+              if (!bText || (!bText.includes("获取链接") && !["复制链接", "复制微博链接"].includes(bText))) continue;
+              const target = b.closest?.('button, .n-button, a, [role="button"]') || b;
+              if (seenBtnTargets.has(target)) continue;
+              seenBtnTargets.add(target);
+              btns.push(b);
+            }
             for (const btn of btns) {
               const bText = (btn.innerText || btn.textContent || "").trim();
               if (bText === "获取链接" || bText.includes("获取链接")) {
-                const alreadyOpenDlg = extractUrlFromWeiboLinksDialog(!hasAccountColumn);
-                if (alreadyOpenDlg?.url) return { ok: true, postUrl: alreadyOpenDlg.url, postEntries: alreadyOpenDlg.entries, source: "微博列表获取链接弹窗" };
-                try {
-                  btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
-                  btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
-                } catch (_) {}
-                btn.click();
-                for (let waitDlg = 0; waitDlg < 12; waitDlg++) {
+                const alreadyOpenDlg = extractUrlFromWeiboLinksDialog(!hasAccountColumn, true);
+                if (alreadyOpenDlg?.url) return { ok: true, postUrl: alreadyOpenDlg.url, postEntries: alreadyOpenDlg.entries, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表获取链接弹窗" };
+                const clickTarget = btn.closest?.('button, .n-button, a, [role="button"]') || btn;
+                const lastClickPoll = lastClickPollMap ? lastClickPollMap.get(clickTarget) : undefined;
+                if (lastClickPoll === undefined || poll - lastClickPoll >= 4) {
+                  if (lastClickPollMap) lastClickPollMap.set(clickTarget, poll);
+                  try {
+                    btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
+                    btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
+                  } catch (_) {}
+                  btn.click();
+                }
+                for (let waitDlg = 0; waitDlg < 6; waitDlg++) {
+                  if (waitDlg > 0 && monoNow() - recoverStart >= recoverBudgetMs) break;
                   await new Promise((r) => setTimeout(r, 250));
-                  const dlgRes = extractUrlFromWeiboLinksDialog(!hasAccountColumn);
-                  if (dlgRes?.url) return { ok: true, postUrl: dlgRes.url, postEntries: dlgRes.entries, source: "微博列表获取链接弹窗" };
+                  const isLastWait = waitDlg === 5 || (monoNow() - recoverStart >= recoverBudgetMs);
+                  const dlgRes = extractUrlFromWeiboLinksDialog(!hasAccountColumn, isLastWait);
+                  if (dlgRes?.url) return { ok: true, postUrl: dlgRes.url, postEntries: dlgRes.entries, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表获取链接弹窗" };
                 }
               } else if (hasAccountColumn && ["复制链接", "复制微博链接"].includes(bText)) {
+                window.__clipCaptured = "";
                 try {
                   btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
                   btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
@@ -3676,7 +4871,7 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
                 await new Promise((r) => setTimeout(r, 250));
                 if (window.__clipCaptured) {
                   const u = extractWeiboPostUrl(window.__clipCaptured, targetContent);
-                  if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, source: "微博列表操作列" };
+                  if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表操作列" };
                 }
               }
             }
@@ -3685,17 +4880,19 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
 
             if (!hasAccountColumn) continue;
             // 4. 兜底查找 t.cn 短链（超链接 / HTML / 行内文本）
-            const shortAnchor = row.querySelector('a[href*="t.cn/"]');
+            const shortAnchor = row.querySelector('a[href*="t.cn/"]')
+              || siblingRows.map((sr) => sr.querySelector('a[href*="t.cn/"]')).find(Boolean)
+              || null;
             if (shortAnchor && shortAnchor.href) {
               const u = extractWeiboPostUrl(shortAnchor.href, targetContent);
-              if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, source: "微博列表短链" };
+              if (u && !previousUrls.has(u)) return { ok: true, postUrl: u, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表短链" };
             }
-            const htmlAnyUrl = extractWeiboPostUrl(rowHtml, targetContent);
-            if (htmlAnyUrl && !previousUrls.has(htmlAnyUrl)) return { ok: true, postUrl: htmlAnyUrl, source: "微博列表行HTML" };
-            const rowText = row.innerText || row.textContent || "";
-            const inlineUrl = extractWeiboPostUrl(rowText, targetContent);
+            const htmlAnyUrl = extractWeiboPostUrl(rowHtml, targetContent, true);
+            if (htmlAnyUrl && !previousUrls.has(htmlAnyUrl)) return { ok: true, postUrl: htmlAnyUrl, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表行HTML" };
+            const rowText = `${row.innerText || row.textContent || ""}\n${siblingRows.map((sr) => sr.innerText || sr.textContent || "").join("\n")}`;
+            const inlineUrl = extractWeiboPostUrl(rowText, targetContent, true);
             if (inlineUrl && !previousUrls.has(inlineUrl)) {
-              return { ok: true, postUrl: inlineUrl, source: "微博列表行文本" };
+              return { ok: true, postUrl: inlineUrl, resolvedAccountMap: submission?.resolvedAccountMap, source: "微博列表行文本" };
             }
           }
         }
@@ -3704,7 +4901,7 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
 
       return {
         ok: false,
-        error: `未能在中台当前视图中提取到已发博文链接(rows=${lastRowCount}, hasAcctCol=${diagHasAccountCol}, contentHits=${diagContentHits}, acctHits=${diagAccountHits}, timeHits=${diagTimeHits}${diagRowStatus ? `, 状态=${diagRowStatus}` : ""}${topRowSample ? `, 首行=${topRowSample}` : ""})`,
+        error: `未能在中台当前视图中提取到已发博文链接(rows=${lastRowCount}, hasAcctCol=${diagHasAccountCol}, contentHits=${diagContentHits}, acctHits=${diagAccountHits}, timeHits=${diagTimeHits}${diagRowStatus ? `, 状态=${diagRowStatus}` : ""}${diagHitRowDetail ? `, 命中行(${diagHitRowDetail})` : ""}${diagDialogInfo ? `, ${diagDialogInfo}` : ""}${topRowSample ? `, 首行=${topRowSample}` : ""})`,
       };
     } finally {
       document.removeEventListener("copy", onCopy, true);
@@ -3714,60 +4911,205 @@ async function directRecoverPublishedWeiboUrl(targetAccount, targetContent) {
   }
 }
 
+const activeAwakeDebuggerTabIds = new Set();
+if (typeof chrome !== "undefined" && chrome?.debugger?.onDetach && typeof chrome.debugger.onDetach.addListener === "function") {
+  chrome.debugger.onDetach.addListener((source) => {
+    if (source?.tabId != null) {
+      activeAwakeDebuggerTabIds.delete(source.tabId);
+    }
+  });
+}
+
 // 后台标签页会被 Chrome 降速。调试器只挂在插件自己打开的那个标签上，用来保持页面继续跑，做完就卸掉。
 async function holdBackgroundTabAwake(tabId) {
   if (!tabId || !chrome.debugger) return false;
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+    } catch (attachErr) {
+      if (/already attached/i.test(String(attachErr?.message || attachErr))) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        activeAwakeDebuggerTabIds.delete(tabId);
+        await chrome.debugger.attach({ tabId }, "1.3");
+      } else {
+        throw attachErr;
+      }
+    }
+    activeAwakeDebuggerTabIds.add(tabId);
     await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+    await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" }).catch(() => {});
     return true;
   } catch (_) {
+    activeAwakeDebuggerTabIds.delete(tabId);
     return false;
   }
 }
 
 async function releaseBackgroundTab(tabId) {
   if (!tabId || !chrome.debugger) return;
+  activeAwakeDebuggerTabIds.delete(tabId);
   await chrome.debugger.detach({ tabId }).catch(() => {});
 }
 
 // 腾讯文档优先无痕直写（不挂 debugger）；仅在未成功且非硬阻断时才挂保活重试，减少顶部调试横幅闪烁
+const tencentTabWriteQueues = new Map();
+function withTencentTabWriteLock(tabId, operation) {
+  const key = String(tabId || "default");
+  const prev = tencentTabWriteQueues.get(key) || Promise.resolve();
+  const run = prev.then(operation, operation);
+  const cleanup = run.then(() => undefined, () => undefined);
+  tencentTabWriteQueues.set(key, cleanup);
+  cleanup.finally(() => {
+    if (tencentTabWriteQueues.get(key) === cleanup) tencentTabWriteQueues.delete(key);
+  });
+  return run;
+}
+
 async function writeTencentCellQuietly(tabId, cellAddr, linkVal, sheetId, snap, docUrl) {
+  return withTencentTabWriteLock(tabId, () => writeTencentCellQuietlyInner(tabId, cellAddr, linkVal, sheetId, snap, docUrl));
+}
+
+async function writeTencentCellQuietlyInner(tabId, cellAddr, linkVal, sheetId, snap, docUrl) {
   let activeTabId = tabId;
-  const runWriteOnTab = async () => {
-    try {
-      return await executeInTabDirect(activeTabId, directWriteCellToDoc, [cellAddr, linkVal, sheetId, snap], "MAIN", docUrl, false);
-    } catch (err) {
-      const msg = String(err?.message || err || "");
-      if (docUrl && (isMissingTabError(err) || /已关闭或不存在/.test(msg))) {
-        const reopened = await findOrCreateTab(docUrl.split("?")[0], docUrl, false);
-        if (!reopened?.id) throw err;
-        activeTabId = reopened.id;
-        await waitForTabLoaded(activeTabId, 15000, false).catch(() => {});
-        return await executeInTabDirect(activeTabId, directWriteCellToDoc, [cellAddr, linkVal, sheetId, snap], "MAIN", docUrl, false);
+  let tempWriteTabId = null;
+
+  const reopenDocTab = async (fallbackErr) => {
+    if (!docUrl || !docUrl.startsWith("http")) throw fallbackErr;
+    let created = false;
+    const reopened = await findOrCreateTab(docUrl.split("?")[0], docUrl, false, () => {
+      created = true;
+    });
+    if (!reopened?.id) throw fallbackErr;
+    activeTabId = reopened.id;
+    const expectNav = created || Boolean(reopened.discarded || reopened.status === "unloaded");
+    const loadedReopen = await waitForTabLoaded(activeTabId, 15000, expectNav).catch(() => null);
+    if (loadedReopen?.id) activeTabId = resolveLiveTabId(loadedReopen.id);
+    await new Promise((r) => setTimeout(r, 400));
+  };
+
+  const openEphemeralWriteTab = async () => {
+    if (!docUrl || !docUrl.startsWith("http") || typeof chrome?.tabs?.create !== "function") return false;
+    const created = await chrome.tabs.create({ url: docUrl, active: false }).catch(() => null);
+    if (!created?.id) return false;
+    ephemeralDocTabIds.add(created.id);
+    tempWriteTabId = created.id;
+    activeTabId = created.id;
+    const loadedTemp = await waitForTabLoaded(activeTabId, 15000, true).catch(() => null);
+    if (loadedTemp?.id) {
+      activeTabId = resolveLiveTabId(loadedTemp.id);
+      tempWriteTabId = activeTabId;
+      ephemeralDocTabIds.add(activeTabId);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    return true;
+  };
+
+  const recoverTencentDocTab = async (err, forceReload = false) => {
+    const msg = String(err?.message || err || "");
+    if (isTabGoneError(err) || /The tab was closed/i.test(msg)) {
+      await reopenDocTab(err);
+      return;
+    }
+
+    const curTab = await chrome.tabs.get(activeTabId).catch(() => null);
+    if (!curTab) {
+      await reopenDocTab(err);
+      return;
+    }
+    if (isDocLoginRedirectUrl(curTab.url)) {
+      throw new Error(`腾讯文档标签页已跳转至登录页（登录态可能已过期），无法自动写回 [${curTab.url}]`);
+    }
+
+    if (curTab.discarded || curTab.status === "unloaded" || isProtectedBrowserUrl(curTab.url)) {
+      try {
+        if (docUrl && docUrl.startsWith("http")) {
+          await chrome.tabs.update(activeTabId, { url: docUrl });
+        } else {
+          await chrome.tabs.reload(activeTabId);
+        }
+      } catch (reloadErr) {
+        if (isMissingTabError(reloadErr) && docUrl && docUrl.startsWith("http")) {
+          await reopenDocTab(err);
+          return;
+        }
+        throw reloadErr;
       }
-      throw err;
+      const loadedReload = await waitForTabLoaded(activeTabId, 15000, true).catch(() => null);
+      if (loadedReload?.id) activeTabId = resolveLiveTabId(loadedReload.id);
+      await new Promise((r) => setTimeout(r, 500));
+      return;
+    }
+
+    // 绝不原地强刷用户已打开的腾讯文档标签页；需要重载恢复时改用后台临时页写入（云端协同实时同步到用户页）
+    if (forceReload && !tempWriteTabId && await openEphemeralWriteTab()) {
+      return;
+    }
+
+    const loadedSteady = await waitForTabLoaded(activeTabId, 15000, false).catch(() => null);
+    if (loadedSteady?.id) activeTabId = resolveLiveTabId(loadedSteady.id);
+    await new Promise((r) => setTimeout(r, 400));
+  };
+
+  const runWriteOnTab = async (maxRetries = 1, forceReload = false) => {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await executeInTabDirect(activeTabId, directWriteCellToDoc, [cellAddr, linkVal, sheetId, snap], "MAIN", docUrl, false, null, 25000);
+      } catch (err) {
+        if (attempt < maxRetries && isTransientDocInjectError(err)) {
+          const isTimeoutErr = /页面脚本执行超时/.test(String(err?.message || err || ""));
+          appendLog(`文档标签页注入时发生瞬态切换 (${err?.message || err})，正在后台静默恢复并重试写回 ${cellAddr}...`, "warn");
+          await recoverTencentDocTab(err, forceReload || isTimeoutErr);
+          continue;
+        }
+        throw err;
+      }
     }
   };
 
-  let writeRes = await runWriteOnTab();
-  if (writeRes?.ok) {
-    await new Promise((r) => setTimeout(r, 400));
-    return writeRes;
-  }
-  const errMsg = String(writeRes?.error || "");
-  if (!writeRes?.runtimePending && /已阻断|不一致|已有不同内容|只读|缺少|无效/.test(errMsg)) {
-    return writeRes;
-  }
-  const docAwake = await holdBackgroundTabAwake(activeTabId);
   try {
-    writeRes = await runWriteOnTab();
-    if (writeRes?.ok) {
-      await new Promise((r) => setTimeout(r, 800));
+    let writeRes = null;
+    let firstErr = null;
+    try {
+      writeRes = await runWriteOnTab(1, false);
+    } catch (err) {
+      firstErr = err;
     }
-    return writeRes;
+
+    if (writeRes?.ok) {
+      await new Promise((r) => setTimeout(r, 400));
+      return { ...writeRes, tabId: tempWriteTabId ? tabId : activeTabId };
+    }
+    if (!firstErr) {
+      const errMsg = String(writeRes?.error || "");
+      if (!writeRes?.runtimePending && /已阻断|不一致|已有不同内容|只读|缺少|无效|目标单元格/.test(errMsg)) {
+        return writeRes;
+      }
+    } else {
+      if (!isTransientDocInjectError(firstErr)) {
+        throw firstErr;
+      }
+      await recoverTencentDocTab(firstErr, true);
+    }
+
+    const awakeTabId = activeTabId;
+    const docAwake = await holdBackgroundTabAwake(awakeTabId);
+    try {
+      writeRes = await runWriteOnTab(0, true);
+      if (writeRes?.ok) {
+        await new Promise((r) => setTimeout(r, 800));
+        return { ...writeRes, tabId: tempWriteTabId ? tabId : activeTabId };
+      }
+      return writeRes;
+    } finally {
+      if (docAwake) await releaseBackgroundTab(awakeTabId);
+    }
   } finally {
-    if (docAwake) await releaseBackgroundTab(activeTabId);
+    if (tempWriteTabId) {
+      const rmId = resolveLiveTabId(tempWriteTabId);
+      ephemeralDocTabIds.delete(tempWriteTabId);
+      ephemeralDocTabIds.delete(rmId);
+      await chrome.tabs?.remove?.(rmId)?.catch?.(() => {});
+    }
   }
 }
 
@@ -3843,6 +5185,17 @@ async function createSilentRunnerWindow(platformUrl) {
 let managedVisibleWeiboTabId = null;
 let managedSilentWeiboTabId = null;
 
+function clearManagedWeiboTabRef(tabId = null) {
+  if (!tabId || tabId === managedSilentWeiboTabId) {
+    managedSilentWeiboTabId = null;
+    chrome.storage?.local?.remove?.(["__managedSilentWeiboTabId__"])?.catch?.(() => {});
+  }
+  if (!tabId || tabId === managedVisibleWeiboTabId) {
+    managedVisibleWeiboTabId = null;
+    chrome.storage?.local?.remove?.(["__managedVisibleWeiboTabId__"])?.catch?.(() => {});
+  }
+}
+
 async function getOrCreateManagedWeiboTab(targetUrl, { silent = false } = {}) {
   let targetHost = "";
   try {
@@ -3864,6 +5217,7 @@ async function getOrCreateManagedWeiboTab(targetUrl, { silent = false } = {}) {
 
   if (candidateId) {
     try {
+      candidateId = resolveLiveTabId(candidateId);
       const existing = await chrome.tabs.get(candidateId);
       if (existing && existing.id && !isProtectedBrowserUrl(existing.url)) {
         let existingHost = "";
@@ -3871,9 +5225,13 @@ async function getOrCreateManagedWeiboTab(targetUrl, { silent = false } = {}) {
         const sameDomain = targetHost && existingHost === targetHost;
         if (sameDomain) {
           const sameUrl = String(existing.url || "") === String(targetUrl || "");
-          await chrome.tabs.update(existing.id, silent ? { url: targetUrl } : { url: targetUrl, active: true }).catch(() => {});
+          await chrome.tabs.update(existing.id, silent ? { url: targetUrl } : { url: targetUrl, active: true }).catch((err) => {
+            if (isMissingTabError(err)) throw err;
+          });
           if (sameUrl) {
-            await chrome.tabs.reload(existing.id).catch(() => {});
+            await chrome.tabs.reload(existing.id).catch((err) => {
+              if (isMissingTabError(err)) throw err;
+            });
           }
           if (!silent && existing.windowId) {
             await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
@@ -3884,6 +5242,7 @@ async function getOrCreateManagedWeiboTab(targetUrl, { silent = false } = {}) {
     } catch (_) {
       if (silent) managedSilentWeiboTabId = null;
       else managedVisibleWeiboTabId = null;
+      chrome.storage?.local?.remove?.([storageKey])?.catch?.(() => {});
     }
   }
 
@@ -3913,7 +5272,7 @@ async function getOrCreateManagedSilentWeiboTab(targetUrl) {
 function parseTabSheetId(docUrl) {
   try {
     const url = new URL(docUrl);
-    return url.searchParams.get("tab") || url.searchParams.get("sheetId") || url.searchParams.get("sheet") || null;
+    return url.searchParams.get("tab") || url.searchParams.get("sheetId") || url.searchParams.get("sheet_id") || url.searchParams.get("sheet") || url.searchParams.get("gid") || null;
   } catch (_) {
     return null;
   }
@@ -3970,7 +5329,7 @@ function normalizeDingTalkImageUrl(url) {
   return val;
 }
 
-function normalizeDingTalkTime(raw) {
+function normalizeDingTalkTime(raw, fromFormula = false) {
   const s = String(raw === null || raw === undefined ? "" : raw).trim();
   if (!s) return "";
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return s;
@@ -3978,8 +5337,8 @@ function normalizeDingTalkTime(raw) {
   if (!Number.isFinite(value)) return s;
 
   const pad = (x) => String(x).padStart(2, "0");
-  // 0 <= value < 20000：Excel/钉钉纯时间序列号（含跨日溢出如 1.00347）
-  if (value >= 0 && value < 20000) {
+  // Excel/钉钉纯时间序列号：0、0~1 小数、或跨日溢出小数（如 1.00347）；公式求值允许精确跨午夜整 1.0，原始单元格排除 10/1030 等正整数避免错转为 00:00:00
+  if (value === 0 || (value > 0 && value < 1) || (value >= 1 && value < 10 && (fromFormula || !Number.isInteger(value)))) {
     const frac = value < 1 ? value : (((value % 1) + 1) % 1);
     const totalSeconds = Math.round(frac * 86400) % 86400;
     const hours = Math.floor(totalSeconds / 3600);
@@ -4121,19 +5480,21 @@ function evaluateSpreadsheetTimeFormula(formulaStr, readCellStrFn, visited = new
       if (fn === "TEXT") return numArg(0);
       return NaN;
     }
-    const refM = src.slice(pos).match(/^(?:(?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
+    const refM = src.slice(pos).match(/^((?:'[^']+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)/);
     if (refM) {
       pos += refM[0].length;
-      const rc = refM[1].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
+      if (refM[1]) return NaN;
+      const rc = refM[2].replace(/\$/g, "").match(/^([A-Za-z]+)(\d+)$/);
       if (!rc) return NaN;
       const refCol = Array.from(rc[1].toUpperCase()).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
       const refRow1 = parseInt(rc[2], 10);
       const key = `${refRow1}:${refCol}`;
       if (visited.has(key)) return NaN;
-      visited.add(key);
+      const nextVisited = new Set(visited);
+      nextVisited.add(key);
       const rawRef = String(readCellStrFn(refRow1, refCol) || "").trim();
       if (!rawRef) return NaN;
-      if (rawRef.startsWith("=")) return evaluateSpreadsheetTimeFormula(rawRef, readCellStrFn, visited);
+      if (rawRef.startsWith("=")) return evaluateSpreadsheetTimeFormula(rawRef, readCellStrFn, nextVisited);
       return parseSpreadsheetTimeToSerial(rawRef);
     }
     return NaN;
@@ -4161,18 +5522,39 @@ function extractDingTalkAslText(node) {
         typeof item[1] === "object" &&
         !Array.isArray(item[1]);
       if (isElementTuple) {
+        const tag = String(item[0] || "").toLowerCase();
         const attrs = item[1];
         const value = attrs.value;
-        const src = attrs.src || attrs.url;
+        const src = attrs.src || attrs.url || attrs.imageUrl || attrs.imgUrl;
         if (typeof value === "string" && /^https?:\/\//i.test(value)) links.push(value);
-        if (typeof src === "string" && src) images.push(src);
+        if (typeof src === "string" && src) {
+          const isImgTag = tag === "image" || tag === "img" || Boolean(attrs.imageUrl || attrs.imgUrl || attrs.src);
+          const isImgUrl = /\.(?:png|jpe?g|gif|webp|bmp)(?:[?#]|$)|image|img|pic|photo|alicdn\.com|dingtalk\.com\/.*(?:media|file|img|pic)/i.test(src);
+          if (isImgTag || isImgUrl) images.push(src);
+          else if (/^https?:\/\//i.test(src)) links.push(src);
+        }
+        if (tag === "br") {
+          texts.push("\n");
+          return;
+        }
+        const beforeLen = texts.length;
+        for (let i = 2; i < item.length; i++) walk(item[i]);
+        if ((tag === "p" || tag === "div" || tag === "li") && texts.length > beforeLen) {
+          texts.push("\n");
+        }
+        return;
       }
-      for (let i = isElementTuple ? 2 : 0; i < item.length; i++) walk(item[i]);
+      for (let i = 0; i < item.length; i++) walk(item[i]);
       return;
     }
     if (item && typeof item === "object") {
       if (item.type === "path" && typeof item.value === "string") {
         links.push(item.value);
+      }
+      if (item.type === "image" || item.dataType === "image") {
+        const src = item.src || item.url || item.imageUrl || item.imgUrl;
+        if (typeof src === "string" && src) images.push(src);
+        return;
       }
       for (const val of Object.values(item)) walk(val);
     }
@@ -4186,9 +5568,36 @@ function extractDingTalkAslText(node) {
   };
 }
 
+function extractDingTalkTextImageUrls(rawText) {
+  const s = String(rawText || "").trim();
+  if (!s) return [];
+  const found = [];
+  const pushImg = (cand) => {
+    const norm = normalizeDingTalkImageUrl(cand);
+    if (norm && !found.includes(norm)) found.push(norm);
+  };
+  // =IMAGE("...") 公式
+  const eqMatch = s.match(/^=\s*IMAGE\s*\(\s*["']([^"']+)["']/i);
+  if (eqMatch) pushImg(eqMatch[1]);
+  // 显式图片直链或钉钉资源路径
+  const urls = s.match(/(?:https?:)?\/\/[^\s"'<>\\]+|\/core\/api\/resources\/img\/[^\s"'<>\\]+/gi) || [];
+  for (const u of urls) {
+    const clean = u.replace(/["'<>)\];,]+$/, "");
+    if (
+      clean.includes("/core/api/resources/img/") ||
+      clean.includes("docimg") ||
+      /\.(?:png|jpe?g|webp|gif|bmp)(?:\?[^\s"'<>\\]*)?$/i.test(clean)
+    ) {
+      pushImg(clean);
+    }
+  }
+  return found;
+}
+
 function extractDingTalkCellPayload(cell) {
   if (!cell || typeof cell !== "object") {
-    return { text: String(cell || "").trim(), link: "", images: [] };
+    const text = String(cell || "").trim();
+    return { text, link: "", images: extractDingTalkTextImageUrls(text) };
   }
   const value = cell.value;
   const linkObj = cell.link;
@@ -4208,11 +5617,13 @@ function extractDingTalkCellPayload(cell) {
 
   if (typeof value === "string") {
     const trimmed = value.trim();
+    const textImgs = extractDingTalkTextImageUrls(trimmed).concat(extractDingTalkTextImageUrls(linkValue));
+    const dedupImgs = Array.from(new Set(textImgs));
     if (trimmed.startsWith("=")) {
       const calc = pickCalculatedDisplay(cell);
-      if (calc) return { text: calc, link: linkValue, images: [] };
+      if (calc) return { text: calc, link: linkValue, images: dedupImgs };
     }
-    return { text: trimmed, link: linkValue, images: [] };
+    return { text: trimmed, link: linkValue, images: dedupImgs };
   }
   if (typeof value === "number" || typeof value === "boolean") {
     return { text: String(value), link: linkValue, images: [] };
@@ -4220,7 +5631,12 @@ function extractDingTalkCellPayload(cell) {
   if (value && typeof value === "object") {
     if (value.type === "asl") {
       const { text, links, images } = extractDingTalkAslText(value.data);
-      const normImgs = images.map(normalizeDingTalkImageUrl).filter(Boolean);
+      const normImgs = Array.from(new Set([
+        ...images.map(normalizeDingTalkImageUrl),
+        ...extractDingTalkTextImageUrls(text),
+        ...links.flatMap((u) => extractDingTalkTextImageUrls(u)),
+        ...extractDingTalkTextImageUrls(linkValue),
+      ].filter(Boolean)));
       return {
         text,
         link: linkValue || (links[0] || ""),
@@ -4228,20 +5644,27 @@ function extractDingTalkCellPayload(cell) {
       };
     }
     if (value.type === "image") {
-      const imgUrl = normalizeDingTalkImageUrl(value.url || value.src || "");
+      const imgUrl = normalizeDingTalkImageUrl(value.url || value.src || value.imageUrl || "");
       return {
         text: "",
         link: linkValue,
         images: imgUrl ? [imgUrl] : [],
       };
     }
-    const calc = pickCalculatedDisplay(value) || pickCalculatedDisplay(cell);
-    if (calc) return { text: calc, link: linkValue, images: [] };
-    if (typeof value.value === "string") {
-      return { text: value.value.trim(), link: linkValue, images: [] };
+    const objImgs = [];
+    for (const cand of [value.url, value.src, value.imageUrl, cell.url, cell.src, ...(Array.isArray(value.images) ? value.images : []), ...(Array.isArray(cell.images) ? cell.images : [])]) {
+      const u = typeof cand === "string" ? cand : (cand && typeof cand === "object" ? (cand.url || cand.src || "") : "");
+      const norm = normalizeDingTalkImageUrl(u);
+      if (norm && !objImgs.includes(norm)) objImgs.push(norm);
     }
+    const calc = pickCalculatedDisplay(value) || pickCalculatedDisplay(cell);
+    if (calc) return { text: calc, link: linkValue, images: objImgs };
+    if (typeof value.value === "string") {
+      return { text: value.value.trim(), link: linkValue, images: objImgs };
+    }
+    if (objImgs.length) return { text: "", link: linkValue, images: objImgs };
   }
-  return { text: String(value || "").trim(), link: linkValue, images: [] };
+  return { text: String(value || "").trim(), link: linkValue, images: extractDingTalkTextImageUrls(linkValue) };
 }
 
 function parseDingTalkDocumentPayload(payload, options = {}) {
@@ -4347,7 +5770,7 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
     for (let c = 0; c < maxW; c++) {
       if (takenSet.has(c)) continue;
       const hn = normalizeDingTalkHeader(headers[c] || "");
-      if (skipNames.has(hn)) continue;
+      if (skipNames.has(hn) || ["素材", "配图", "物料", "图片", "参考", "账号主页", "账号链接"].some((w) => hn.includes(w))) continue;
       let hits = 0;
       for (const row of sampleRows) {
         const v = String(row[c] || "").trim().toLowerCase();
@@ -4430,17 +5853,63 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
     const { matrix, imageMap, rowNumbers } = buildMatrix(rawRows);
     if (!matrix.length) return null;
 
+    // 收集钉钉表格浮动图片层 (workbook.modules.float / sheetContent.float)
+    const floatImagesByRow = new Map();
+    const floatSources = [
+      workbook?.modules?.float,
+      sheetContent?.modules?.float,
+      sheetContent?.float,
+    ];
+    for (const floatMap of floatSources) {
+      if (!floatMap || typeof floatMap !== "object") continue;
+      for (const entry of Object.values(floatMap)) {
+        if (!entry || typeof entry !== "object") continue;
+        const range = Array.isArray(entry.range) ? entry.range : null;
+        if (!range || String(range[0] || "") !== sheetId) continue;
+        const row0 = Number(range[1]);
+        if (!Number.isInteger(row0) || row0 < 0) continue;
+        const rowNum = row0 + 1;
+        const payloadObj = entry.payload && typeof entry.payload === "object" ? entry.payload : entry;
+        const rawImgs = [];
+        if (payloadObj.type === "asl" && payloadObj.data) {
+          rawImgs.push(...extractDingTalkAslText(payloadObj.data).images);
+        } else {
+          for (const cand of [payloadObj.src, payloadObj.url, payloadObj.imageUrl, payloadObj.imgUrl]) {
+            if (typeof cand === "string" && cand.trim()) rawImgs.push(cand);
+          }
+        }
+        for (const rawImg of rawImgs) {
+          const norm = normalizeDingTalkImageUrl(rawImg);
+          if (!norm) continue;
+          const list = floatImagesByRow.get(rowNum) || [];
+          if (!list.includes(norm)) list.push(norm);
+          floatImagesByRow.set(rowNum, list);
+        }
+      }
+    }
+
     const headerIdx = findHeaderRow(matrix);
     const headers = matrix[headerIdx] || [];
     const accountCol = scoreDingTalkAccountCol(headers);
     const contentCol = scoreDingTalkContentCol(headers);
-    let linkCol = scoreDingTalkLinkCol(headers);
-    let linkColSource = linkCol !== -1 ? "表头匹配" : "";
+    const forceLinkCol = Boolean(options?.forceLinkCol);
+    const explicitLinkColIdx = /^[A-Z]+$/.test(explicitLinkCol)
+      ? Array.from(explicitLinkCol).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1
+      : -1;
+    let linkCol = -1;
+    let linkColSource = "";
+    if (forceLinkCol && explicitLinkColIdx >= 0 && explicitLinkColIdx !== accountCol && explicitLinkColIdx !== contentCol) {
+      linkCol = explicitLinkColIdx;
+      linkColSource = "手动指定列";
+    } else {
+      linkCol = scoreDingTalkLinkCol(headers);
+      linkColSource = linkCol !== -1 ? "表头匹配" : "";
+    }
     const timeCol = matchColumn(headers, ["time", "时间", "日期", "发布时间", "排期"]);
     const materialCol = matchColumn(headers, ["素材", "物料", "图片", "配图", "image", "photo", "media"]);
     const teamCol = teamFilter ? matchColumn(headers, ["团队"]) : -1;
 
-    if (linkCol === -1 && accountCol === 2 && contentCol === 4 && headers.length >= 7) {
+    if (linkCol === -1 && accountCol === 2 && contentCol === 4 && headers.length >= 7 && timeCol !== 6 && materialCol !== 6) {
       linkCol = 6;
       linkColSource = "位置推断";
     }
@@ -4449,8 +5918,8 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
       linkCol = inferLinkColumn(matrix, headerIdx, headers, taken);
       if (linkCol !== -1) linkColSource = "已有链接推断";
     }
-    if (linkCol === -1 && /^[A-Z]+$/.test(explicitLinkCol)) {
-      linkCol = Array.from(explicitLinkCol).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+    if (linkCol === -1 && explicitLinkColIdx >= 0) {
+      linkCol = explicitLinkColIdx;
       linkColSource = "手动指定列";
     }
     if (accountCol === -1 || contentCol === -1 || linkCol === -1) return null;
@@ -4468,7 +5937,7 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
           (refRow1, refCol0) => rowMapByNum.get(refRow1)?.[refCol0] ?? "",
           new Set([`${rowNum1}:${timeCol}`])
         );
-        if (Number.isFinite(serial)) return normalizeDingTalkTime(serial);
+        if (Number.isFinite(serial)) return normalizeDingTalkTime(serial, true);
       }
       return normalizeDingTalkTime(s);
     };
@@ -4510,20 +5979,28 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
       const maxColScan = Math.max(row.length, headers.length, 20);
       for (let c = 0; c < maxColScan; c++) {
         if (c === accountCol || c === contentCol || c === linkCol || c === timeCol || c === materialCol) continue;
+        if (materialCol !== -1 && linkCol !== -1 && c > linkCol) continue;
+        const colHeaderText = String(headers[c] || "").trim();
+        if (colHeaderText && /备注|说明|注意|要求|规则|提示|参考|网盘|素材包/i.test(colHeaderText)) continue;
         for (const img of imageMap.get(`${rowNum}:${c + 1}`) || []) {
           if (!rowImages.includes(img)) rowImages.push(img);
         }
       }
+      for (const fImg of floatImagesByRow.get(rowNum) || []) {
+        if (!rowImages.includes(fImg)) rowImages.push(fImg);
+      }
 
       if (contentVal) totalDataRows++;
 
-      // 兼容纯配图续行（同账号紧邻下一行无正文/时间/链接但有配图）合并到上一条任务
+      // 兼容纯配图续行（同账号紧邻下一行无正文/时间/链接但有配图，支持连续多行续行）合并到上一条任务
       if (!contentVal && !linkVal && !rawTimeVal && rowImages.length > 0 && tasks.length > 0) {
         const prev = tasks[tasks.length - 1];
-        if (prev.row + 1 === rowNum && prev.account === currentAccount) {
+        const prevLastRow = prev._lastMergedRow || prev.row;
+        if (prevLastRow + 1 === rowNum && prev.account === currentAccount) {
           for (const img of rowImages) {
             if (!prev.imgUrls.includes(img)) prev.imgUrls.push(img);
           }
+          prev._lastMergedRow = rowNum;
           continue;
         }
       }
@@ -4552,6 +6029,17 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
         imgUrls: rowImages,
         materialCol: materialCol !== -1 ? colNumToLetters(materialCol + 1) : "",
         provider: "DingTalk",
+        writeSnapshot: {
+          sheetId,
+          row: rowNum,
+          contentCol,
+          accountCol,
+          linkCol,
+          headerRow: rowNumbers[headerIdx] || (headerIdx + 1),
+          content: contentVal,
+          account: currentAccount,
+          link: "",
+        },
       });
       if (tasks.length >= maxRows) break;
     }
@@ -4656,10 +6144,32 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
   };
 }
 
+function normalizeDingTalkCellText(raw) {
+  let s = String(raw || "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+  // 钉钉表格 Ctrl+C 复制含换行的单元格时可能带 RFC-4180 外层双引号包裹
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"') && s.includes("\n")) {
+    s = s.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  return s;
+}
+
 function dingTalkCellWriteMatches(actual, expected) {
-  const left = String(actual || "").replace(/ /g, " ").trim();
-  const right = String(expected || "").replace(/ /g, " ").trim();
+  const left = normalizeDingTalkCellText(actual);
+  const right = normalizeDingTalkCellText(expected);
   return Boolean(right) && left === right;
+}
+
+function isDingTalkIncrementalUrlSubset(actual, expected) {
+  const left = normalizeDingTalkCellText(actual);
+  const right = normalizeDingTalkCellText(expected);
+  if (!left || !right || left === right) return false;
+  const leftLines = left.split("\n").map((s) => s.trim()).filter(Boolean);
+  const rightLines = right.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (leftLines.length === 0 || rightLines.length <= leftLines.length) return false;
+  const urlRe = /^https?:\/\/\S+$/i;
+  if (!leftLines.every((u) => urlRe.test(u))) return false;
+  const rightSet = new Set(rightLines);
+  return leftLines.every((u) => rightSet.has(u));
 }
 
 function shouldCommitDingTalkNameBox(inp, targetAddr) {
@@ -4716,7 +6226,6 @@ async function fetchDingTalkDocumentPayloadInTab(tabId, timeoutMs = 15000, optio
     }
     const allowFallback = attempt >= 3;
     let timerId = null;
-    const injectStart = Date.now();
     const execPromise = chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       world: "MAIN",
@@ -4813,15 +6322,19 @@ async function fetchDingTalkDocumentPayloadInTab(tabId, timeoutMs = 15000, optio
       },
       args: [apiUrl, body, allowFallback],
     });
+    const monotonicNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    const injectStart = monotonicNow();
+    if (timeoutMs > 0) execPromise.catch(() => {});
     const frameResults = await (timeoutMs > 0
       ? Promise.race([
           execPromise,
           new Promise((_, reject) => {
+            let syncGuard = true;
             timerId = setTimeout(() => {
-              if (timeoutMs <= 1000 || Date.now() - injectStart >= timeoutMs - 50) {
-                reject(new Error(`钉钉文档接口拉取超时 (${Math.round(timeoutMs / 1000)}秒)`));
-              }
+              if (syncGuard) return;
+              reject(new Error(`钉钉文档接口拉取超时 (${Math.round(timeoutMs / 1000)}秒)`));
             }, timeoutMs);
+            syncGuard = false;
           }),
         ])
       : execPromise
@@ -4885,6 +6398,7 @@ async function sendCdpCtrlA(tabId) {
     code: "KeyA",
     windowsVirtualKeyCode: 65,
     nativeVirtualKeyCode: 65,
+    commands: ["selectAll"],
   });
   await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
     type: "keyUp",
@@ -5023,11 +6537,13 @@ async function readDingTalkCopyCapture(tabId, options = {}) {
   return (frameResults || []).map((r) => r?.result).find((v) => typeof v === "string" && v.trim()) || "";
 }
 
-async function ensureDingTalkNameBoxInput(tabId, targetAddr) {
+async function ensureDingTalkNameBoxInput(tabId, targetAddr, options = {}) {
+  const selectAll = Boolean(options?.selectAll);
+  const clearFirst = Boolean(options?.clear);
   const frameResults = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     world: "MAIN",
-    func: async (addr) => {
+    func: async (addr, shouldSelectAll, shouldClear) => {
       const href = String(window.location.href || "");
       if (!href.includes("/spreadsheetv2/") && !href.includes("/sheet")) return null;
       let inp = document.querySelector('input[data-testid="SelectionEditContainer"]');
@@ -5045,16 +6561,27 @@ async function ensureDingTalkNameBoxInput(tabId, targetAddr) {
         return { foundInp: false, activeTag, val: "", focused: false };
       }
       inp.focus();
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      if (shouldClear && inp.value) {
+        if (setter) setter.call(inp, "");
+        else inp.value = "";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
       if (addr && (inp.value || "").trim().toUpperCase() !== addr) {
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(inp, addr);
         else inp.value = addr;
         inp.dispatchEvent(new Event("input", { bubbles: true }));
         inp.dispatchEvent(new Event("change", { bubbles: true }));
       }
+      if (shouldSelectAll && inp.value) {
+        try {
+          if (typeof inp.select === "function") inp.select();
+          if (typeof inp.setSelectionRange === "function") inp.setSelectionRange(0, inp.value.length);
+        } catch (_) {}
+      }
       return { foundInp: true, activeTag, val: String(inp.value || "").trim(), focused: document.activeElement === inp };
     },
-    args: [targetAddr || ""],
+    args: [targetAddr || "", selectAll, clearFirst],
   }).catch(() => []);
   return (frameResults || []).map((r) => r?.result).find(Boolean) || { foundInp: false, activeTag: "no-frame", val: "" };
 }
@@ -5160,7 +6687,7 @@ async function getDingTalkNameBoxCoords(tabId) {
     func: () => {
       const href = String(window.location.href || "");
       const isTop = window.self === window.top;
-      if (isTop) {
+      if (isTop && !href.includes("/spreadsheetv2/") && !href.includes("/sheet")) {
         const iframes = Array.from(document.querySelectorAll("iframe"));
         const sheetIframe = iframes.find((f) => String(f.src || f.getAttribute("src") || "").includes("/spreadsheetv2/"));
         if (sheetIframe) {
@@ -5298,31 +6825,46 @@ function validateDingTalkWriteSnapshot(payload, targetSheetId, coords, snapshot,
     const workbook = typeof raw === "string" ? JSON.parse(raw) : structuredClone(raw);
     const meta = (workbook?.sheetsMeta || []).filter((m) => String(m?.id || "") === targetSheetId);
     const title = String(activeSheetTitle).trim();
-    if (meta.length !== 1 || !meta[0].title || String(meta[0].title).trim() !== title ||
-        workbook.sheetsMeta.filter((m) => String(m?.title || "").trim() === title).length !== 1) throw new Error("无法确认当前子表与目标子表一致");
+    const metaTitle = String(meta[0]?.title || meta[0]?.name || "").trim();
+    if (meta.length !== 1 || !metaTitle || metaTitle !== title ||
+        workbook.sheetsMeta.filter((m) => String(m?.title || m?.name || "").trim() === title).length !== 1) throw new Error("无法确认当前子表与目标子表一致");
     const rows = workbook?.content?.[targetSheetId]?.rows;
     if (!Array.isArray(rows)) throw new Error("无法读取目标子表");
     const matches = rows.filter((r) => Array.isArray(r) && Number(r[0]) + 1 === coords.rowNum);
     if (matches.length !== 1 || !Array.isArray(matches[0][2])) throw new Error("无法确认目标行");
     const cells = matches[0][2].filter((c) => Array.isArray(c) && Number(c[0]) + 1 === coords.colNum);
     if (cells.length > 1) throw new Error("目标单元格不唯一");
-    if (cells.length && (!cells[0][1] || typeof cells[0][1] !== "object" || cells[0][1].formula != null || cells[0][1].value === undefined)) throw new Error("目标单元格内容无法验证");
+    if (cells.length && (!cells[0][1] || typeof cells[0][1] !== "object" || cells[0][1].formula != null)) throw new Error("目标单元格内容无法验证");
     let existingValue = "";
+    let isIncrementalSubset = false;
     if (cells.length) {
       const value = cells[0][1].value;
-      if (value !== null && typeof value !== "string" && typeof value !== "number" && !(typeof value === "object" && value.type === "asl" && Array.isArray(value.data))) throw new Error("目标单元格内容无法验证");
+      const isEmptyStyledCell = value === undefined;
+      if (!isEmptyStyledCell && value !== null && typeof value !== "string" && typeof value !== "number" && !(typeof value === "object" && value.type === "asl" && Array.isArray(value.data))) throw new Error("目标单元格内容无法验证");
       const parsed = extractDingTalkCellPayload(cells[0][1]);
-      if (parsed.link && !dingTalkCellWriteMatches(parsed.link, linkValue)) throw new Error("目标单元格已有不同链接，禁止覆盖");
+      if (parsed.link && !dingTalkCellWriteMatches(parsed.link, linkValue) && !isDingTalkIncrementalUrlSubset(parsed.link, linkValue)) throw new Error("目标单元格已有不同链接，禁止覆盖");
       const actual = String(parsed.text || parsed.link || "").trim();
-      if (parsed.images?.length || (!actual && typeof value === "object")) throw new Error("目标单元格内容无法验证");
-      if (actual && !dingTalkCellWriteMatches(actual, linkValue)) throw new Error("目标单元格已有不同内容，禁止覆盖");
+      const isEmptyAsl = Boolean(value && typeof value === "object" && value.type === "asl" && !actual && !parsed.link && (!parsed.images || parsed.images.length === 0));
+      if (parsed.images?.length || (!actual && !isEmptyStyledCell && !isEmptyAsl && value !== null && typeof value === "object")) throw new Error("目标单元格内容无法验证");
+      if (actual && !dingTalkCellWriteMatches(actual, linkValue)) {
+        if (isDingTalkIncrementalUrlSubset(actual, linkValue)) {
+          isIncrementalSubset = true;
+        } else {
+          throw new Error("目标单元格已有不同内容，禁止覆盖");
+        }
+      }
       existingValue = actual;
       if (actual) matches[0][2] = matches[0][2].filter((c) => c !== cells[0]);
     }
-    const parsed = parseDingTalkDocumentPayload({ data: { documentContent: { checkpoint: { content: JSON.stringify(workbook) } } } }, { targetSheetId, linkColLetter: coords.normAddr.replace(/\d+$/, ""), maxRows: Number.MAX_SAFE_INTEGER });
+    const parsed = parseDingTalkDocumentPayload({ data: { documentContent: { checkpoint: { content: JSON.stringify(workbook) } } } }, { targetSheetId, linkColLetter: coords.normAddr.replace(/\d+$/, ""), forceLinkCol: true, teamFilter: "", maxRows: Number.MAX_SAFE_INTEGER });
     const task = parsed.ok && parsed.tasks.find((t) => t.targetCell === coords.normAddr);
     if (!task || task.account !== String(snapshot.account).trim() || task.content !== String(snapshot.content).trim()) throw new Error("目标行账号或正文与任务快照不一致");
-    return existingValue ? { ok: true, idempotent: true, value: existingValue } : { ok: true };
+    if (existingValue) {
+      return isIncrementalSubset
+        ? { ok: true, incremental: true, value: existingValue }
+        : { ok: true, idempotent: true, value: existingValue };
+    }
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: `钉钉写前校验失败：${err?.message || String(err)}` };
   }
@@ -5371,7 +6913,292 @@ async function ensureDingTalkActiveSheet(tabId, targetSheetId, payload, currentT
   return false;
 }
 
+const dingTalkTabWriteQueues = new Map();
+function releaseStuckDingTalkWriteTab(tabId) {
+  const key = String(tabId || "default");
+  dingTalkTabWriteQueues.delete(key);
+  if (globalThis.__dingTalkDebuggerOwners && typeof globalThis.__dingTalkDebuggerOwners.delete === "function") {
+    globalThis.__dingTalkDebuggerOwners.delete(tabId);
+  }
+  if (typeof chrome !== "undefined" && chrome?.debugger?.detach && tabId) {
+    chrome.debugger.detach({ tabId }).catch(() => {});
+  }
+  for (const [docKey, managedId] of managedBackgroundDocTabs.entries()) {
+    if (managedId === tabId || resolveLiveTabId(managedId) === tabId) {
+      managedBackgroundDocTabs.delete(docKey);
+    }
+  }
+}
+function withDingTalkTabWriteLock(tabId, operation) {
+  const key = String(tabId || "default");
+  const prev = dingTalkTabWriteQueues.get(key) || Promise.resolve();
+  const run = prev.then(operation, operation);
+  const cleanup = run.then(() => undefined, () => undefined);
+  dingTalkTabWriteQueues.set(key, cleanup);
+  cleanup.finally(() => {
+    if (dingTalkTabWriteQueues.get(key) === cleanup) dingTalkTabWriteQueues.delete(key);
+  });
+  return run;
+}
+
+// 当用户已打开腾讯文档时，改用插件专属后台托管页写入，让云端通过 WebSocket 实时推送到用户页面，无需手动刷新即可看到写回链接
+const inFlightBackgroundTencentTabs = new Map();
+const BG_TENCENT_TAB_CLEANUP_ALARM = "bgTencentTabCleanup";
+const BG_TENCENT_TAB_STORAGE_KEY = "__bgTencentWriteTabs__";
+const BG_TENCENT_TAB_IDLE_MS = 120000;
+let bgTencentStorageQueue = Promise.resolve();
+
+function withBgTencentStorageLock(operation) {
+  const run = bgTencentStorageQueue.then(operation, operation);
+  bgTencentStorageQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function scheduleBackgroundTencentTabCleanup(key, tabId, delayMs = BG_TENCENT_TAB_IDLE_MS) {
+  const safeDelay = Math.max(1000, Number(delayMs) || BG_TENCENT_TAB_IDLE_MS);
+  const expireAt = Date.now() + safeDelay;
+  await withBgTencentStorageLock(async () => {
+    const stored = await chrome.storage.local.get([BG_TENCENT_TAB_STORAGE_KEY]).catch(() => ({}));
+    const map = stored?.[BG_TENCENT_TAB_STORAGE_KEY] && typeof stored[BG_TENCENT_TAB_STORAGE_KEY] === "object"
+      ? { ...stored[BG_TENCENT_TAB_STORAGE_KEY] }
+      : {};
+    map[key] = { tabId, expireAt };
+    await chrome.storage.local.set({ [BG_TENCENT_TAB_STORAGE_KEY]: map }).catch(() => {});
+    const earliest = Object.values(map)
+      .map((item) => Number(item?.expireAt || 0))
+      .filter((ts) => ts > 0)
+      .sort((a, b) => a - b)[0];
+    if (earliest && typeof chrome?.alarms?.create === "function") {
+      await Promise.resolve(chrome.alarms.create(BG_TENCENT_TAB_CLEANUP_ALARM, { when: Math.max(Date.now() + 1000, earliest) })).catch(() => {});
+    }
+  });
+}
+
+async function cleanupExpiredBackgroundTencentTabs(now = Date.now()) {
+  return withBgTencentStorageLock(async () => {
+    const stored = await chrome.storage.local.get([BG_TENCENT_TAB_STORAGE_KEY]).catch(() => ({}));
+    const map = stored?.[BG_TENCENT_TAB_STORAGE_KEY] && typeof stored[BG_TENCENT_TAB_STORAGE_KEY] === "object"
+      ? { ...stored[BG_TENCENT_TAB_STORAGE_KEY] }
+      : {};
+    const keys = Object.keys(map);
+    if (keys.length === 0) return { closed: 0, remaining: 0 };
+
+    let closed = 0;
+    let changed = false;
+    let nextEarliest = Infinity;
+
+    for (const key of keys) {
+      const entry = map[key];
+      const tabId = Number(entry?.tabId);
+      const expireAt = Number(entry?.expireAt || 0);
+      if (!tabId || !expireAt) {
+        delete map[key];
+        changed = true;
+        continue;
+      }
+      if (expireAt > now) {
+        if (expireAt < nextEarliest) nextEarliest = expireAt;
+        continue;
+      }
+
+      const liveId = resolveLiveTabId(tabId);
+      const tab = await chrome?.tabs?.get?.(liveId)?.catch?.(() => null);
+      if (managedBackgroundDocTabs.get(key) === tabId || managedBackgroundDocTabs.get(key) === liveId) {
+        managedBackgroundDocTabs.delete(key);
+      }
+      ephemeralDocTabIds.delete(tabId);
+      ephemeralDocTabIds.delete(liveId);
+      delete map[key];
+      changed = true;
+
+      // 仅关闭仍处于非激活状态的文档后台托管页；若用户已主动切过去查看或已跳离，不强关
+      const expectedDomainRe = key.startsWith("dingtalk:") ? /dingtalk\.com/i : /docs\.qq\.com/i;
+      if (tab?.id && !tab.active && expectedDomainRe.test(String(tab.url || ""))) {
+        await chrome?.tabs?.remove?.(liveId)?.catch?.(() => {});
+        closed += 1;
+      }
+    }
+
+    if (changed) {
+      if (Object.keys(map).length === 0) {
+        await chrome.storage.local.remove?.([BG_TENCENT_TAB_STORAGE_KEY])?.catch?.(() => {});
+      } else {
+        await chrome.storage.local.set({ [BG_TENCENT_TAB_STORAGE_KEY]: map }).catch(() => {});
+      }
+    }
+    if (Number.isFinite(nextEarliest) && typeof chrome?.alarms?.create === "function") {
+      await Promise.resolve(chrome.alarms.create(BG_TENCENT_TAB_CLEANUP_ALARM, { when: Math.max(now + 1000, nextEarliest) })).catch(() => {});
+    }
+    return { closed, remaining: Object.keys(map).length };
+  });
+}
+
+async function getOrCreateBackgroundTencentWriteTab(docUrl, existingTab) {
+  if (!existingTab?.id || ephemeralDocTabIds.has(existingTab.id) || !docUrl || !docUrl.startsWith("http") || typeof chrome?.tabs?.create !== "function") {
+    return existingTab;
+  }
+  const liveUserTab = await chrome.tabs.get(existingTab.id).catch(() => null);
+  if (!liveUserTab?.id || liveUserTab.discarded || liveUserTab.status === "unloaded" || isDocLoginRedirectUrl(liveUserTab.url) || !/docs\.qq\.com/i.test(String(liveUserTab.url || ""))) {
+    return existingTab;
+  }
+  const key = `tencent:${docUrl.split("#")[0]}`;
+  if (inFlightBackgroundTencentTabs.has(key)) {
+    return inFlightBackgroundTencentTabs.get(key);
+  }
+  const createOrReuse = (async () => {
+    let prevId = managedBackgroundDocTabs.get(key);
+    if (!prevId) {
+      const stored = await chrome.storage.local.get([BG_TENCENT_TAB_STORAGE_KEY]).catch(() => ({}));
+      const persistedId = Number(stored?.[BG_TENCENT_TAB_STORAGE_KEY]?.[key]?.tabId || 0);
+      if (persistedId) prevId = persistedId;
+    }
+    if (prevId) {
+      const liveId = resolveLiveTabId(prevId);
+      const prevTab = await chrome.tabs.get(liveId).catch(() => null);
+      if (prevTab?.id && prevTab.id !== existingTab.id && !prevTab.active && !prevTab.discarded && prevTab.status !== "unloaded" && !isDocLoginRedirectUrl(prevTab.url) && /docs\.qq\.com/i.test(String(prevTab.url || ""))) {
+        managedBackgroundDocTabs.set(key, prevTab.id);
+        ephemeralDocTabIds.add(prevTab.id);
+        await scheduleBackgroundTencentTabCleanup(key, prevTab.id);
+        return prevTab;
+      }
+      managedBackgroundDocTabs.delete(key);
+      ephemeralDocTabIds.delete(prevId);
+      ephemeralDocTabIds.delete(liveId);
+    }
+    const created = await chrome.tabs.create({ url: docUrl, active: false }).catch(() => null);
+    if (!created?.id) return existingTab;
+    ephemeralDocTabIds.add(created.id);
+    managedBackgroundDocTabs.set(key, created.id);
+    if (chrome?.tabs?.update) {
+      await chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
+    }
+    const loaded = await waitForTabLoaded(created.id, 15000, true).catch(() => created);
+    const finalId = loaded?.id ? resolveLiveTabId(loaded.id) : created.id;
+    managedBackgroundDocTabs.set(key, finalId);
+    ephemeralDocTabIds.add(finalId);
+    await scheduleBackgroundTencentTabCleanup(key, finalId);
+    await new Promise((r) => setTimeout(r, 500));
+    return { ...(loaded || created), id: finalId };
+  })();
+  inFlightBackgroundTencentTabs.set(key, createOrReuse);
+  try {
+    return await createOrReuse;
+  } finally {
+    if (inFlightBackgroundTencentTabs.get(key) === createOrReuse) {
+      inFlightBackgroundTencentTabs.delete(key);
+    }
+  }
+}
+
+// 静默发博后台托管页 5 分钟空闲自动回收（闹钟持久化，防 SW 休眠漏清）
+const SILENT_WEIBO_TAB_CLEANUP_ALARM = "silentWeiboTabCleanup";
+const SILENT_WEIBO_TAB_EXPIRE_KEY = "__silentWeiboTabExpireAt__";
+const SILENT_WEIBO_TAB_IDLE_MS = 5 * 60 * 1000;
+
+async function scheduleIdleSilentWeiboTabCleanup(tabId, delayMs = SILENT_WEIBO_TAB_IDLE_MS) {
+  if (!tabId) return;
+  const safeDelay = Math.max(1000, Number(delayMs) || SILENT_WEIBO_TAB_IDLE_MS);
+  const expireAt = Date.now() + safeDelay;
+  await chrome.storage.local.set({ [SILENT_WEIBO_TAB_EXPIRE_KEY]: { tabId, expireAt } }).catch(() => {});
+  if (typeof chrome?.alarms?.create === "function") {
+    await Promise.resolve(chrome.alarms.create(SILENT_WEIBO_TAB_CLEANUP_ALARM, { when: expireAt })).catch(() => {});
+  }
+}
+
+async function cleanupIdleSilentWeiboTab(now = Date.now()) {
+  if (state.isRunning || pipelineReservation || activeJob) {
+    if (managedSilentWeiboTabId) {
+      await scheduleIdleSilentWeiboTabCleanup(managedSilentWeiboTabId, SILENT_WEIBO_TAB_IDLE_MS);
+    }
+    return { closed: false, reason: "pipeline_busy" };
+  }
+  const stored = await chrome.storage.local.get([SILENT_WEIBO_TAB_EXPIRE_KEY, "__managedSilentWeiboTabId__"]).catch(() => ({}));
+  const info = stored?.[SILENT_WEIBO_TAB_EXPIRE_KEY];
+  const targetId = Number(info?.tabId || managedSilentWeiboTabId || stored?.__managedSilentWeiboTabId__ || 0);
+  const expireAt = Number(info?.expireAt || 0);
+  if (!targetId || !expireAt) {
+    await chrome.storage.local.remove?.([SILENT_WEIBO_TAB_EXPIRE_KEY])?.catch?.(() => {});
+    return { closed: false, reason: "none" };
+  }
+  if (expireAt > now) {
+    if (typeof chrome?.alarms?.create === "function") {
+      await Promise.resolve(chrome.alarms.create(SILENT_WEIBO_TAB_CLEANUP_ALARM, { when: Math.max(now + 1000, expireAt) })).catch(() => {});
+    }
+    return { closed: false, reason: "not_expired" };
+  }
+  const liveId = resolveLiveTabId(targetId);
+  const tab = await chrome?.tabs?.get?.(liveId)?.catch?.(() => null);
+  clearManagedWeiboTabRef(targetId);
+  clearManagedWeiboTabRef(liveId);
+  await chrome.storage.local.remove?.([SILENT_WEIBO_TAB_EXPIRE_KEY])?.catch?.(() => {});
+  if (tab?.id && !tab.active && /weibo\.com/i.test(String(tab.url || ""))) {
+    await chrome?.tabs?.remove?.(liveId)?.catch?.(() => {});
+    return { closed: true, tabId: liveId };
+  }
+  return { closed: false, reason: tab?.active ? "user_active" : "gone" };
+}
+
+// 当用户正在前台浏览/编辑钉钉文档时，改用插件专属后台托管页执行 CDP 写回，避免抢光标/打断用户，依靠钉钉云端实时同步回显到前台
+const inFlightBackgroundDingTalkTabs = new Map();
+async function getOrCreateBackgroundDingTalkWriteTab(docUrl, existingTab) {
+  if (!existingTab?.active || !docUrl || !docUrl.startsWith("http") || typeof chrome?.tabs?.create !== "function") {
+    return existingTab;
+  }
+  const key = docUrl.split("#")[0];
+  const cleanupKey = `dingtalk:${key}`;
+  if (inFlightBackgroundDingTalkTabs.has(key)) {
+    return inFlightBackgroundDingTalkTabs.get(key);
+  }
+  const createOrReuse = (async () => {
+    let prevId = managedBackgroundDocTabs.get(key);
+    if (!prevId) {
+      const stored = await chrome.storage.local.get([BG_TENCENT_TAB_STORAGE_KEY]).catch(() => ({}));
+      const persistedId = Number(stored?.[BG_TENCENT_TAB_STORAGE_KEY]?.[cleanupKey]?.tabId || 0);
+      if (persistedId) prevId = persistedId;
+    }
+    if (prevId) {
+      const liveId = resolveLiveTabId(prevId);
+      const prevTab = await chrome.tabs.get(liveId).catch(() => null);
+      if (prevTab?.id && !prevTab.active && !prevTab.discarded && prevTab.status !== "unloaded" && !isDocLoginRedirectUrl(prevTab.url) && /dingtalk\.com/i.test(String(prevTab.url || ""))) {
+        managedBackgroundDocTabs.set(key, prevTab.id);
+        ephemeralDocTabIds.add(prevTab.id);
+        await scheduleBackgroundTencentTabCleanup(cleanupKey, prevTab.id);
+        return prevTab;
+      }
+      managedBackgroundDocTabs.delete(key);
+      ephemeralDocTabIds.delete(prevId);
+      ephemeralDocTabIds.delete(liveId);
+    }
+    const created = await chrome.tabs.create({ url: docUrl, active: false }).catch(() => null);
+    if (!created?.id) return existingTab;
+    ephemeralDocTabIds.add(created.id);
+    managedBackgroundDocTabs.set(key, created.id);
+    if (chrome?.tabs?.update) {
+      await chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
+    }
+    const loaded = await waitForTabLoaded(created.id, 15000, true).catch(() => created);
+    const finalId = loaded?.id ? resolveLiveTabId(loaded.id) : created.id;
+    managedBackgroundDocTabs.set(key, finalId);
+    ephemeralDocTabIds.add(finalId);
+    await scheduleBackgroundTencentTabCleanup(cleanupKey, finalId);
+    await new Promise((r) => setTimeout(r, 500));
+    return { ...(loaded || created), id: finalId };
+  })();
+  inFlightBackgroundDingTalkTabs.set(key, createOrReuse);
+  try {
+    return await createOrReuse;
+  } finally {
+    if (inFlightBackgroundDingTalkTabs.get(key) === createOrReuse) {
+      inFlightBackgroundDingTalkTabs.delete(key);
+    }
+  }
+}
+
 async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId, options = {}) {
+  return withDingTalkTabWriteLock(tabId, () => writeDingTalkCellInTabInner(tabId, cellAddr, linkValue, targetSheetId, options));
+}
+
+async function writeDingTalkCellInTabInner(tabId, cellAddr, linkValue, targetSheetId, options = {}) {
   const coords = parseCellAddrCoords(cellAddr);
   if (!coords) return { ok: false, error: "无效的钉钉单元格地址" };
   const cleanValue = String(linkValue || "").trim();
@@ -5383,8 +7210,10 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
   if (!canUseDebugger) return { ok: false, error: "钉钉写回无法验证当前子表和单元格，已阻断写入" };
   if (canUseDebugger) {
     let initialState = await inspectDingTalkSheetState(tabId);
-    if (!initialState) {
-      await new Promise((r) => setTimeout(r, 800));
+    for (let waitIdx = 0; !initialState && waitIdx < 5; waitIdx++) {
+      if (isAborted()) return { ok: false, error: "钉钉写回已超时中止" };
+      await new Promise((r) => setTimeout(r, 500));
+      if (isAborted()) return { ok: false, error: "钉钉写回已超时中止" };
       initialState = await inspectDingTalkSheetState(tabId);
     }
     if (!initialState) {
@@ -5394,6 +7223,9 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
     if (isAborted()) return { ok: false, error: "钉钉写回已超时中止" };
 
     let attached = false;
+    const attachToken = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!globalThis.__dingTalkDebuggerOwners) globalThis.__dingTalkDebuggerOwners = new Map();
+    const dbgOwners = globalThis.__dingTalkDebuggerOwners;
     try {
       try {
         await chrome.debugger.attach({ tabId }, "1.3");
@@ -5406,7 +7238,9 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
         }
       }
       attached = true;
+      dbgOwners.set(tabId, attachToken);
       await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+      await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" }).catch(() => {});
       await chrome.debugger.sendCommand({ tabId }, "Browser.grantPermissions", {
         origin: "https://alidocs.dingtalk.com",
         permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
@@ -5427,13 +7261,17 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
               await new Promise((r) => setTimeout(r, 250));
             }
           }
-          const inpBefore = await ensureDingTalkNameBoxInput(tabId, coords.normAddr);
+          const inpBefore = await ensureDingTalkNameBoxInput(tabId, "", { selectAll: true, clear: true });
           lastNavDiag = `cur=${st?.currentAddr || "none"} box=${box.found ? `${box.x},${box.y}(${box.diag})` : box.diag} inp=${inpBefore.foundInp ? "1" : "0"}(${inpBefore.val}) focused=${inpBefore.focused ? "1" : "0"} active=${inpBefore.activeTag}`;
           if (!inpBefore.foundInp || !inpBefore.focused) continue;
           await sendCdpCtrlA(tabId);
           await chrome.debugger.sendCommand({ tabId }, "Input.insertText", { text: coords.normAddr });
           await new Promise((r) => setTimeout(r, 120));
-          const inpAfter = await ensureDingTalkNameBoxInput(tabId, coords.normAddr);
+          let inpAfter = await ensureDingTalkNameBoxInput(tabId, "");
+          if (!shouldCommitDingTalkNameBox(inpAfter, coords.normAddr)) {
+            inpAfter = await ensureDingTalkNameBoxInput(tabId, coords.normAddr);
+            await new Promise((r) => setTimeout(r, 80));
+          }
           lastNavDiag = `cur=${st?.currentAddr || "none"} box=${box.found ? `${box.x},${box.y}(${box.diag})` : box.diag} inp=${inpBefore.foundInp ? "1" : "0"}->${inpAfter.foundInp ? "1" : "0"}(${inpAfter.val}) focused=${inpAfter.focused ? "1" : "0"} active=${inpAfter.activeTag}`;
           if (!shouldCommitDingTalkNameBox(inpAfter, coords.normAddr)) continue;
           await sendCdpKeyEnter(tabId);
@@ -5454,47 +7292,58 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
       const payload = await fetchDingTalkDocumentPayloadInTab(tabId, 8000, { signal: options?.signal, maxAttempts: 2 });
       let cellBeforeState = await inspectDingTalkSheetState(tabId);
       if (isAborted()) return { ok: false, error: "钉钉写回已超时中止" };
-      if (targetSheetId && cellBeforeState?.activeSheetTitle) {
-        const switched = await ensureDingTalkActiveSheet(tabId, targetSheetId, payload, cellBeforeState.activeSheetTitle);
+      const resolveActiveSheetTitle = async (beforeState) => {
+        let resolved = String(beforeState?.activeSheetTitle || "").trim();
+        if (payload) {
+          try {
+            const root = typeof payload?.text === "string" && !payload?.data?.documentContent ? JSON.parse(payload.text) : payload;
+            const raw = root?.data?.documentContent?.checkpoint?.content || root?.data?.documentContent?.deltas?.snapshot;
+            const wb = typeof raw === "string" ? JSON.parse(raw) : raw;
+            const metas = Array.isArray(wb?.sheetsMeta) ? wb.sheetsMeta : [];
+            const candidateTitles = metas.map((m) => String(m?.title || m?.name || "").trim()).filter(Boolean);
+            // 若 DOM 通用选择器抓到的是工具栏/功能区标签（不在 sheetsMeta 中），丢弃并按真实子表标题复核
+            if (resolved && candidateTitles.length > 0 && !candidateTitles.includes(resolved)) {
+              resolved = "";
+            }
+            if (!resolved) {
+              if (metas.length === 1 && String(metas[0]?.id || "") === String(targetSheetId)) {
+                resolved = String(metas[0]?.title || metas[0]?.name || "").trim();
+              } else if (metas.length > 1 && candidateTitles.length > 0 && typeof chrome?.scripting?.executeScript === "function") {
+                const titleRes = await chrome.scripting.executeScript({
+                  target: { tabId, allFrames: true },
+                  world: "MAIN",
+                  func: (titles) => {
+                    const href = String(window.location.href || "");
+                    if (!href.includes("/spreadsheetv2/") && !href.includes("/sheet")) return "";
+                    const els = Array.from(document.querySelectorAll('[aria-selected="true"], [class*="active" i], [class*="selected" i], [data-active="true"]'));
+                    for (const el of els) {
+                      const t = String(el?.innerText || el?.textContent || "").trim();
+                      if (t && titles.includes(t)) return t;
+                    }
+                    return "";
+                  },
+                  args: [candidateTitles],
+                }).catch(() => []);
+                resolved = (titleRes || []).map((r) => r?.result).find(Boolean) || "";
+              }
+            }
+          } catch (_) {}
+        }
+        return resolved;
+      };
+      let resolvedSheetTitle = await resolveActiveSheetTitle(cellBeforeState);
+      if (targetSheetId && resolvedSheetTitle) {
+        const switched = await ensureDingTalkActiveSheet(tabId, targetSheetId, payload, resolvedSheetTitle);
         if (switched) {
-          await navigateToTarget();
+          if (!(await navigateToTarget())) {
+            return { ok: false, error: `切换钉钉子表后未能定位到单元格 ${coords.normAddr}` };
+          }
           cellBeforeState = await inspectDingTalkSheetState(tabId);
+          resolvedSheetTitle = await resolveActiveSheetTitle(cellBeforeState);
         }
       }
       if (cellBeforeState?.currentAddr !== coords.normAddr) {
         return { ok: false, error: `无法确认目标单元格（当前=${cellBeforeState?.currentAddr || "无"}，目标=${coords.normAddr}），已阻断写回` };
-      }
-      let resolvedSheetTitle = String(cellBeforeState.activeSheetTitle || "").trim();
-      if (!resolvedSheetTitle && payload) {
-        try {
-          const root = typeof payload?.text === "string" && !payload?.data?.documentContent ? JSON.parse(payload.text) : payload;
-          const raw = root?.data?.documentContent?.checkpoint?.content || root?.data?.documentContent?.deltas?.snapshot;
-          const wb = typeof raw === "string" ? JSON.parse(raw) : raw;
-          const metas = Array.isArray(wb?.sheetsMeta) ? wb.sheetsMeta : [];
-          if (metas.length === 1 && String(metas[0]?.id || "") === String(targetSheetId)) {
-            resolvedSheetTitle = String(metas[0]?.title || metas[0]?.name || "").trim();
-          } else if (metas.length > 1) {
-            const candidateTitles = metas.map((m) => String(m?.title || m?.name || "").trim()).filter(Boolean);
-            if (candidateTitles.length > 0 && typeof chrome?.scripting?.executeScript === "function") {
-              const titleRes = await chrome.scripting.executeScript({
-                target: { tabId, allFrames: true },
-                world: "MAIN",
-                func: (titles) => {
-                  const href = String(window.location.href || "");
-                  if (!href.includes("/spreadsheetv2/") && !href.includes("/sheet")) return "";
-                  const els = Array.from(document.querySelectorAll('[aria-selected="true"], [class*="active" i], [class*="selected" i], [data-active="true"]'));
-                  for (const el of els) {
-                    const t = String(el?.innerText || el?.textContent || "").trim();
-                    if (t && titles.includes(t)) return t;
-                  }
-                  return "";
-                },
-                args: [candidateTitles],
-              }).catch(() => []);
-              resolvedSheetTitle = (titleRes || []).map((r) => r?.result).find(Boolean) || "";
-            }
-          }
-        } catch (_) {}
       }
       const guard = validateDingTalkWriteSnapshot(payload, targetSheetId, coords, options.snapshot, cleanValue, resolvedSheetTitle);
       if (!guard.ok) return guard;
@@ -5522,13 +7371,14 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
         await new Promise((r) => setTimeout(r, 300));
         beforeVal = String(await readDingTalkCopyCapture(tabId, { ignoreSystemClipboard: true })).trim();
       }
-      if (beforeVal && !dingTalkCellWriteMatches(beforeVal, cleanValue)) {
+      const beforeIsIncremental = Boolean(guard.incremental && beforeVal && isDingTalkIncrementalUrlSubset(beforeVal, cleanValue));
+      if (beforeVal && !dingTalkCellWriteMatches(beforeVal, cleanValue) && !beforeIsIncremental) {
         return { ok: false, error: `钉钉单元格 ${coords.normAddr} 已有不同内容（${beforeVal.slice(0, 30)}），已阻断覆盖写入` };
       }
       if (guard.idempotent && dingTalkCellWriteMatches(beforeVal, cleanValue)) {
         return { ok: true, cell: coords.normAddr, value: beforeVal, idempotent: true };
       }
-      if (guard.idempotent || beforeVal) return { ok: false, error: "钉钉单元格接口与公式栏不一致，已阻断写回" };
+      if (guard.idempotent || (beforeVal && !beforeIsIncremental)) return { ok: false, error: "钉钉单元格接口与公式栏不一致，已阻断写回" };
 
       const performCellWrite = async (preferInsertText = false) => {
         // 先确保离开名称框，避免链接拼在坐标后；仅在焦点停留在名称框或 body 时才把焦点交给画布，不抢走表格隐藏编辑框焦点
@@ -5553,6 +7403,10 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
         if (isAborted()) return false;
         let pastedReady = false;
         if (!preferInsertText) {
+          // 多行链接按 RFC-4180 加引号，防止粘贴到画布时按换行拆到下一行覆写相邻单元格
+          const clipboardPayload = cleanValue.includes("\n")
+            ? `"${cleanValue.replace(/"/g, '""')}"`
+            : cleanValue;
           const clipWriteResults = await chrome.scripting.executeScript({
             target: { tabId, allFrames: true },
             world: "MAIN",
@@ -5561,33 +7415,41 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
               if (!href.includes("/spreadsheetv2/") && !href.includes("/sheet")) return false;
               try {
                 if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-                  await navigator.clipboard.writeText(v);
-                  return true;
+                  const ok = await Promise.race([
+                    navigator.clipboard.writeText(v).then(() => true, () => false),
+                    new Promise((resolve) => setTimeout(() => resolve(false), 2500)),
+                  ]);
+                  return ok;
                 }
               } catch (_) {}
               return false;
             },
-            args: [cleanValue],
+            args: [clipboardPayload],
           }).catch(() => []);
           pastedReady = (clipWriteResults || []).some((r) => r?.result === true);
         }
+        if (isAborted()) return false;
         if (pastedReady) {
           await sendCdpCtrlV(tabId);
+        } else if (cleanValue.includes("\n")) {
+          // 含多行链接时禁止裸 Input.insertText，防止换行符跨行污染下方单元格
+          return false;
         } else {
           await chrome.debugger.sendCommand({ tabId }, "Input.insertText", { text: cleanValue });
         }
         await new Promise((r) => setTimeout(r, 350));
+        if (isAborted()) return false;
         await sendCdpKeyEnter(tabId);
         await new Promise((r) => setTimeout(r, 600));
         return true;
       };
 
       if (!(await performCellWrite(false))) {
-        return { ok: false, error: "钉钉写回已超时中止" };
+        return { ok: false, error: isAborted() ? "钉钉写回已超时中止" : "钉钉多行链接剪贴板写入失败，请重试或手动补写" };
       }
 
-      // 回读验证。公式栏和接口快照都会比真正落盘晚，不能只采样一次。
-      await navigateToTarget();
+      // 回读验证。公式栏和接口快照都会比真正落盘晚，不能只采样一次；即使重定位失败也继续通过接口快照核验，避免已落盘误报失败。
+      const postWriteNavigated = await navigateToTarget();
       let afterState = null;
       let copiedVal = "";
       let retriedEmptyWrite = false;
@@ -5595,11 +7457,16 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
         if (isAborted()) return { ok: false, error: "钉钉写回已超时中止" };
         if (verifyAttempt > 0) await new Promise((r) => setTimeout(r, 700));
         afterState = await inspectDingTalkSheetState(tabId);
-        if (dingTalkCellWriteMatches(afterState?.formulaValue, cleanValue)) {
+        const onTargetAddr = postWriteNavigated
+          ? (!afterState?.currentAddr || afterState.currentAddr === coords.normAddr)
+          : (afterState?.currentAddr === coords.normAddr);
+        if (onTargetAddr && dingTalkCellWriteMatches(afterState?.formulaValue, cleanValue)) {
           return { ok: true, cell: coords.normAddr, value: String(afterState.formulaValue).trim() };
         }
 
-        if (verifyAttempt === 0 || verifyAttempt === 3) {
+        let didCopyCheck = false;
+        if (onTargetAddr && (verifyAttempt === 0 || verifyAttempt === 3)) {
+          didCopyCheck = true;
           await armDingTalkCopyCapture(tabId);
           await chrome.scripting.executeScript({
             target: { tabId, allFrames: true },
@@ -5622,27 +7489,48 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
           await sendCdpCtrlC(tabId);
           await new Promise((r) => setTimeout(r, 400));
           copiedVal = await readDingTalkCopyCapture(tabId, { ignoreSystemClipboard: true });
-          if (dingTalkCellWriteMatches(copiedVal, cleanValue)) {
+          if (onTargetAddr && dingTalkCellWriteMatches(copiedVal, cleanValue)) {
             return { ok: true, cell: coords.normAddr, value: String(copiedVal).trim() };
           }
         }
 
+        let apiReadOk = false;
+        let apiActual = "";
         try {
           const payload = await fetchDingTalkDocumentPayloadInTab(tabId, 8000, { signal: options?.signal, maxAttempts: 2 });
-          const actual = readDingTalkCellFromPayload(payload, targetSheetId, coords.rowNum, coords.colNum);
-          if (dingTalkCellWriteMatches(actual, cleanValue)) {
-            return { ok: true, cell: coords.normAddr, value: actual };
+          if (payload) {
+            apiReadOk = true;
+            apiActual = String(readDingTalkCellFromPayload(payload, targetSheetId, coords.rowNum, coords.colNum) || "").trim();
+            if (dingTalkCellWriteMatches(apiActual, cleanValue)) {
+              return { ok: true, cell: coords.normAddr, value: apiActual };
+            }
           }
         } catch (_) {}
 
-        // 若前 2 轮回读公式栏、复制与接口均为空，说明首次按键/粘贴未落入单元格，自动补写 1 次
-        if (verifyAttempt === 1 && !retriedEmptyWrite && !String(afterState?.formulaValue || "").trim() && !String(copiedVal || "").trim()) {
+        // 若前 2 轮回读至少有一条可靠通道（公式栏/剪贴板/接口）确认单元格确实为空，才自动补写 1 次
+        const confirmedEmpty = Boolean(
+          (onTargetAddr && afterState?.formulaReadable && !String(afterState?.formulaValue || "").trim()) ||
+          (didCopyCheck && !String(copiedVal || "").trim()) ||
+          (apiReadOk && !apiActual)
+        );
+        if (verifyAttempt === 1 && !retriedEmptyWrite && confirmedEmpty && !apiActual && !String(afterState?.formulaValue || "").trim() && !String(copiedVal || "").trim()) {
           retriedEmptyWrite = true;
-          await navigateToTarget();
-          if (!(await performCellWrite(true))) {
-            return { ok: false, error: "钉钉写回已超时中止" };
+          if (!(await navigateToTarget())) {
+            return { ok: false, error: `钉钉空写补写前未能定位到单元格 ${coords.normAddr}，已阻断防止误写邻行` };
           }
-          await navigateToTarget();
+          const preRetryState = await inspectDingTalkSheetState(tabId);
+          if (preRetryState?.currentAddr !== coords.normAddr) {
+            return { ok: false, error: `钉钉空写补写前选区不匹配（当前=${preRetryState?.currentAddr || "无"}，目标=${coords.normAddr}），已阻断` };
+          }
+          if (String(preRetryState?.formulaValue || "").trim() && !dingTalkCellWriteMatches(preRetryState.formulaValue, cleanValue)) {
+            return { ok: false, error: `钉钉空写补写前发现单元格 ${coords.normAddr} 已有不同内容，已阻断` };
+          }
+          if (!(await performCellWrite(!cleanValue.includes("\n")))) {
+            return { ok: false, error: isAborted() ? "钉钉写回已超时中止" : "钉钉空写补写未能执行粘贴写入" };
+          }
+          if (!(await navigateToTarget())) {
+            return { ok: false, error: `钉钉补写后未能重新定位到单元格 ${coords.normAddr}` };
+          }
         }
       }
       return {
@@ -5652,7 +7540,8 @@ async function writeDingTalkCellInTab(tabId, cellAddr, linkValue, targetSheetId,
     } catch (err) {
       return { ok: false, error: `钉钉写回异常: ${err?.message || String(err)}` };
     } finally {
-      if (attached) {
+      if (attached && dbgOwners.get(tabId) === attachToken) {
+        dbgOwners.delete(tabId);
         await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
         await chrome.debugger.detach({ tabId }).catch(() => {});
       }
@@ -5808,11 +7697,12 @@ async function findOrCreateTab(urlMatch, createUrl, shouldActivate = false, onCr
     targetSearchParams = parsedCreate.searchParams;
   } catch (_) {}
 
-  const queryIdentityKeys = ["tab", "sheet", "sheetId", "docId", "id", "nodeId"];
+  const queryIdentityKeys = ["tab", "sheet", "sheetId", "sheet_id", "gid", "docId", "id", "nodeId"];
   const tabs = await chrome.tabs.query({});
   if (cleanMatch) {
     let fallbackTab = null;
     for (const t of tabs) {
+      if (ephemeralDocTabIds.has(t.id)) continue;
       if (!t.url || isProtectedBrowserUrl(t.url)) continue;
       try {
         const u = new URL(t.url);
@@ -5844,28 +7734,51 @@ async function findOrCreateTab(urlMatch, createUrl, shouldActivate = false, onCr
           }
           // 如果目标要求 #/post 发博页，但当前标签页停留在 #/wb-list（微博列表）等其他 hash 路由，主动切回 #/post
           const needHashRedirect = targetHash === "#/post" && (!u.hash.startsWith("#/post") || u.hash.includes("taskId="));
-          if (needHashRedirect) {
-            appendLog(`检测到中台标签页当前位于 [${t.title || u.hash || "列表页"}]，正在自动跳转至 #/post 发博页...`, "info");
-            await chrome.tabs.update(t.id, { url: cleanCreate }).catch(() => {});
-            await new Promise((r) => setTimeout(r, 600));
-          } else if (t.discarded || t.status === "unloaded") {
-            await chrome.tabs.reload(t.id).catch(() => {});
-          } else if (shouldActivate && !t.active) {
-            await chrome.tabs.update(t.id, { active: true }).catch(() => {});
+          let tabMissing = false;
+          const throwIfMissing = (err) => {
+            if (isMissingTabError(err)) {
+              tabMissing = true;
+              throw err;
+            }
+          };
+          try {
+            if (needHashRedirect) {
+              appendLog(`检测到中台标签页当前位于 [${t.title || u.hash || "列表页"}]，正在自动跳转至 #/post 发博页...`, "info");
+              await chrome.tabs.update(t.id, { url: cleanCreate }).catch(throwIfMissing);
+              await new Promise((r) => setTimeout(r, 600));
+            } else if (t.discarded || t.status === "unloaded") {
+              await chrome.tabs.reload(t.id).catch(throwIfMissing);
+            } else if (shouldActivate && !t.active) {
+              await chrome.tabs.update(t.id, { active: true }).catch(throwIfMissing);
+            }
+            return t;
+          } catch (tabErr) {
+            if (tabMissing) continue;
+            throw tabErr;
           }
-          return t;
         }
       } catch (_) {
         continue;
       }
     }
     if (fallbackTab) {
-      if (fallbackTab.discarded || fallbackTab.status === "unloaded") {
-        await chrome.tabs.reload(fallbackTab.id).catch(() => {});
-      } else if (shouldActivate && !fallbackTab.active) {
-        await chrome.tabs.update(fallbackTab.id, { active: true }).catch(() => {});
+      let fallbackMissing = false;
+      const throwIfFallbackMissing = (err) => {
+        if (isMissingTabError(err)) {
+          fallbackMissing = true;
+          throw err;
+        }
+      };
+      try {
+        if (fallbackTab.discarded || fallbackTab.status === "unloaded") {
+          await chrome.tabs.reload(fallbackTab.id).catch(throwIfFallbackMissing);
+        } else if (shouldActivate && !fallbackTab.active) {
+          await chrome.tabs.update(fallbackTab.id, { active: true }).catch(throwIfFallbackMissing);
+        }
+        return fallbackTab;
+      } catch (fbErr) {
+        if (!fallbackMissing) throw fbErr;
       }
-      return fallbackTab;
     }
   }
 
@@ -5894,12 +7807,70 @@ function sniffImageMime(bytes) {
   return "";
 }
 
+const LOCAL_IMG_URI_PREFIX = "localimg://";
+const LOCAL_IMG_STORAGE_PREFIX = "localImgAsset:";
+const LOCAL_IMG_INDEX_KEY = "__localImgAssetIndex__";
+const LOCAL_IMG_ORPHAN_TTL_MS = 24 * 60 * 60 * 1000;
+
+function extractLocalImgId(rawUrl) {
+  const cleanUrl = String(rawUrl || "").trim();
+  if (!cleanUrl.startsWith(LOCAL_IMG_URI_PREFIX)) return "";
+  const id = cleanUrl.slice(LOCAL_IMG_URI_PREFIX.length);
+  return /^[A-Za-z0-9_-]{4,80}$/.test(id) ? id : "";
+}
+
+function parseDataImageUrl(rawUrl) {
+  const cleanUrl = String(rawUrl || "").trim();
+  const match = cleanUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match || !String(match[2] || "").replace(/\s+/g, "")) return null;
+  const mime = match[1].toLowerCase();
+  const ext = mime.includes("jpeg") ? "jpg" : mime.includes("gif") ? "gif" : mime.includes("webp") ? "webp" : "png";
+  return {
+    url: cleanUrl,
+    mime,
+    dataUrl: cleanUrl,
+    filename: `manual_${Date.now()}_${Math.floor(Math.random() * 1000)}.${ext}`,
+  };
+}
+
+async function loadLocalImageAsset(imageUrl) {
+  const cleanUrl = String(imageUrl || "").trim();
+  const id = extractLocalImgId(cleanUrl);
+  if (!id) return null;
+  const storageKey = LOCAL_IMG_STORAGE_PREFIX + id;
+  try {
+    const stored = await chrome.storage.local.get([storageKey]);
+    const asset = stored?.[storageKey];
+    if (!asset || typeof asset.dataUrl !== "string") return null;
+    const match = asset.dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,/i);
+    if (!match) return null;
+    const mime = match[1].toLowerCase();
+    const ext = mime.includes("jpeg") ? "jpg" : mime.includes("gif") ? "gif" : mime.includes("webp") ? "webp" : "png";
+    return {
+      url: cleanUrl,
+      mime,
+      dataUrl: asset.dataUrl,
+      filename: String(asset.filename || "").trim() || `manual_${id}.${ext}`,
+    };
+  } catch (err) {
+    console.warn(`[ImageFetch] Failed to load local image ${cleanUrl}:`, err);
+    return null;
+  }
+}
+
 async function fetchImageAsBase64(imageUrl, timeoutMs = 20000) {
+  const rawTrimmed = String(imageUrl || "").trim();
+  if (rawTrimmed.startsWith(LOCAL_IMG_URI_PREFIX)) {
+    return await loadLocalImageAsset(rawTrimmed);
+  }
+  if (/^data:image\//i.test(rawTrimmed)) {
+    return parseDataImageUrl(rawTrimmed);
+  }
   const controller = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    const cleanUrl = String(imageUrl || "").trim().replace(/&amp;/g, "&");
-    if (!cleanUrl || !cleanUrl.startsWith("http")) return null;
+    const cleanUrl = rawTrimmed.replace(/&amp;/g, "&");
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return null;
 
     const fetchInit = {
       method: "GET",
@@ -5955,18 +7926,17 @@ async function resolveDriveUrlsInDocTab(tabId, docUrl, objKeys) {
         const out = {};
         const xsrfMatch = String(document.cookie || "").match(/(?:^|;\s*)(?:xsrf|TOK)=([^;]+)/);
         const xsrf = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : "";
-        let fileId = "";
-        try {
-          const u = new URL(pageUrl || window.location.href);
-          const seg = u.pathname.split("/").filter(Boolean).pop() || "";
-          if (seg.length > 4 && /^[A-Za-z0-9+/=_-]+$/.test(seg)) {
-            const b64 = seg.slice(1).replace(/-/g, "+").replace(/_/g, "/");
-            const decoded = atob(b64);
-            if (/^[A-Za-z0-9_-]{6,32}$/.test(decoded)) fileId = decoded;
-          }
-        } catch (_) {}
+        let fileId = String(window.clientVars?.globalPadId || window.clientVars?.padId || window.padId || window.__INITIAL_STATE__?.padInfo?.padId || "").trim();
         if (!fileId) {
-          fileId = String(window.padId || window.__INITIAL_STATE__?.padInfo?.padId || "").trim();
+          try {
+            const u = new URL(pageUrl || window.location.href);
+            const seg = u.pathname.split("/").filter(Boolean).pop() || "";
+            if (seg.length > 4 && /^[A-Za-z0-9+/=_-]+$/.test(seg)) {
+              const b64 = seg.slice(1).replace(/-/g, "+").replace(/_/g, "/");
+              const decoded = atob(b64);
+              if (/^[A-Za-z0-9_$-]{6,48}$/.test(decoded)) fileId = decoded;
+            }
+          } catch (_) {}
         }
         if (!fileId) return out;
 
@@ -6001,7 +7971,70 @@ async function resolveDriveUrlsInDocTab(tabId, docUrl, objKeys) {
       },
       [keys, docUrl || ""],
       "MAIN",
-      docUrl || ""
+      docUrl || "",
+      true,
+      null,
+      20000
+    );
+    return (res && typeof res === "object") ? res : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+async function resolveSheetResourceUrlsInDocTab(tabId, docUrl, resourceKeys) {
+  const keys = Array.from(new Set((resourceKeys || []).map((k) => String(k || "").trim()).filter(Boolean)));
+  if (!tabId || !keys.length) return {};
+  try {
+    const res = await executeInTabDirect(
+      tabId,
+      async (targetKeys, pageUrl) => {
+        const out = {};
+        let padId = String(
+          window.clientVars?.globalPadId ||
+          window.clientVars?.padId ||
+          window.padId ||
+          window.__INITIAL_STATE__?.padInfo?.padId ||
+          ""
+        ).trim();
+        if (!padId) {
+          try {
+            const u = new URL(pageUrl || window.location.href);
+            const seg = u.pathname.split("/").filter(Boolean).pop() || "";
+            if (seg.length > 4 && /^[A-Za-z0-9+/=_-]+$/.test(seg)) {
+              const b64 = seg.slice(1).replace(/-/g, "+").replace(/_/g, "/");
+              const decoded = atob(b64);
+              if (/^[A-Za-z0-9_-]{6,32}$/.test(decoded)) padId = decoded;
+            }
+          } catch (_) {}
+        }
+        if (!padId) return out;
+        for (let i = 0; i < targetKeys.length; i += 10) {
+          const batch = targetKeys.slice(i, i + 10);
+          try {
+            const apiUrl = `/api/sheet/${encodeURIComponent(padId)}/resources?resource_ids=${encodeURIComponent(JSON.stringify(batch))}`;
+            const resp = await fetch(apiUrl, { method: "GET", credentials: "include" });
+            if (!resp.ok) continue;
+            const data = await resp.json().catch(() => null);
+            const resourceData = data?.data?.resourceData;
+            if (!resourceData || typeof resourceData !== "object") continue;
+            for (const key of batch) {
+              const raw = String(resourceData[key] || "").trim();
+              if (!raw) continue;
+              if (/^https?:\/\//i.test(raw)) out[key] = raw;
+              else if (raw.startsWith("//")) out[key] = "https:" + raw;
+              else if (raw.startsWith("/")) out[key] = `${window.location.origin}${raw}`;
+            }
+          } catch (_) {}
+        }
+        return out;
+      },
+      [keys, docUrl || ""],
+      "MAIN",
+      docUrl || "",
+      true,
+      null,
+      20000
     );
     return (res && typeof res === "object") ? res : {};
   } catch (_) {
@@ -6015,21 +8048,32 @@ async function applyResolvedDriveUrlsToTasks(tabId, docUrl, tasks) {
     const m = String(u || "").match(/^https?:\/\/drive\.docs\.qq\.com\/([a-f0-9]{16,})(?:$|\?)/i);
     return m ? m[1].toLowerCase() : "";
   };
+  const extractTdResourceKey = (u) => {
+    const s = String(u || "").trim();
+    return s.startsWith("tdimg://") ? s.slice("tdimg://".length) : "";
+  };
   const missingKeys = [];
+  const missingTdResources = [];
   for (const t of tasks) {
     for (const u of (t?.imgUrls || [])) {
       const k = extractObjKey(u);
       if (k && !String(u).includes("sign=") && !missingKeys.includes(k)) {
         missingKeys.push(k);
       }
+      const rk = extractTdResourceKey(u);
+      if (rk && !missingTdResources.includes(rk)) {
+        missingTdResources.push(rk);
+      }
     }
   }
-  if (!missingKeys.length) return;
-  const resolvedMap = await resolveDriveUrlsInDocTab(tabId, docUrl, missingKeys);
-  if (!Object.keys(resolvedMap).length) return;
+  const resolvedMap = missingKeys.length ? await resolveDriveUrlsInDocTab(tabId, docUrl, missingKeys) : {};
+  const resolvedResMap = missingTdResources.length ? await resolveSheetResourceUrlsInDocTab(tabId, docUrl, missingTdResources) : {};
+  if (!Object.keys(resolvedMap).length && !Object.keys(resolvedResMap).length) return;
   for (const t of tasks) {
     if (!Array.isArray(t?.imgUrls)) continue;
     t.imgUrls = t.imgUrls.map((u) => {
+      const rk = extractTdResourceKey(u);
+      if (rk && resolvedResMap[rk]) return resolvedResMap[rk];
       const k = extractObjKey(u);
       return (k && !String(u).includes("sign=") && resolvedMap[k]) ? resolvedMap[k] : u;
     });
@@ -6054,32 +8098,38 @@ async function downloadImagesViaDocTab(tabId, docUrl, imageUrls) {
 
           // 方法 1: 在文档域内原生 fetch，携带文档自身 Cookie 与 Referer
           try {
-            const resp = await fetch(u, { credentials: "include" });
-            if (resp.ok) {
-              const rawCt = String(resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-              if (!rawCt || /^image\/[a-z0-9.+-]+$/i.test(rawCt) || rawCt === "application/octet-stream") {
-                mime = rawCt || "image/png";
-                const buf = await resp.arrayBuffer();
-                if (buf && buf.byteLength > 0) {
-                  const bytes = new Uint8Array(buf);
-                  const sniffed = (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) ? "image/png"
-                    : (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ? "image/jpeg"
-                    : (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) ? "image/gif"
-                    : (bytes[0] === 0x42 && bytes[1] === 0x4d) ? "image/bmp"
-                    : (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) ? "image/webp"
-                    : "";
-                  if (sniffed) {
-                    mime = sniffed;
-                    let binary = "";
-                    const len = bytes.byteLength;
-                    const chunk = 8192;
-                    for (let j = 0; j < len; j += chunk) {
-                      binary += String.fromCharCode.apply(null, bytes.subarray(j, Math.min(j + chunk, len)));
+            const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+            const fetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+            try {
+              const resp = await fetch(u, { credentials: "include", signal: ctrl ? ctrl.signal : undefined });
+              if (resp.ok) {
+                const rawCt = String(resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+                if (!rawCt || /^image\/[a-z0-9.+-]+$/i.test(rawCt) || rawCt === "application/octet-stream") {
+                  mime = rawCt || "image/png";
+                  const buf = await resp.arrayBuffer();
+                  if (buf && buf.byteLength > 0) {
+                    const bytes = new Uint8Array(buf);
+                    const sniffed = (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) ? "image/png"
+                      : (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ? "image/jpeg"
+                      : (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) ? "image/gif"
+                      : (bytes[0] === 0x42 && bytes[1] === 0x4d) ? "image/bmp"
+                      : (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) ? "image/webp"
+                      : "";
+                    if (sniffed) {
+                      mime = sniffed;
+                      let binary = "";
+                      const len = bytes.byteLength;
+                      const chunk = 8192;
+                      for (let j = 0; j < len; j += chunk) {
+                        binary += String.fromCharCode.apply(null, bytes.subarray(j, Math.min(j + chunk, len)));
+                      }
+                      dataUrl = `data:${mime};base64,${btoa(binary)}`;
                     }
-                    dataUrl = `data:${mime};base64,${btoa(binary)}`;
                   }
                 }
               }
+            } finally {
+              if (fetchTimer) clearTimeout(fetchTimer);
             }
           } catch (_) {}
 
@@ -6087,29 +8137,50 @@ async function downloadImagesViaDocTab(tabId, docUrl, imageUrls) {
           if (!dataUrl) {
             try {
               dataUrl = await new Promise((resolve) => {
+                let done = false;
+                let imgTimer = null;
+                const finish = (val) => {
+                  if (done) return;
+                  done = true;
+                  if (imgTimer) clearTimeout(imgTimer);
+                  resolve(val);
+                };
                 const img = new Image();
                 img.crossOrigin = "anonymous";
                 img.onload = () => {
                   try {
+                    const w = img.naturalWidth || img.width;
+                    const h = img.naturalHeight || img.height;
+                    if (!w || !h) return finish("");
                     const canvas = document.createElement("canvas");
-                    canvas.width = img.naturalWidth || img.width;
-                    canvas.height = img.naturalHeight || img.height;
+                    canvas.width = w;
+                    canvas.height = h;
                     const ctx = canvas.getContext("2d");
                     ctx.drawImage(img, 0, 0);
-                    resolve(canvas.toDataURL("image/png"));
+                    const exported = canvas.toDataURL("image/png");
+                    finish(exported && exported.startsWith("data:image/") ? exported : "");
                   } catch (_) {
-                    resolve("");
+                    finish("");
                   }
                 };
-                img.onerror = () => resolve("");
+                img.onerror = () => finish("");
                 img.src = u;
-                setTimeout(() => resolve(""), 5000);
+                imgTimer = setTimeout(() => finish(""), 5000);
               });
+              if (dataUrl) mime = "image/png";
             } catch (_) {}
           }
 
           if (dataUrl) {
-            const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
+            const ext = mime.includes("jpeg") || mime.includes("jpg")
+              ? "jpg"
+              : mime.includes("gif")
+                ? "gif"
+                : mime.includes("webp")
+                  ? "webp"
+                  : mime.includes("bmp")
+                    ? "bmp"
+                    : "png";
             out.push({
               url: u,
               mime: mime,
@@ -6134,65 +8205,273 @@ async function downloadImagesViaDocTab(tabId, docUrl, imageUrls) {
 // ─────────────────────────────────────────────────────────────
 // 业务调度流程 (支持多文档卡槽联动扫描与发布)
 // ─────────────────────────────────────────────────────────────
-async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName) {
+async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName, verifySession = null) {
   const pending = batchItems.filter((item) => item.taskDocUrl && item.task.targetCell && item.task.targetCell !== "-");
   if (!pending.length) return;
   if (!docTab?.id) throw new Error("无法打开云文档复核任务，未提交发布");
 
   const firstDocUrl = pending[0].taskDocUrl;
   const isFirstDingTalk = isDingTalkDocUrl(firstDocUrl);
-  let verifyTabId = docTab.id;
-  let tempVerifyTabId = null;
+  const docKey = `${firstDocUrl.split("#")[0]}|${pending[0].taskSheetId || ""}`;
+  let verifyTabId = resolveLiveTabId(docTab.id);
+  let localTempVerifyTabId = null;
+  let activeTempTabId = null;
 
   try {
-    const liveTab = typeof chrome?.tabs?.get === "function"
-      ? await chrome.tabs.get(docTab.id).catch(() => docTab)
-      : docTab;
-    if (!isFirstDingTalk) {
-      if (liveTab?.active && typeof chrome?.tabs?.create === "function") {
-        const tempTab = await chrome.tabs.create({ url: firstDocUrl, active: false });
-        if (tempTab?.id) {
-          tempVerifyTabId = tempTab.id;
-          verifyTabId = tempTab.id;
+    const ensureFallbackTempTab = async (targetUrl) => {
+      if (verifySession?.tempTabs?.has(docKey)) {
+        const existingId = resolveLiveTabId(verifySession.tempTabs.get(docKey));
+        const alive = typeof chrome?.tabs?.get === "function"
+          ? await chrome.tabs.get(existingId).catch(() => null)
+          : { id: existingId };
+        if (alive?.id) {
+          activeTempTabId = alive.id;
+          verifyTabId = alive.id;
+          return { tabId: alive.id, reused: true };
         }
-        await waitForTabLoaded(verifyTabId, 15000, true);
-      } else if (typeof chrome?.tabs?.reload === "function") {
-        await chrome.tabs.reload(verifyTabId, { bypassCache: true }).catch(() => {});
-        await waitForTabLoaded(verifyTabId, 15000, true);
-      } else {
-        await waitForTabLoaded(verifyTabId, 15000);
+        ephemeralDocTabIds.delete(verifySession.tempTabs.get(docKey));
+        ephemeralDocTabIds.delete(existingId);
+        verifySession.tempTabs.delete(docKey);
       }
-      await new Promise((r) => setTimeout(r, 400));
-    } else {
-      await waitForTabLoaded(verifyTabId, 15000);
+      if (typeof chrome?.tabs?.create !== "function") return null;
+      const tempTab = await chrome.tabs.create({ url: targetUrl, active: false });
+      if (!tempTab?.id) return null;
+      ephemeralDocTabIds.add(tempTab.id);
+      if (verifySession?.tempTabs) {
+        verifySession.tempTabs.set(docKey, tempTab.id);
+      } else {
+        localTempVerifyTabId = tempTab.id;
+      }
+      activeTempTabId = tempTab.id;
+      verifyTabId = tempTab.id;
+      return { tabId: tempTab.id, reused: false };
+    };
+
+    const reopenVerifyTab = async (targetDocUrl, reasonErr) => {
+      if (typeof findOrCreateTab !== "function" && typeof chrome?.tabs?.create !== "function") {
+        throw reasonErr;
+      }
+      let lastErr = reasonErr;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let created = false;
+        let reopened = null;
+        if (attempt === 0 && typeof findOrCreateTab === "function") {
+          reopened = await findOrCreateTab(targetDocUrl.split("?")[0], targetDocUrl, false, () => {
+            created = true;
+          });
+        } else if (typeof chrome?.tabs?.create === "function") {
+          created = true;
+          reopened = await chrome.tabs.create({ url: targetDocUrl, active: false });
+        } else {
+          reopened = await findOrCreateTab(targetDocUrl.split("?")[0], targetDocUrl, false, () => {
+            created = true;
+          });
+        }
+        if (!reopened?.id) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        verifyTabId = resolveLiveTabId(reopened.id);
+        const expectNav = created || Boolean(reopened.discarded || reopened.status === "unloaded");
+        let goneDuringLoad = false;
+        try {
+          const loaded = await waitForTabLoaded(verifyTabId, 15000, expectNav);
+          if (loaded?.id) verifyTabId = loaded.id;
+        } catch (waitErr) {
+          if (isTabGoneError(waitErr)) {
+            goneDuringLoad = true;
+            lastErr = waitErr;
+          }
+        }
+        if (goneDuringLoad) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 600));
+        return reopened;
+      }
+      throw lastErr || reasonErr;
+    };
+
+    let needsInitialWait = true;
+    let liveTab = docTab;
+    let skippedInitialReload = false;
+    let usedLiveActiveDirectly = false;
+    if (typeof chrome?.tabs?.get === "function") {
+      try {
+        liveTab = await chrome.tabs.get(verifyTabId);
+      } catch (getErr) {
+        if (!isTabGoneError(getErr)) throw getErr;
+        liveTab = await reopenVerifyTab(firstDocUrl, getErr);
+        needsInitialWait = false;
+      }
+    }
+    if (needsInitialWait) {
+      try {
+        if (!isFirstDingTalk) {
+          const freshEntry = verifySession?.freshDocs?.get(docKey);
+          const isSessionFresh = Boolean(
+            freshEntry &&
+            resolveLiveTabId(freshEntry.tabId) === verifyTabId &&
+            Date.now() - freshEntry.ts < 90000
+          );
+          const isLiveTabReady = Boolean(
+            liveTab &&
+            liveTab.status === "complete" &&
+            !liveTab.discarded &&
+            !liveTab.pendingUrl &&
+            (!liveTab.url || !isProtectedBrowserUrl(liveTab.url))
+          );
+          if (liveTab?.active && verifySession?.tempTabs?.has(docKey)) {
+            const existingTemp = await ensureFallbackTempTab(firstDocUrl);
+            if (existingTemp?.tabId) {
+              const loadedShared = await waitForTabLoaded(existingTemp.tabId, 20000, !existingTemp.reused);
+              if (loadedShared?.id) verifyTabId = loadedShared.id;
+            } else {
+              if (!isLiveTabReady) {
+                const loadedActive = await waitForTabLoaded(verifyTabId, 15000, false);
+                if (loadedActive?.id) verifyTabId = loadedActive.id;
+              }
+              usedLiveActiveDirectly = true;
+            }
+          } else if (liveTab?.active || isLiveTabReady) {
+            if (!isLiveTabReady) {
+              const loadedActive = await waitForTabLoaded(verifyTabId, 15000, false);
+              if (loadedActive?.id) verifyTabId = loadedActive.id;
+            }
+            // 不原地强刷用户已打开的腾讯文档标签页；直接读取实时协同内存，失败时再走临时后台页兜底
+            usedLiveActiveDirectly = true;
+            skippedInitialReload = true;
+          } else {
+            // 原标签页处于休眠或未就绪状态时，不原地强刷用户文档页；优先启用临时后台页复核，失败再等待原页就绪
+            const fallbackTemp = await ensureFallbackTempTab(firstDocUrl);
+            if (fallbackTemp?.tabId) {
+              const loadedTemp = await waitForTabLoaded(fallbackTemp.tabId, 20000, !fallbackTemp.reused);
+              if (loadedTemp?.id) verifyTabId = loadedTemp.id;
+              await new Promise((r) => setTimeout(r, 400));
+            } else {
+              const loadedWait = await waitForTabLoaded(verifyTabId, 15000);
+              if (loadedWait?.id) verifyTabId = loadedWait.id;
+              await new Promise((r) => setTimeout(r, 400));
+            }
+          }
+        } else {
+          const loadedDt = await waitForTabLoaded(verifyTabId, 15000);
+          if (loadedDt?.id) verifyTabId = loadedDt.id;
+        }
+      } catch (prepErr) {
+        if (isTabGoneError(prepErr)) {
+          await reopenVerifyTab(firstDocUrl, prepErr);
+        } else if (
+          activeTempTabId &&
+          liveTab?.id &&
+          liveTab.id !== activeTempTabId &&
+          /加载超时|尚未就绪/.test(String(prepErr?.message || prepErr || ""))
+        ) {
+          verifyTabId = resolveLiveTabId(liveTab.id);
+          await new Promise((r) => setTimeout(r, 300));
+        } else {
+          throw prepErr;
+        }
+      }
     }
 
     for (const item of pending) {
       const match = /^([A-Z]+)([1-9]\d*)$/i.exec(String(item.task.targetCell));
       if (!match || Number(match[2]) !== Number(item.task.row)) throw new Error("文档任务坐标无效，未提交发布");
-      const options = { targetSheetId: item.taskSheetId, linkColLetter: match[1].toUpperCase(), filterAccount: "", forceLinkCol: true };
+      const options = { targetSheetId: item.taskSheetId, linkColLetter: match[1].toUpperCase(), filterAccount: "", forceLinkCol: true, maxRows: Number.MAX_SAFE_INTEGER };
       let result;
       if (isDingTalkDocUrl(item.taskDocUrl)) {
-        result = await scanDingTalkDocTab(verifyTabId, options);
+        try {
+          result = await scanDingTalkDocTab(verifyTabId, options);
+        } catch (dtErr) {
+          if (!isTabGoneError(dtErr)) throw dtErr;
+          await reopenVerifyTab(item.taskDocUrl, dtErr);
+          result = await scanDingTalkDocTab(verifyTabId, options);
+        }
       } else {
+        let transientExtractRetries = 0;
+        let fallbackEscalated = false;
+        const escalateDocTabFallback = async (targetUrl) => {
+          if (usedLiveActiveDirectly && !fallbackEscalated) {
+            fallbackEscalated = true;
+            const tempInfo = await ensureFallbackTempTab(targetUrl);
+            if (tempInfo?.tabId) {
+              await waitForTabLoaded(tempInfo.tabId, 20000, !tempInfo.reused).catch(() => {});
+              await new Promise((r) => setTimeout(r, 400));
+              return true;
+            }
+          }
+          if (skippedInitialReload && !fallbackEscalated && typeof chrome?.tabs?.reload === "function") {
+            fallbackEscalated = true;
+            await chrome.tabs.reload(verifyTabId, { bypassCache: true }).catch(() => {});
+            const loaded = await waitForTabLoaded(verifyTabId, 20000, true).catch(() => null);
+            if (loaded?.id) verifyTabId = loaded.id;
+            verifySession?.freshDocs?.set(docKey, { tabId: verifyTabId, ts: Date.now() });
+            await new Promise((r) => setTimeout(r, 400));
+            return true;
+          }
+          return false;
+        };
         for (let attempt = 0; attempt < 15; attempt++) {
           try {
             result = await executeInTabDirect(verifyTabId, directExtractDocTasks,
-              [item.taskSheetId, options.linkColLetter, "", true, true], "MAIN", item.taskDocUrl);
+              [item.taskSheetId, options.linkColLetter, "", true, true], "MAIN", item.taskDocUrl, true, null, 25000);
           } catch (extractErr) {
-            if (!isMissingTabError(extractErr) && !/已关闭或不存在/.test(String(extractErr?.message || extractErr))) {
-              throw extractErr;
+            if (isTabGoneError(extractErr)) {
+              if (activeTempTabId && verifyTabId === activeTempTabId) {
+                if (verifySession?.tempTabs?.get(docKey) === activeTempTabId) verifySession.tempTabs.delete(docKey);
+                ephemeralDocTabIds.delete(activeTempTabId);
+              }
+              await reopenVerifyTab(item.taskDocUrl, extractErr);
+              continue;
             }
-            const reopenedDoc = await findOrCreateTab(item.taskDocUrl.split("?")[0], item.taskDocUrl, false);
-            if (!reopenedDoc?.id) throw extractErr;
-            verifyTabId = reopenedDoc.id;
-            await waitForTabLoaded(verifyTabId, 15000).catch(() => {});
-            await new Promise((r) => setTimeout(r, 600));
-            continue;
+            if (isTransientDocInjectError(extractErr) && transientExtractRetries < 3) {
+              transientExtractRetries += 1;
+              const isTimeoutErr = /页面脚本执行超时/.test(String(extractErr?.message || extractErr || ""));
+              if (isTimeoutErr && activeTempTabId && verifyTabId === activeTempTabId) {
+                const deadTempId = resolveLiveTabId(activeTempTabId);
+                if (verifySession?.tempTabs?.get(docKey) === activeTempTabId) verifySession.tempTabs.delete(docKey);
+                ephemeralDocTabIds.delete(activeTempTabId);
+                ephemeralDocTabIds.delete(deadTempId);
+                if (typeof chrome?.tabs?.remove === "function") {
+                  await chrome.tabs.remove(deadTempId).catch(() => {});
+                }
+                activeTempTabId = null;
+                fallbackEscalated = false;
+              }
+              if (await escalateDocTabFallback(item.taskDocUrl)) {
+                continue;
+              }
+              if (isTimeoutErr) {
+                const freshTemp = await ensureFallbackTempTab(item.taskDocUrl);
+                if (freshTemp?.tabId) {
+                  await waitForTabLoaded(freshTemp.tabId, 20000, !freshTemp.reused).catch(() => {});
+                  await new Promise((r) => setTimeout(r, 400));
+                  continue;
+                }
+              }
+              if (activeTempTabId && verifyTabId === activeTempTabId && liveTab?.id && liveTab.id !== activeTempTabId) {
+                verifyTabId = resolveLiveTabId(liveTab.id);
+                await new Promise((r) => setTimeout(r, 300));
+              } else if (transientExtractRetries >= 2) {
+                await reopenVerifyTab(item.taskDocUrl, extractErr);
+              } else {
+                await waitForTabLoaded(verifyTabId, 15000, false).catch(() => {});
+                await new Promise((r) => setTimeout(r, 600));
+              }
+              continue;
+            }
+            throw extractErr;
           }
           const errText = String(result?.error || "");
           if (result?.ok || (!errText.includes("运行时尚未就绪") && !errText.includes("无法验证指定子表"))) {
             break;
+          }
+          if (attempt === 1 && (usedLiveActiveDirectly || skippedInitialReload) && !fallbackEscalated) {
+            if (await escalateDocTabFallback(item.taskDocUrl)) {
+              continue;
+            }
           }
           if (attempt < 14) {
             await new Promise((r) => setTimeout(r, 600));
@@ -6200,12 +8479,24 @@ async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName
         }
       }
       if (!result?.ok || !Array.isArray(result.tasks)) throw new Error("无法读取云文档当前内容，未提交发布");
+      if (!isDingTalkDocUrl(item.taskDocUrl) && verifyTabId) {
+        await applyResolvedDriveUrlsToTasks(verifyTabId, item.taskDocUrl, result.tasks);
+      }
       const current = result.tasks.find((row) => Number(row.row) === Number(item.task.row) &&
         String(row.targetCell).toUpperCase() === String(item.task.targetCell).toUpperCase() &&
         (!item.taskSheetId || String(row.targetSheetId || "") === String(item.taskSheetId || "")));
       const normImgKey = (url) => {
-        const m = String(url || "").match(/^https?:\/\/drive\.docs\.qq\.com\/([a-f0-9]{16,})(?:$|\?)/i);
-        return m ? `drive-obj:${m[1].toLowerCase()}` : String(url || "");
+        const s = String(url || "");
+        const m = s.match(/^https?:\/\/drive\.docs\.qq\.com\/([a-f0-9]{16,})(?:$|\?)/i);
+        if (m) return `drive-obj:${m[1].toLowerCase()}`;
+        try {
+          const u = new URL(s);
+          if (/(?:docs\.qq\.com|myqcloud\.com|dingtalk\.com|alicdn\.com|aliyuncs\.com)$/i.test(u.hostname)) {
+            const normHost = /^docimg\d*\.docs\.qq\.com$/i.test(u.hostname) ? "docimg.docs.qq.com" : u.hostname.toLowerCase();
+            return `${u.protocol}//${normHost}${u.pathname}`;
+          }
+        } catch (_) {}
+        return s;
       };
       const currentImages = Array.isArray(current?.imgUrls) ? current.imgUrls.slice(0, 9) : [];
       const taskImages = Array.isArray(item.task.imgUrls) ? item.task.imgUrls.slice(0, 9) : [];
@@ -6256,9 +8547,20 @@ async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName
       }
       if (current.writeSnapshot) item.task.writeSnapshot = current.writeSnapshot;
     }
+    if (!isFirstDingTalk && verifySession?.freshDocs && verifyTabId && !ephemeralDocTabIds.has(verifyTabId)) {
+      verifySession.freshDocs.set(docKey, { tabId: verifyTabId, ts: Date.now() });
+    }
+    if (verifyTabId && verifyTabId !== localTempVerifyTabId && !ephemeralDocTabIds.has(verifyTabId)) {
+      return { tabId: verifyTabId };
+    }
   } finally {
-    if (tempVerifyTabId && typeof chrome.tabs?.remove === "function") {
-      await chrome.tabs.remove(tempVerifyTabId).catch(() => {});
+    if (localTempVerifyTabId) {
+      const removeId = resolveLiveTabId(localTempVerifyTabId);
+      ephemeralDocTabIds.delete(localTempVerifyTabId);
+      ephemeralDocTabIds.delete(removeId);
+      if (typeof chrome.tabs?.remove === "function") {
+        await chrome.tabs.remove(removeId).catch(() => {});
+      }
     }
   }
 }
@@ -6306,34 +8608,35 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
         wasCreated = true;
       });
       try {
-        if (!isDingTalk && !wasCreated && docTab?.active) {
-          // 前台激活的腾讯文档标签页不原地刷新，改用临时后台页抓取后关闭，避免打断用户浏览或编辑
-          const tempTab = await chrome.tabs.create({ url: dUrl, active: false });
-          if (tempTab?.id) {
-            tempTabId = tempTab.id;
-            docTab = tempTab;
-          }
-          await waitForTabLoaded(docTab.id, 15000, true);
-        } else if (!isDingTalk && !wasCreated && docTab?.id) {
-          await chrome.tabs.reload(docTab.id, { bypassCache: true }).catch(() => {});
-          await waitForTabLoaded(docTab.id, 15000, true);
-        } else {
-          await waitForTabLoaded(docTab.id, 10000);
-        }
+        const expectNav = wasCreated || Boolean(docTab?.discarded || docTab?.status === "unloaded");
+        await waitForTabLoaded(docTab.id, 15000, expectNav);
       } catch (loadError) {
         if (!/加载超时|已关闭或不存在/.test(String(loadError?.message || loadError))) throw loadError;
         appendLog(`${dName} 的文档标签页未能就绪，正在新开页面重试`, "warn");
+        if (tempTabId) {
+          const rmId = resolveLiveTabId(tempTabId);
+          ephemeralDocTabIds.delete(tempTabId);
+          ephemeralDocTabIds.delete(rmId);
+          await chrome.tabs.remove(rmId).catch(() => {});
+          tempTabId = null;
+        } else if (wasCreated && docTab?.id) {
+          await chrome.tabs.remove(resolveLiveTabId(docTab.id)).catch(() => {});
+        }
         docTab = await chrome.tabs.create({ url: dUrl, active: false });
-        if (docTab?.id && !wasCreated) tempTabId = docTab.id;
+        if (docTab?.id && !wasCreated) {
+          ephemeralDocTabIds.add(docTab.id);
+          tempTabId = docTab.id;
+        }
         await waitForTabLoaded(docTab.id, 15000, true);
       }
-      await new Promise((r) => setTimeout(r, isDingTalk && !wasCreated ? 200 : 600));
+      await new Promise((r) => setTimeout(r, !wasCreated && !tempTabId ? 150 : 600));
 
       let res;
       if (isDingTalk) {
         const dtOpts = {
           targetSheetId,
           linkColLetter: dLinkCol,
+          forceLinkCol: Boolean(docItem.manualLinkCol),
           filterAccount: config.filterAccount || "",
         };
         try {
@@ -6350,14 +8653,80 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
           res = await scanDingTalkDocTab(docTab.id, dtOpts);
         }
       } else {
+        let scanReopens = 0;
+        let transientScanRetries = 0;
         for (let attempt = 0; attempt < 15; attempt++) {
-          res = await executeInTabDirect(
-            docTab.id,
-            directExtractDocTasks,
-            [targetSheetId, dLinkCol, config.filterAccount || "", false, Boolean(docItem.manualLinkCol)],
-            "MAIN",
-            dUrl
-          );
+          try {
+            res = await executeInTabDirect(
+              docTab.id,
+              directExtractDocTasks,
+              [targetSheetId, dLinkCol, config.filterAccount || "", false, Boolean(docItem.manualLinkCol)],
+              "MAIN",
+              dUrl,
+              true,
+              null,
+              25000
+            );
+          } catch (extractErr) {
+            if (!isTabGoneError(extractErr)) {
+              if (isTransientDocInjectError(extractErr) && transientScanRetries < 2) {
+                transientScanRetries += 1;
+                const isTimeoutErr = /页面脚本执行超时/.test(String(extractErr?.message || extractErr || ""));
+                if (isTimeoutErr && typeof chrome?.tabs?.create === "function") {
+                  if (tempTabId) {
+                    const oldRmId = resolveLiveTabId(tempTabId);
+                    ephemeralDocTabIds.delete(tempTabId);
+                    ephemeralDocTabIds.delete(oldRmId);
+                    await chrome.tabs.remove(oldRmId).catch(() => {});
+                    tempTabId = null;
+                  }
+                  const freshTab = await chrome.tabs.create({ url: dUrl, active: false }).catch(() => null);
+                  if (freshTab?.id) {
+                    docTab = freshTab;
+                    ephemeralDocTabIds.add(freshTab.id);
+                    tempTabId = freshTab.id;
+                    await waitForTabLoaded(docTab.id, 20000, true).catch(() => {});
+                    await new Promise((r) => setTimeout(r, 600));
+                    continue;
+                  }
+                }
+                await waitForTabLoaded(docTab.id, 15000, false).catch(() => {});
+                await new Promise((r) => setTimeout(r, 600));
+                continue;
+              }
+              throw extractErr;
+            }
+            if (scanReopens >= 2) {
+              throw extractErr;
+            }
+            scanReopens += 1;
+            let reopenedCreated = false;
+            if (scanReopens === 1 && !tempTabId) {
+              docTab = await findOrCreateTab(dUrl.split("?")[0], dUrl, false, () => {
+                reopenedCreated = true;
+              });
+            } else {
+              if (tempTabId) {
+                const oldRmId = resolveLiveTabId(tempTabId);
+                ephemeralDocTabIds.delete(tempTabId);
+                ephemeralDocTabIds.delete(oldRmId);
+                await chrome.tabs.remove(oldRmId).catch(() => {});
+                tempTabId = null;
+              }
+              docTab = await chrome.tabs.create({ url: dUrl, active: false });
+              reopenedCreated = true;
+              if (docTab?.id && !wasCreated) {
+                ephemeralDocTabIds.add(docTab.id);
+                tempTabId = docTab.id;
+              }
+            }
+            if (docTab?.id) {
+              const expectNav = reopenedCreated || Boolean(docTab.discarded || docTab.status === "unloaded");
+              await waitForTabLoaded(docTab.id, 15000, expectNav).catch(() => {});
+            }
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
           const errText = String(res?.error || "");
           if (res?.ok || (!errText.includes("运行时尚未就绪") && !errText.includes("无法验证指定子表"))) {
             break;
@@ -6429,8 +8798,13 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
       scanErrors.push(`${dName}: ${err.message}`);
       appendLog(`✗ ${dName} 连接或解析失败: ${err.message}`, "error");
     } finally {
-      if (tempTabId && typeof chrome.tabs?.remove === "function") {
-        await chrome.tabs.remove(tempTabId).catch(() => {});
+      if (tempTabId) {
+        const rmId = resolveLiveTabId(tempTabId);
+        ephemeralDocTabIds.delete(tempTabId);
+        ephemeralDocTabIds.delete(rmId);
+        if (typeof chrome.tabs?.remove === "function") {
+          await chrome.tabs.remove(rmId).catch(() => {});
+        }
       }
     }
   }
@@ -6453,6 +8827,7 @@ async function startPipeline(config, reservation = null) {
   let weiboTab = null;
   let heldAwakeTabId = null;
   const createdSilentWeiboTabIds = new Set();
+  const verifySession = { freshDocs: new Map(), tempTabs: new Map() };
   let contentLockKey = "";
   let contentLockKeys = [];
   let contentLockOwned = false;
@@ -6461,15 +8836,19 @@ async function startPipeline(config, reservation = null) {
 
   try {
     await stateReady;
-    if (state.isRunning || (pipelineReservation && pipelineReservation !== (reservation || ownReservation))) {
+    const activeResv = reservation || ownReservation;
+    if (state.isRunning || (pipelineReservation && pipelineReservation !== activeResv)) {
       throw new Error("已有流水线正在执行中，请勿重复启动");
+    }
+    if (activeResv?.aborted) {
+      throw new Error("流水线已手动取消");
     }
     if (config.selectedTasks && !Array.isArray(config.selectedTasks)) throw new Error("待发任务格式无效");
 
     job = { aborted: false, id: `job_${Date.now()}_${Math.random().toString(36).slice(2)}`, tabId: null };
     activeJob = job;
     state.isRunning = true;
-    state.logs = [];
+    if (!Array.isArray(state.logs)) state.logs = [];
 
     const dryRun = config.dryRun !== false;
     const isSilent = config.silentMode !== false; // 默认开启静默无感发博引擎
@@ -6480,14 +8859,36 @@ async function startPipeline(config, reservation = null) {
       chrome.runtime.getPlatformInfo().catch((error) => console.warn("流水线保活失败:", error));
     }, 20000);
 
-    async function syncAwakeTab(tabId) {
+    async function syncAwakeTab(tabId, forceRefresh = false) {
       if (!tabId) return;
+      tabId = resolveLiveTabId(tabId);
+      if (chrome?.tabs?.update) {
+        await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+      }
       if (heldAwakeTabId && heldAwakeTabId !== tabId) {
+        activeAwakeDebuggerTabIds.delete(heldAwakeTabId);
         await releaseBackgroundTab(heldAwakeTabId).catch(() => {});
         heldAwakeTabId = null;
       }
-      if (heldAwakeTabId === tabId) return;
+      if (heldAwakeTabId === tabId && activeAwakeDebuggerTabIds.has(tabId)) {
+        if (!forceRefresh) return;
+        let detached = false;
+        try {
+          if (chrome.debugger?.sendCommand) {
+            await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true });
+            await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
+          }
+        } catch (cmdErr) {
+          if (/not attached|No target|detached/i.test(String(cmdErr?.message || cmdErr))) {
+            detached = true;
+          }
+        }
+        if (!detached) return;
+        activeAwakeDebuggerTabIds.delete(tabId);
+      }
+      heldAwakeTabId = null;
       if (await holdBackgroundTabAwake(tabId)) {
+        activeAwakeDebuggerTabIds.add(tabId);
         heldAwakeTabId = tabId;
       }
     }
@@ -6508,7 +8909,6 @@ async function startPipeline(config, reservation = null) {
     const weiboHomeUrl = "https://weibo.com/";
     const hasAnyPoll = tasks.some((t) => t && t.poll && Array.isArray(t.poll.options) && t.poll.options.length >= 2);
     const firstIsPoll = !!(tasks[0] && tasks[0].poll && Array.isArray(tasks[0].poll.options) && tasks[0].poll.options.length >= 2);
-    const initialUrl = firstIsPoll ? weiboHomeUrl : platformUrl;
 
     // 只要包含投票任务，强制禁用静默离屏窗口，拉起可见前台微博首页供肉眼直观确认！
     const effectiveSilent = hasAnyPoll ? false : isSilent;
@@ -6531,65 +8931,90 @@ async function startPipeline(config, reservation = null) {
       return weiboTab;
     }
 
-    // 静默模式复用插件专属后台托管标签页（不反复弹新标签也不闪窗，绝不碰用户手动打开的发稿台）；前台模式复用专属托管前台标签页
-    await openWeiboExecutionTarget(initialUrl);
-    if (effectiveSilent) {
-      appendLog("已连接插件专属后台发博标签页（静默复用，不干扰现有发稿台）", "info");
-    }
-
-    if (weiboTab) {
-    try {
-      await waitForTabLoaded(weiboTab.id, 15000, true);
-    } catch (loadError) {
-      if (!/加载超时|已关闭或不存在/.test(String(loadError?.message || loadError))) throw loadError;
-      appendLog("发博页首次加载失败，正在关闭残留页并重开一次", "warn");
-      if (runnerWin?.id) {
-        await chrome.windows.remove(runnerWin.id).catch(() => {});
-        runnerWin = null;
-      } else if (weiboTab?.id && (createdSilentWeiboTabIds.has(weiboTab.id) || weiboTab.id === managedSilentWeiboTabId)) {
-        createdSilentWeiboTabIds.delete(weiboTab.id);
-        if (weiboTab.id === managedSilentWeiboTabId) {
-          managedSilentWeiboTabId = null;
-          chrome.storage.local.remove?.(["__managedSilentWeiboTabId__"])?.catch?.(() => {});
-        }
-        await chrome.tabs.remove(weiboTab.id).catch(() => {});
+    let initialWeiboOpened = false;
+    async function ensureInitialWeiboOpened(targetUrl) {
+      if (initialWeiboOpened && weiboTab?.id) return false;
+      initialWeiboOpened = true;
+      // 静默模式复用插件专属后台托管标签页（不反复弹新标签也不闪窗，绝不碰用户手动打开的发稿台）；前台模式复用专属托管前台标签页
+      await openWeiboExecutionTarget(targetUrl);
+      if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+      if (effectiveSilent) {
+        appendLog("已连接插件专属后台发博标签页（静默复用，不干扰现有发稿台）", "info");
       }
-      await openWeiboExecutionTarget(initialUrl);
-      if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id);
-      await waitForTabLoaded(weiboTab.id, 15000, true);
-    }
-    if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id);
-    await new Promise((r) => setTimeout(r, 1500));
-    }
 
-    // 检查是否被重定向到了统一登录页
-    const currentWeiboTab = weiboTab ? await chrome.tabs.get(weiboTab.id).catch(() => null) : null;
-    if (currentWeiboTab && currentWeiboTab.url) {
-      const wUrl = currentWeiboTab.url.toLowerCase();
-      if (wUrl.includes("cas.erp.sina.com.cn") || wUrl.includes("passport.weibo.com") || wUrl.includes("login.sina.com.cn") || wUrl.includes("login.php")) {
-        if (runnerWin && runnerWin.id) {
-          await chrome.windows.update(runnerWin.id, {
-            focused: true,
-            left: 150,
-            top: 100,
-            width: 1050,
-            height: 750,
-          }).catch(() => {});
+      if (weiboTab) {
+      if (effectiveSilent && weiboTab?.id && chrome?.tabs?.update) {
+        await chrome.tabs.update(weiboTab.id, { autoDiscardable: false }).catch(() => {});
+      }
+      try {
+        await waitForTabLoaded(weiboTab.id, 15000, true);
+      } catch (loadError) {
+        if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+        if (!/加载超时/.test(String(loadError?.message || loadError)) && !isTabGoneError(loadError)) throw loadError;
+        appendLog("发博页首次加载失败，正在关闭残留页并重开一次", "warn");
+        if (runnerWin?.id) {
+          await chrome.windows.remove(runnerWin.id).catch(() => {});
           runnerWin = null;
-        } else {
-          if (weiboTab?.id) {
+        } else if (weiboTab?.id) {
+          const isManaged = createdSilentWeiboTabIds.has(weiboTab.id) ||
+            weiboTab.id === managedSilentWeiboTabId ||
+            weiboTab.id === managedVisibleWeiboTabId;
+          if (isManaged) {
             createdSilentWeiboTabIds.delete(weiboTab.id);
-            if (weiboTab.id === managedSilentWeiboTabId) {
-              managedSilentWeiboTabId = null;
-              chrome.storage.local.remove?.(["__managedSilentWeiboTabId__"])?.catch?.(() => {});
-            }
+            clearManagedWeiboTabRef(weiboTab.id);
+            await chrome.tabs.remove(weiboTab.id).catch(() => {});
           }
-          await chrome.tabs.update(weiboTab.id, { active: true }).catch(() => {});
         }
-        throw new Error(
-          `微博账号当前未登录（已跳转至登录页），已为您弹出登录窗口，请先扫码/登录后再点发布！`
-        );
+        await openWeiboExecutionTarget(targetUrl);
+        if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+        if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id);
+        try {
+          await waitForTabLoaded(weiboTab.id, 15000, true);
+        } catch (retryLoadError) {
+          if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+          if (!isTabGoneError(retryLoadError)) throw retryLoadError;
+          clearManagedWeiboTabRef(weiboTab?.id);
+          await openWeiboExecutionTarget(targetUrl);
+          if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id);
+          await waitForTabLoaded(weiboTab.id, 15000, true);
+        }
       }
+      if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+      if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
+      await new Promise((r) => setTimeout(r, 1500));
+      if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+      }
+
+      // 检查是否被重定向到了统一登录页
+      const currentWeiboTab = weiboTab ? await chrome.tabs.get(weiboTab.id).catch(() => null) : null;
+      if (currentWeiboTab && currentWeiboTab.url) {
+        const wUrl = currentWeiboTab.url.toLowerCase();
+        if (wUrl.includes("cas.erp.sina.com.cn") || wUrl.includes("passport.weibo.com") || wUrl.includes("login.sina.com.cn") || wUrl.includes("login.php")) {
+          if (runnerWin && runnerWin.id) {
+            await chrome.windows.update(runnerWin.id, {
+              focused: true,
+              left: 150,
+              top: 100,
+              width: 1050,
+              height: 750,
+            }).catch(() => {});
+            runnerWin = null;
+          } else {
+            if (weiboTab?.id) {
+              createdSilentWeiboTabIds.delete(weiboTab.id);
+              if (weiboTab.id === managedSilentWeiboTabId) {
+                managedSilentWeiboTabId = null;
+                chrome.storage.local.remove?.(["__managedSilentWeiboTabId__"])?.catch?.(() => {});
+              }
+            }
+            await chrome.tabs.update(weiboTab.id, { active: true }).catch(() => {});
+          }
+          throw new Error(
+            `微博账号当前未登录（已跳转至登录页），已为您弹出登录窗口，请先扫码/登录后再点发布！`
+          );
+        }
+      }
+      return true;
     }
 
     let successCount = 0;
@@ -6604,14 +9029,30 @@ async function startPipeline(config, reservation = null) {
     async function ensureWeiboTab(targetUrl, forceNew = false) {
       if (!forceNew) {
         try {
-          const existing = weiboTab?.id ? await chrome.tabs.get(weiboTab.id) : null;
-          if (existing && !existing.discarded && existing.status !== "unloaded") return existing;
+          const liveId = weiboTab?.id ? resolveLiveTabId(weiboTab.id) : null;
+          const existing = liveId ? await chrome.tabs.get(liveId) : null;
+          if (existing && !existing.discarded && existing.status !== "unloaded") {
+            if (existing.id && weiboTab && weiboTab.id !== existing.id) {
+              weiboTab = { ...weiboTab, id: existing.id, url: existing.url };
+            }
+            return existing;
+          }
           if (existing) {
-            await chrome.tabs.reload(weiboTab.id).catch(() => {});
-            return await waitForTabLoaded(weiboTab.id, 15000, true);
+            const targetId = existing.id || liveId;
+            await chrome.tabs.reload(targetId).catch((err) => {
+              if (isMissingTabError(err)) throw err;
+            });
+            const loaded = await waitForTabLoaded(targetId, 15000, true);
+            if (loaded?.id && weiboTab) {
+              weiboTab = { ...weiboTab, id: loaded.id, url: loaded.url || weiboTab.url };
+            }
+            if (effectiveSilent && (loaded?.id || targetId)) {
+              await syncAwakeTab(loaded?.id || targetId, true);
+            }
+            return loaded;
           }
         } catch (error) {
-          if (!isMissingTabError(error) && !/已关闭或不存在/.test(String(error?.message || error))) throw error;
+          if (!isTabGoneError(error)) throw error;
         }
       }
       appendLog("发博标签页已关闭，正在重新打开后继续。本次尚未提交发布", "warn");
@@ -6619,14 +9060,47 @@ async function startPipeline(config, reservation = null) {
         await chrome.windows.remove(runnerWin.id).catch(() => {});
         runnerWin = null;
       }
+      if (weiboTab?.id) {
+        createdSilentWeiboTabIds.delete(weiboTab.id);
+        clearManagedWeiboTabRef(weiboTab.id);
+      }
       await openWeiboExecutionTarget(targetUrl);
       if (effectiveSilent && weiboTab?.id) {
         await syncAwakeTab(weiboTab.id);
       }
-      return await waitForTabLoaded(weiboTab.id, 15000, true);
+      try {
+        return await waitForTabLoaded(weiboTab.id, 15000, true);
+      } catch (waitErr) {
+        if (!isTabGoneError(waitErr)) throw waitErr;
+        clearManagedWeiboTabRef(weiboTab?.id);
+        await openWeiboExecutionTarget(targetUrl);
+        if (effectiveSilent && weiboTab?.id) {
+          await syncAwakeTab(weiboTab.id);
+        }
+        return await waitForTabLoaded(weiboTab.id, 15000, true);
+      }
     }
 
-    const { accountAliases = {}, disabledAccounts = [], allowDuplicateBypass: storedAllowBypass = false } = await chrome.storage.local.get(["accountAliases", "disabledAccounts", "allowDuplicateBypass"]);
+    const DEFAULT_ACCOUNT_ALIASES = {
+      "BOOM": "BOOM视频",
+      "对焦": "对焦Focus",
+      "军事": "新浪军事",
+      "健康派": "新浪健康派",
+      "手机": "新浪手机",
+      "出行": "新浪出行",
+      "文旅": "新浪文旅",
+      "AI": "新浪AI",
+      "新浪 AI": "新浪AI",
+      "锐视频": "锐视频RAYVIDEO",
+      "时刻": "时刻TIMEVIDEO",
+      "时刻视频": "时刻TIMEVIDEO",
+      "头条": "手机头条",
+      "资讯": "微资讯",
+    };
+    const { accountAliases: storedAccountAliases, disabledAccounts = [], allowDuplicateBypass: storedAllowBypass = false } = await chrome.storage.local.get(["accountAliases", "disabledAccounts", "allowDuplicateBypass"]);
+    const accountAliases = (storedAccountAliases && typeof storedAccountAliases === "object" && !Array.isArray(storedAccountAliases))
+      ? storedAccountAliases
+      : DEFAULT_ACCOUNT_ALIASES;
     const allowDuplicateBypass = Boolean(config.allowDuplicateBypass ?? storedAllowBypass);
     if (allowDuplicateBypass) {
       appendLog("⚠️ 已开启【临时放行同文案重发】：本次将跳过 15 分钟防重锁与 12 小时同文案拦截", "warn");
@@ -6666,19 +9140,23 @@ async function startPipeline(config, reservation = null) {
       }
       return resolved;
     };
+    const pickPrimarySlashAccount = (segment) => {
+      const slashParts = String(segment || "").split(/[/／]+/).map((s) => s.trim()).filter(Boolean);
+      return slashParts[0] || "";
+    };
     const resolveAccountList = (rawAccount) => {
       const rawAcct = String(rawAccount || "").trim();
       if (!rawAcct) return [];
       const directAlias = lookupAccountAlias(rawAcct) || lookupAccountAlias(stripAcctSuffix(rawAcct));
       if (directAlias) return [directAlias];
-      const parts = rawAcct.split(/[/、，,\r\n+]+/).map((p) => p.trim()).filter(Boolean);
-      if (parts.length <= 1) return [resolveSingleAccountName(rawAcct)];
+      const parts = rawAcct.split(/[、，,\r\n+]+/).map((p) => pickPrimarySlashAccount(p)).filter(Boolean);
+      if (parts.length <= 1) return [resolveSingleAccountName(parts[0] || rawAcct)];
       const resolved = [];
       for (const part of parts) {
         const r = resolveSingleAccountName(part);
         if (r && !resolved.includes(r)) resolved.push(r);
       }
-      return resolved.length > 0 ? resolved : [resolveSingleAccountName(rawAcct)];
+      return resolved.length > 0 ? resolved : [resolveSingleAccountName(parts[0] || rawAcct)];
     };
     const resolveAccountName = (rawAccount) => {
       const list = resolveAccountList(rawAccount);
@@ -6700,6 +9178,9 @@ async function startPipeline(config, reservation = null) {
       if (job.aborted) throw new Error("流水线已手动取消");
 
       const task = { ...tasks[i] };
+      if (config.__startedScheduleIds && typeof config.__startedScheduleIds.add === "function" && task.id) {
+        config.__startedScheduleIds.add(task.id);
+      }
       const taskDryRun = config.useTaskDryRun ? task.dryRun !== false : dryRun;
       if (typeof task.content !== "string" || !task.content.trim()) throw new Error("待发任务正文为空或格式无效");
 
@@ -6731,11 +9212,13 @@ async function startPipeline(config, reservation = null) {
         if (taskDryRun || (t.poll && Array.isArray(t.poll.options) && t.poll.options.length >= 2)) return null;
         const normBody = String(t.content || "").trim();
         if (!normBody) return null;
+        const normRepost = String(t.repostUrl || "").trim();
         const nowTs = Date.now();
         return allReceipts.find((item) =>
-          item && item.mode === "真实发布" && item.postUrl &&
+          item && ((item.mode === "真实发布" && item.postUrl) || item.mode === "散列发布") &&
           item.resolvedAccount === rAcct &&
           String(item.fullContent || "").trim() === normBody &&
+          String(item.repostUrl || "").trim() === normRepost &&
           (!item.timestamp || (nowTs - item.timestamp < 12 * 60 * 60 * 1000))
         ) || null;
       };
@@ -6751,7 +9234,8 @@ async function startPipeline(config, reservation = null) {
         } else if (!allowDuplicateBypass) {
           const recentDup = findRecentLedgerDuplicate(task, acct);
           if (recentDup) {
-            throw new Error(`已拦截重复发博：账号 [${acct || "默认"}] 12小时内已发布过相同文案 (${recentDup.postUrl})`);
+            const dupRef = recentDup.postUrl ? ` (${recentDup.postUrl})` : " (散列发布)";
+            throw new Error(`已拦截重复发博：账号 [${acct || "默认"}] 12小时内已发布过相同文案${dupRef}`);
           }
         }
       }
@@ -6845,9 +9329,29 @@ async function startPipeline(config, reservation = null) {
       let currentDocTab = null;
       if (taskDocUrl) {
         try {
-          currentDocTab = await findOrCreateTab(taskDocUrl.split("?")[0], taskDocUrl, false);
+          let docTabCreated = false;
+          currentDocTab = await findOrCreateTab(taskDocUrl.split("?")[0], taskDocUrl, false, () => {
+            docTabCreated = true;
+          });
           if (currentDocTab?.id) {
-            await waitForTabLoaded(currentDocTab.id, 15000, false).catch(() => {});
+            const expectNav = docTabCreated || Boolean(currentDocTab.discarded || currentDocTab.status === "unloaded");
+            let docTabReady = true;
+            await waitForTabLoaded(currentDocTab.id, 15000, expectNav).catch(async (waitErr) => {
+              docTabReady = false;
+              if (!isTabGoneError(waitErr)) return;
+              let retryCreated = false;
+              currentDocTab = await findOrCreateTab(taskDocUrl.split("?")[0], taskDocUrl, false, () => {
+                retryCreated = true;
+              }).catch(() => null);
+              if (currentDocTab?.id) {
+                const retryExpectNav = retryCreated || Boolean(currentDocTab.discarded || currentDocTab.status === "unloaded");
+                await waitForTabLoaded(currentDocTab.id, 15000, retryExpectNav).catch(() => {});
+                if (retryExpectNav) docTabReady = true;
+              }
+            });
+            if (currentDocTab?.id && expectNav && docTabReady && !isDingTalkDocUrl(taskDocUrl)) {
+              verifySession.freshDocs.set(`${taskDocUrl.split("#")[0]}|${taskSheetId || ""}`, { tabId: currentDocTab.id, ts: Date.now() });
+            }
           }
         } catch (_) {}
       }
@@ -6855,6 +9359,9 @@ async function startPipeline(config, reservation = null) {
       // 准备配图物料数据 (同批次仅拉取 1 次)
       if (task.imgUrls && task.imgUrls.length > 0) {
         appendLog(`正在提取 [${taskDocName}] 第 ${task.row} 行的 ${task.imgUrls.length} 张配图物料...`, "info");
+        if (currentDocTab && currentDocTab.id && batchItems.some((b) => (b.task.imgUrls || []).slice(0, 9).some((u) => String(u || "").startsWith("tdimg://")))) {
+          await applyResolvedDriveUrlsToTasks(currentDocTab.id, taskDocUrl, batchItems.map((b) => b.task)).catch(() => {});
+        }
         const wantedUrls = task.imgUrls.slice(0, 9);
         let imagesData = [];
         if (currentDocTab && currentDocTab.id) {
@@ -6871,6 +9378,7 @@ async function startPipeline(config, reservation = null) {
           if (item && item.url && item.dataUrl) byUrl.set(item.url, item);
         }
         for (const imageUrl of wantedUrls) {
+          if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
           if (byUrl.has(imageUrl)) continue;
           let item = await fetchImageAsBase64(imageUrl);
           if ((!item || !item.dataUrl) && currentDocTab?.id) {
@@ -6887,7 +9395,12 @@ async function startPipeline(config, reservation = null) {
         task.imagesData = imagesData;
         const expectedImages = wantedUrls.length;
         if (imagesData.length !== expectedImages) {
-          throw new Error(`第 ${task.row} 行配图提取不完整 (${imagesData.length}/${expectedImages} 张)，已阻断发送以免丢图`);
+          const missingUrls = wantedUrls.filter((u) => !byUrl.has(u));
+          const missingPreview = missingUrls.map((u) => String(u).slice(0, 120)).join(" | ");
+          if (missingPreview) {
+            appendLog(`第 ${task.row} 行配图拉取失败明细: ${missingPreview}`, "error");
+          }
+          throw new Error(`第 ${task.row} 行配图提取不完整 (${imagesData.length}/${expectedImages} 张)，已阻断发送以免丢图${missingPreview ? ` [${missingPreview}]` : ""}`);
         }
         appendLog(`第 ${task.row} 行配图就绪 (${imagesData.length}/${expectedImages} 张)`, "success");
       } else {
@@ -6895,7 +9408,7 @@ async function startPipeline(config, reservation = null) {
       }
 
       const targetFlowUrl = isPoll ? weiboHomeUrl : platformUrl;
-      const submitToken = `${job.id}_${i}_${Date.now()}`;
+      let submitToken = `${job.id}_${i}_${Date.now()}`;
       const taskForPost = Object.assign({}, task, {
         account: allBatchAccountsToPost[0] || resolvedAccount,
         accounts: allBatchAccountsToPost.length > 1 ? allBatchAccountsToPost : undefined,
@@ -6906,7 +9419,10 @@ async function startPipeline(config, reservation = null) {
 
       if (!taskDryRun && !previousReceipt) {
         try {
-          await verifyCurrentDocumentTasks(currentDocTab, batchItems, resolveAccountName);
+          const verifyRes = await verifyCurrentDocumentTasks(currentDocTab, batchItems, resolveAccountName, verifySession);
+          if (verifyRes?.tabId && currentDocTab?.id !== verifyRes.tabId) {
+            currentDocTab = { ...(currentDocTab || {}), id: verifyRes.tabId };
+          }
         } catch (verifyErr) {
           const vMsg = verifyErr?.message || String(verifyErr);
           for (const bItem of batchItems) {
@@ -6934,7 +9450,10 @@ async function startPipeline(config, reservation = null) {
       if (!taskDryRun && !isPoll && !previousReceipt && !allowDuplicateBypass) {
         for (const bItem of batchItems) {
           for (const acct of (bItem.accountsToPost || [])) {
-            const lockKey = `post::${acct}::${String(bItem.task.content || "").trim()}`;
+            const repostKey = String(bItem.task.repostUrl || "").trim();
+            const lockKey = repostKey
+              ? `post::${acct}::${repostKey}::${String(bItem.task.content || "").trim()}`
+              : `post::${acct}::${String(bItem.task.content || "").trim()}`;
             const claimed = await claimPublishTaskLock(lockKey, 15 * 60 * 1000);
             if (!claimed) {
               for (const prevKey of contentLockKeys) {
@@ -6954,7 +9473,9 @@ async function startPipeline(config, reservation = null) {
 
       if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
       if (!previousReceipt) {
+        const justOpenedWeiboTab = await ensureInitialWeiboOpened(targetFlowUrl);
         await ensureWeiboTab(targetFlowUrl);
+        if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
         if (isPoll || !isSilent) {
           await chrome.tabs.update(weiboTab.id, { active: true }).catch(() => {});
           if (weiboTab.windowId) {
@@ -6965,7 +9486,7 @@ async function startPipeline(config, reservation = null) {
         const curUrl = String((curTab && curTab.url) || "").toLowerCase();
         const needRedirect = isPoll
           ? (!curUrl.includes("weibo.com") || curUrl.includes("ai-publish-platform") || curUrl.includes("visitor"))
-          : (!curUrl.includes("ai-publish-platform.weibo.com/#/post") || curUrl.includes("taskId="));
+          : (!curUrl.includes("ai-publish-platform.weibo.com/#/post") || curUrl.includes("taskid="));
         if (needRedirect) {
           appendLog(`正在就绪${isPoll ? "微博主站首页 (原生投票引擎·前台可见)" : "发稿中台"}发博页环境 [${i + 1}/${total}]...`, "info");
           await chrome.tabs.update(weiboTab.id, { url: targetFlowUrl, active: isPoll || !isSilent }).catch(() => {});
@@ -6976,6 +9497,24 @@ async function startPipeline(config, reservation = null) {
             appendLog("发博页加载超时或标签页已失效，正在重开一次", "warn");
             await ensureWeiboTab(targetFlowUrl, true);
           }
+          if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
+          await new Promise((r) => setTimeout(r, 1200));
+        } else if (!isPoll && i > 0 && !justOpenedWeiboTab) {
+          // 连续发博任务之间强制刷新发稿页，彻底清空上一条任务的勾选账号、配图与表单状态
+          appendLog(`正在重置发稿中台页面状态 [${i + 1}/${total}]...`, "info");
+          if (typeof chrome.tabs?.reload === "function") {
+            await chrome.tabs.reload(weiboTab.id).catch(() => {});
+          } else {
+            await chrome.tabs.update(weiboTab.id, { url: targetFlowUrl, active: !isSilent }).catch(() => {});
+          }
+          try {
+            await waitForTabLoaded(weiboTab.id, 15000, true);
+          } catch (loadError) {
+            if (!/加载超时|已关闭或不存在/.test(String(loadError?.message || loadError))) throw loadError;
+            appendLog("发博页重置超时或标签页已失效，正在重开一次", "warn");
+            await ensureWeiboTab(targetFlowUrl, true);
+          }
+          if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
           await new Promise((r) => setTimeout(r, 1200));
         }
       }
@@ -6999,6 +9538,118 @@ async function startPipeline(config, reservation = null) {
         });
         pendingIds.forEach((id) => activePendingSubmissionIds.delete(id));
         pendingIds = [];
+      };
+      const cancelTimedOutPageScript = async (tokenToCancel = submitToken, cancelWholeJob = false) => {
+        if (!weiboTab?.id || typeof chrome?.scripting?.executeScript !== "function") return;
+        await chrome.scripting.executeScript({
+          target: { tabId: resolveLiveTabId(weiboTab.id) },
+          world: "MAIN",
+          func: (cancelId, cancelToken, markJob) => {
+            try {
+              window.__weiboSyncCancelledTokens = window.__weiboSyncCancelledTokens || {};
+              if (cancelToken) window.__weiboSyncCancelledTokens[cancelToken] = true;
+              if (markJob && cancelId) {
+                window.__weiboSyncCancelledJobs = window.__weiboSyncCancelledJobs || {};
+                window.__weiboSyncCancelledJobs[cancelId] = true;
+              }
+            } catch (_) {}
+          },
+          args: [job.id, tokenToCancel, cancelWholeJob],
+        }).catch(() => {});
+      };
+      const inspectSubmissionAfterInjectError = async (rawErr) => {
+        const errMsg = String(rawErr?.message || rawErr || "");
+        if (errMsg.includes("超时")) {
+          await cancelTimedOutPageScript(submitToken, true);
+        } else if (errMsg.includes("空结果") || errMsg.includes("Frame")) {
+          await cancelTimedOutPageScript(submitToken, false);
+        }
+        const isWeiboLoginUrl = (u) => {
+          const s = String(u || "").toLowerCase();
+          return s.includes("cas.erp.sina.com.cn") || s.includes("passport.weibo.com") || s.includes("login.sina.com.cn") || s.includes("login.php");
+        };
+        let checkSubmitRes = null;
+        let lastTabDiag = "";
+        let loginRedirectUrl = "";
+        let reopenedForCheck = false;
+        for (let chk = 0; chk < 3; chk++) {
+          let curTab = weiboTab?.id ? await chrome.tabs.get(resolveLiveTabId(weiboTab.id)).catch(() => null) : null;
+          if (!curTab && !reopenedForCheck && (errMsg.includes("Frame") || errMsg.includes("Cannot access"))) {
+            reopenedForCheck = true;
+            await ensureWeiboTab(platformUrl, true).catch(() => {});
+            curTab = weiboTab?.id ? await chrome.tabs.get(resolveLiveTabId(weiboTab.id)).catch(() => null) : null;
+          }
+          if (curTab?.id) {
+            weiboTab = { ...weiboTab, id: curTab.id, url: curTab.url };
+            lastTabDiag = `url=${String(curTab.url || "").slice(0, 80)}, status=${curTab.status || "空"}, discarded=${Boolean(curTab.discarded)}`;
+            if (isWeiboLoginUrl(curTab.url)) {
+              if (chk < 2) {
+                await new Promise((r) => setTimeout(r, 1200));
+                continue;
+              }
+              loginRedirectUrl = curTab.url;
+              break;
+            }
+          }
+          if (!weiboTab?.id) break;
+          await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
+          await new Promise((r) => setTimeout(r, 600));
+          checkSubmitRes = await executeInTabDirect(
+            weiboTab.id,
+            (expectedToken) => {
+              const stageObj = window.__weiboSyncPostStage;
+              const postStage = stageObj && (!stageObj.submitToken || stageObj.submitToken === expectedToken)
+                ? String(stageObj.stage || "")
+                : "";
+              try {
+                const host = String(window.location?.hostname || "").toLowerCase();
+                if (host && host !== "ai-publish-platform.weibo.com") {
+                  return { submitted: null, unknown: true, reason: `cross_host:${host}`, stage: postStage };
+                }
+                let readableStores = 0;
+                const checkStore = (store) => {
+                  if (!store) return false;
+                  const raw = store.getItem("__weiboSyncLastSubmit");
+                  readableStores++;
+                  if (!raw) return false;
+                  const data = JSON.parse(raw);
+                  return !!(data && data.submitToken === expectedToken && (Date.now() - data.ts < 180000));
+                };
+                const submitted = checkStore(typeof sessionStorage !== "undefined" ? sessionStorage : null)
+                  || checkStore(typeof localStorage !== "undefined" ? localStorage : null);
+                if (submitted) return { submitted: true, stage: postStage };
+                if (readableStores === 0) return { submitted: null, unknown: true, reason: "no_storage", stage: postStage };
+                return { submitted: false, stage: postStage };
+              } catch (_) {
+                return { submitted: null, unknown: true, reason: "storage_error", stage: postStage };
+              }
+            },
+            [submitToken],
+            "MAIN",
+            platformUrl,
+            true,
+            () => job.aborted,
+            12000
+          ).catch(() => null);
+          if (checkSubmitRes?.unknown && isWeiboLoginUrl(checkSubmitRes.reason)) {
+            if (chk < 2) {
+              await new Promise((r) => setTimeout(r, 1200));
+              continue;
+            }
+            loginRedirectUrl = checkSubmitRes.reason;
+            break;
+          }
+          if (checkSubmitRes && (typeof checkSubmitRes.submitted === "boolean" || checkSubmitRes.unknown)) break;
+        }
+        return { errMsg, checkSubmitRes, lastTabDiag, loginRedirectUrl };
+      };
+      const applySubmittedRecoveryResult = (errMsg) => {
+        if (taskForPost.scatterPublish) {
+          appendLog("检测到发稿中台已提交散列发布（无需取链），跳过结果页与微博列表核对", "info");
+          return { ok: true, postUrl: "", postUrlsByAccount: {}, postEntries: [], scatterPublish: true, skipLinkExtraction: true, dryRun: false, submitted: true, accountMatched: true };
+        }
+        appendLog(`检测到发稿中台在点击发布后发生页面跳转/刷新 (${errMsg})，留在当前页复制结果链接...`, "warn");
+        return { ok: false, submitted: true, error: errMsg };
       };
       try {
         if (previousReceipt) {
@@ -7027,12 +9678,13 @@ async function startPipeline(config, reservation = null) {
                 "MAIN",
                 platformUrl,
                 true,
-                () => job.aborted
+                () => job.aborted,
+                15000
               );
             } catch (probeErr) {
               const pMsg = probeErr.message || "";
-              if (isMissingTabError(probeErr) || /已关闭或不存在/.test(pMsg)) {
-                await ensureWeiboTab(platformUrl);
+              if (isMissingTabError(probeErr) || /已关闭或不存在|页面脚本执行超时/.test(pMsg)) {
+                await ensureWeiboTab(platformUrl, /页面脚本执行超时/.test(pMsg));
                 continue;
               }
               if (pMsg.includes("登录页") || pMsg.includes("cas.erp.sina.com.cn")) {
@@ -7105,7 +9757,7 @@ async function startPipeline(config, reservation = null) {
         const errMsg = String(err?.message || err || "");
         if (errMsg.includes("登录页") || errMsg.includes("cas.erp.sina.com.cn")) {
           postRes = { ok: false, needLogin: true, error: errMsg };
-        } else if (!postRes && (isMissingTabError(err) || errMsg.includes("已关闭或不存在，无法继续注入"))) {
+        } else if (!postRes && !errMsg.includes("executeScript 注入异常") && (isMissingTabError(err) || errMsg.includes("已关闭或不存在，无法继续注入") || errMsg.includes("不存在或已被关闭"))) {
           try {
             appendLog("发博标签页在注入前被关闭，正在自动重开后继续发布...", "warn");
             await ensureWeiboTab(targetFlowUrl, true);
@@ -7121,50 +9773,52 @@ async function startPipeline(config, reservation = null) {
             );
             postErr = null;
           } catch (reopenErr) {
+            const reopenMsg = String(reopenErr?.message || reopenErr || "");
             postErr = reopenErr;
+            if (/登录页|cas\.erp\.sina\.com\.cn/.test(reopenMsg)) {
+              postRes = { ok: false, needLogin: true, error: reopenMsg };
+              postErr = null;
+            } else if (!taskDryRun && !isPoll && /空结果|Frame|Cannot access|超时/.test(reopenMsg)) {
+              const reopenInspect = await inspectSubmissionAfterInjectError(reopenErr).catch(() => null);
+              if (reopenInspect?.loginRedirectUrl) {
+                postRes = {
+                  ok: false,
+                  needLogin: true,
+                  error: `发稿中台在注入期间已跳转至登录页（登录态可能已过期）[${reopenInspect.loginRedirectUrl}]，请扫码登录后重试`,
+                };
+                postErr = null;
+              } else if (reopenInspect?.checkSubmitRes?.submitted) {
+                postRes = applySubmittedRecoveryResult(reopenMsg);
+                postErr = null;
+              } else if (reopenInspect) {
+                const stInfo = reopenInspect.checkSubmitRes?.stage ? `, stage=${reopenInspect.checkSubmitRes.stage}` : "";
+                const rsn = reopenInspect.checkSubmitRes?.reason ? `, check=${reopenInspect.checkSubmitRes.reason}` : "";
+                postErr = new Error(`${reopenMsg} [retry=reopen, ${reopenInspect.lastTabDiag || "tab已关闭"}${rsn}${stInfo}]`);
+              }
+            }
           }
         } else if (!postRes && !taskDryRun && !isPoll && (errMsg.includes("空结果") || errMsg.includes("Frame") || errMsg.includes("Cannot access") || errMsg.includes("超时"))) {
           try {
-            let checkSubmitRes = null;
-            for (let chk = 0; chk < 3; chk++) {
-              await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
-              await new Promise((r) => setTimeout(r, 600));
-              checkSubmitRes = await executeInTabDirect(
-                weiboTab.id,
-                (expectedToken) => {
-                  try {
-                    const checkStore = (store) => {
-                      if (!store) return false;
-                      const raw = store.getItem("__weiboSyncLastSubmit");
-                      if (!raw) return false;
-                      const data = JSON.parse(raw);
-                      return !!(data && data.submitToken === expectedToken && (Date.now() - data.ts < 90000));
-                    };
-                    const submitted = checkStore(typeof sessionStorage !== "undefined" ? sessionStorage : null)
-                      || checkStore(typeof localStorage !== "undefined" ? localStorage : null);
-                    return { submitted };
-                  } catch (_) {
-                    return { submitted: false };
-                  }
-                },
-                [submitToken],
-                "MAIN",
-                platformUrl,
-                true,
-                () => job.aborted
-              ).catch(() => null);
-              if (checkSubmitRes && typeof checkSubmitRes.submitted === "boolean") break;
-            }
-            if (checkSubmitRes && checkSubmitRes.submitted) {
-              appendLog("检测到发稿中台在点击发布后发生页面跳转/刷新，留在当前页复制结果链接...", "warn");
-              postRes = { ok: false, submitted: true, error: errMsg };
+            const { checkSubmitRes, lastTabDiag, loginRedirectUrl } = await inspectSubmissionAfterInjectError(err);
+            if (loginRedirectUrl) {
+              postRes = {
+                ok: false,
+                needLogin: true,
+                error: `发稿中台在注入期间已跳转至登录页（登录态可能已过期）[${loginRedirectUrl}]，请扫码登录后重试`,
+              };
+            } else if (checkSubmitRes && checkSubmitRes.submitted) {
+              postRes = applySubmittedRecoveryResult(errMsg);
             } else if (checkSubmitRes && checkSubmitRes.submitted === false) {
               if (errMsg.includes("空结果") || errMsg.includes("Frame")) {
                 appendLog("检测到发稿中台页面刷新/跳转且未触发提交，正在等待页面就绪后重试一次...", "warn");
                 await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
                 let retryReady = null;
                 for (let probe = 0; probe < 5; probe++) {
-                  if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
+                  if (job.aborted) {
+                    await clearPendingSubmission();
+                    contentSubmitted = false;
+                    throw new Error("流水线已手动取消，未提交本条发布");
+                  }
                   retryReady = await executeInTabDirect(
                     weiboTab.id,
                     directCheckWeiboPlatformReady,
@@ -7172,7 +9826,8 @@ async function startPipeline(config, reservation = null) {
                     "MAIN",
                     platformUrl,
                     true,
-                    () => job.aborted
+                    () => job.aborted,
+                    15000
                   ).catch(() => null);
                   if (retryReady?.needLogin || (retryReady && retryReady.ready !== false)) break;
                   await new Promise((r) => setTimeout(r, 800));
@@ -7180,6 +9835,9 @@ async function startPipeline(config, reservation = null) {
                 if (retryReady?.needLogin) {
                   postRes = { ok: false, needLogin: true, error: retryReady.error };
                 } else {
+                  if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
+                  submitToken = `${job.id}_${i}_retry_${Date.now()}`;
+                  taskForPost.__submitToken = submitToken;
                   postRes = await executeInTabDirect(
                     weiboTab.id,
                     directPostToWeiboPlatform,
@@ -7194,18 +9852,47 @@ async function startPipeline(config, reservation = null) {
               } else {
                 // 后台超时不会取消页内脚本；未发现标记不能证明没有提交。
                 // 保留待核对证据，只有页面函数明确返回 submitted:false 才允许解除防重。
-                postRes = { ok: false, error: errMsg };
+                postRes = {
+                  ok: false,
+                  error: checkSubmitRes.stage ? `${errMsg} [stage=${checkSubmitRes.stage}]` : errMsg,
+                };
               }
+            } else {
+              const stageInfo = checkSubmitRes?.stage ? `, stage=${checkSubmitRes.stage}` : "";
+              const diagSuffix = ` [${lastTabDiag || "tab已关闭"}${checkSubmitRes?.reason ? `, check=${checkSubmitRes.reason}` : ""}${stageInfo}]`;
+              postErr = new Error(`${errMsg}${diagSuffix}`);
             }
           } catch (retryErr) {
+            const retryMsg = String(retryErr?.message || retryErr || "");
             postErr = retryErr;
+            if (/登录页|cas\.erp\.sina\.com\.cn/.test(retryMsg)) {
+              postRes = { ok: false, needLogin: true, error: retryMsg };
+              postErr = null;
+            } else if (!taskDryRun && /空结果|Frame|Cannot access|超时/.test(retryMsg)) {
+              const retryInspect = await inspectSubmissionAfterInjectError(retryErr).catch(() => null);
+              if (retryInspect?.loginRedirectUrl) {
+                postRes = {
+                  ok: false,
+                  needLogin: true,
+                  error: `发稿中台在注入期间已跳转至登录页（登录态可能已过期）[${retryInspect.loginRedirectUrl}]，请扫码登录后重试`,
+                };
+                postErr = null;
+              } else if (retryInspect?.checkSubmitRes?.submitted) {
+                postRes = applySubmittedRecoveryResult(retryMsg);
+                postErr = null;
+              } else if (retryInspect) {
+                const stInfo = retryInspect.checkSubmitRes?.stage ? `, stage=${retryInspect.checkSubmitRes.stage}` : "";
+                const rsn = retryInspect.checkSubmitRes?.reason ? `, check=${retryInspect.checkSubmitRes.reason}` : "";
+                postErr = new Error(`${retryMsg} [retry=1, ${retryInspect.lastTabDiag || "tab已关闭"}${rsn}${stInfo}]`);
+              }
+            }
           }
         } else if (!postRes && taskDryRun && !isPoll && (errMsg.includes("空结果") || errMsg.includes("Frame") || errMsg.includes("未关闭的弹窗"))) {
           try {
             appendLog(`检测到发稿中台${errMsg.includes("未关闭的弹窗") ? "残留弹窗" : "页面刷新跳转"}（安全演练未提交），正在等待就绪并重试一次...`, "warn");
             await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
             await chrome.tabs.update(weiboTab.id, { url: platformUrl }).catch(() => {});
-            await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
+            await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
             await new Promise((r) => setTimeout(r, 1000));
             const retryReady = await executeInTabDirect(
               weiboTab.id,
@@ -7238,7 +9925,7 @@ async function startPipeline(config, reservation = null) {
 
       // 取消连续重载后，上一批或复用的旧后台标签页可能残留结果弹窗或账号禁用态；命中时强刷发博页再重试一次，避免整批中断
       if (!isPoll && !previousReceipt && postRes && postRes.ok === false && postRes.submitted === false
-          && /未关闭的弹窗|已定位但未能勾选|未在发稿中台各分类下找到目标账号/.test(String(postRes.error || "")) && weiboTab?.id) {
+          && /未关闭的弹窗|已定位但未能勾选|未在发稿中台各分类下找到目标账号|检测到残留已选账号/.test(String(postRes.error || "")) && weiboTab?.id) {
         const isPopupRemain = /未关闭的弹窗/.test(String(postRes.error || ""));
         appendLog(
           isPopupRemain
@@ -7246,34 +9933,97 @@ async function startPipeline(config, reservation = null) {
             : "检测到复用发稿页状态异常（账号禁用或未就绪），正在重载发博页后重试一次...",
           "warn"
         );
-        if (typeof chrome.tabs?.reload === "function") {
-          await chrome.tabs.reload(weiboTab.id).catch(() => {});
-        } else {
-          await chrome.tabs.update(weiboTab.id, { url: platformUrl }).catch(() => {});
+        try {
+          if (typeof chrome.tabs?.reload === "function") {
+            await chrome.tabs.reload(weiboTab.id).catch((err) => {
+              if (isMissingTabError(err)) throw err;
+            });
+          } else {
+            await chrome.tabs.update(weiboTab.id, { url: platformUrl }).catch((err) => {
+              if (isMissingTabError(err)) throw err;
+            });
+          }
+          await waitForTabLoaded(weiboTab.id, 12000, true).catch((err) => {
+            if (isTabGoneError(err)) throw err;
+          });
+          if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
+          await new Promise((r) => setTimeout(r, 1200));
+          postRes = null;
+          postRes = await executeInTabDirect(
+            weiboTab.id,
+            directPostToWeiboPlatform,
+            [taskForPost, taskDryRun],
+            "MAIN",
+            platformUrl,
+            false,
+            () => job.aborted
+          );
+          postErr = null;
+        } catch (retryErr) {
+          let popupRetryFinalErr = null;
+          if (isTabGoneError(retryErr)) {
+            appendLog("发博标签页在重试期间被关闭，正在自动重开后继续发布...", "warn");
+            try {
+              await ensureWeiboTab(platformUrl, true);
+              await new Promise((r) => setTimeout(r, 800));
+              postRes = null;
+              postRes = await executeInTabDirect(
+                weiboTab.id,
+                directPostToWeiboPlatform,
+                [taskForPost, taskDryRun],
+                "MAIN",
+                platformUrl,
+                false,
+                () => job.aborted
+              );
+              postErr = null;
+            } catch (reopenErr) {
+              postErr = reopenErr;
+              popupRetryFinalErr = reopenErr;
+            }
+          } else {
+            postErr = retryErr;
+            popupRetryFinalErr = retryErr;
+          }
+          if (popupRetryFinalErr) {
+            const pErrMsg = String(popupRetryFinalErr?.message || popupRetryFinalErr || "");
+            if (/登录页|cas\.erp\.sina\.com\.cn/.test(pErrMsg)) {
+              postRes = { ok: false, needLogin: true, error: pErrMsg };
+              postErr = null;
+            } else if (!taskDryRun && /空结果|Frame|Cannot access|超时/.test(pErrMsg)) {
+              const pInspect = await inspectSubmissionAfterInjectError(popupRetryFinalErr).catch(() => null);
+              if (pInspect?.loginRedirectUrl) {
+                postRes = {
+                  ok: false,
+                  needLogin: true,
+                  error: `发稿中台在注入期间已跳转至登录页（登录态可能已过期）[${pInspect.loginRedirectUrl}]，请扫码登录后重试`,
+                };
+                postErr = null;
+              } else if (pInspect?.checkSubmitRes?.submitted) {
+                postRes = applySubmittedRecoveryResult(pErrMsg);
+                postErr = null;
+              } else if (pInspect) {
+                const stInfo = pInspect.checkSubmitRes?.stage ? `, stage=${pInspect.checkSubmitRes.stage}` : "";
+                const rsn = pInspect.checkSubmitRes?.reason ? `, check=${pInspect.checkSubmitRes.reason}` : "";
+                postErr = new Error(`${pErrMsg} [retry=popup, ${pInspect.lastTabDiag || "tab已关闭"}${rsn}${stInfo}]`);
+              }
+            }
+          }
         }
-        await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
-        await new Promise((r) => setTimeout(r, 1200));
-        postRes = await executeInTabDirect(
-          weiboTab.id,
-          directPostToWeiboPlatform,
-          [taskForPost, taskDryRun],
-          "MAIN",
-          platformUrl,
-          false,
-          () => job.aborted
-        );
-        postErr = null;
       }
 
-      if (pendingIds.length && postRes?.submitted === false) {
+      const isProvenPreInjectionFailure = !postRes && postErr && /未注入发布操作|已阻断注入|已关闭或不存在，无法继续注入|不存在或已被关闭|未提交本条发布/.test(String(postErr?.message || postErr || ""));
+      if (pendingIds.length && ((postRes?.submitted === false && !/已拦截重复提交/.test(String(postRes?.error || ""))) || isProvenPreInjectionFailure)) {
         await clearPendingSubmission();
         contentSubmitted = false;
       }
 
       if (postRes && postRes.needLogin) {
-        // 登录页意味着发布按钮从未被点击，预占的待确认记录可安全撤销，避免污染台账。
-        if (pendingIds.length && !contentSubmitted) {
-          await clearPendingSubmission();
+        // 登录页意味着发布按钮从未被点击，预占的待确认记录与内容锁可安全撤销，避免污染台账。
+        if (postRes.submitted !== true) {
+          if (pendingIds.length) {
+            await clearPendingSubmission();
+          }
           contentSubmitted = false;
         }
         if (runnerWin && runnerWin.id) {
@@ -7286,6 +10036,7 @@ async function startPipeline(config, reservation = null) {
           }).catch(() => {});
           runnerWin = null; // 保留窗口让用户扫码，不在 finally 关闭
         } else if (weiboTab?.id) {
+          clearManagedWeiboTabRef(weiboTab.id);
           createdSilentWeiboTabIds.delete(weiboTab.id);
           await chrome.tabs.update(weiboTab.id, { active: true }).catch(() => {});
           if (weiboTab.windowId) {
@@ -7295,15 +10046,18 @@ async function startPipeline(config, reservation = null) {
         throw new Error(postRes.error || "微博当前未登录，请扫码后重试！");
       }
 
-      // 关键兜底：如果未直接拿到 postUrl，且非演练模式、非首页投票模式（发博后弹窗未捕获或页面切到 #/wb-list）
-      if (postRes?.submitted === true && (!postRes.ok || !postRes.postUrl) && !taskDryRun && !isPoll && weiboTab?.id) {
+      const isScatterMode = Boolean(task.scatterPublish || postRes?.scatterPublish || postRes?.skipLinkExtraction);
+      // 关键兜底：如果未直接拿到 postUrl，且非演练模式、非首页投票模式、非散列发布（发博后弹窗未捕获或页面切到 #/wb-list）
+      if (postRes?.submitted === true && (!postRes.ok || !postRes.postUrl) && !taskDryRun && !isPoll && !isScatterMode && weiboTab?.id) {
         appendLog("发稿中台已响应提交，留在当前发布结果页复制链接，不跳微博列表", "info");
         let copyErrDetail = "";
         let listErrDetail = "";
         try {
           let recovered = null;
+          let wbListFirstAcctExhausted = false;
           await waitForTabLoaded(weiboTab.id, 12000, false).catch(() => {});
-          for (let copyPoll = 0; copyPoll < 4 && !(recovered && recovered.ok && recovered.postUrl); copyPoll++) {
+          for (let copyPoll = 0; copyPoll < 2 && !(recovered && recovered.ok && recovered.postUrl); copyPoll++) {
+            let copyThrewFatal = false;
             try {
               recovered = await executeInTabDirect(
                 weiboTab.id,
@@ -7312,16 +10066,21 @@ async function startPipeline(config, reservation = null) {
                 "MAIN",
                 "",
                 false,
-                () => job.aborted
+                null,
+                55000
               );
             } catch (copyErr) {
               console.warn("当前发布结果页复制链接异常:", copyErr);
               copyErrDetail = copyErr?.message || String(copyErr);
+              if (/超时|已关闭|不存在|登录页/.test(copyErrDetail)) {
+                copyThrewFatal = true;
+              }
             }
+            if (copyThrewFatal) break;
             if (!(recovered && recovered.ok && recovered.postUrl)) {
               const recErr = String(recovered?.error || "");
-              // 若已明确停在编辑页或被平台弹窗拦截，最多复检 1 次即转入微博列表兜底，避免空等 ~79 秒
-              if (copyPoll >= 1 && (recErr.includes("停在编辑页") || recErr.includes("平台提示拦截"))) {
+              // directCopyPublishPageResult 内部已轮询；若已明确停在编辑页或被平台弹窗拦截，立即转入微博列表兜底
+              if (recErr.includes("停在编辑页") || recErr.includes("平台提示拦截")) {
                 copyErrDetail = recErr;
                 break;
               }
@@ -7335,23 +10094,39 @@ async function startPipeline(config, reservation = null) {
           if (!(recovered && recovered.ok && recovered.postUrl)) {
             appendLog(`当前发布页未提取到链接(${copyErrDetail || "无详情"})，转入中台【微博列表】严格核对回执...`, "warn");
             const wbListUrl = "https://ai-publish-platform.weibo.com/#/wb-list";
-            await chrome.tabs.update(weiboTab.id, { url: wbListUrl }).catch(() => {});
+            const firstRecoveryAcct = allBatchAccountsToPost[0] || resolvedAccount;
+            const aliveTab = await chrome.tabs.get(weiboTab.id).catch(() => null);
+            if (!aliveTab) {
+              await ensureWeiboTab(wbListUrl, true).catch(() => {});
+            } else {
+              await chrome.tabs.update(weiboTab.id, { url: wbListUrl }).catch(() => {});
+            }
             await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
             await new Promise((r) => setTimeout(r, 1500));
             for (let listPoll = 0; listPoll < 8 && !(recovered && recovered.ok && recovered.postUrl); listPoll++) {
+              const prevListErr = String(recovered?.error || "");
+              if (listPoll > 0 && (listPoll === 4 || /状态=发布中|rows=0/.test(prevListErr)) && listPoll % 2 === 0 && typeof chrome.tabs?.reload === "function") {
+                await chrome.tabs.reload(weiboTab.id).catch(() => {});
+                await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
+                await new Promise((r) => setTimeout(r, 1200));
+              }
               try {
                 recovered = await executeInTabDirect(
                   weiboTab.id,
                   directRecoverPublishedWeiboUrl,
-                  [resolvedAccount, task.content],
+                  [firstRecoveryAcct, task.content],
                   "MAIN",
                   wbListUrl,
                   false,
-                  () => job.aborted
+                  null,
+                  45000
                 );
               } catch (listErr) {
                 console.warn("微博列表回执提取异常:", listErr);
                 listErrDetail = listErr?.message || String(listErr);
+                if (isTabGoneError(listErr)) {
+                  await ensureWeiboTab(wbListUrl, true).catch(() => {});
+                }
               }
               if (!(recovered && recovered.ok && recovered.postUrl)) {
                 await new Promise((r) => setTimeout(r, 1500));
@@ -7360,16 +10135,24 @@ async function startPipeline(config, reservation = null) {
             if (!listErrDetail && recovered && !recovered.ok && recovered.error) {
               listErrDetail = recovered.error;
             }
+            if (!(recovered && recovered.ok && recovered.postUrl)) {
+              wbListFirstAcctExhausted = true;
+            }
           }
 
           if (recovered && recovered.ok && recovered.postUrl) {
+            const recoveryVerifiedAccount = (recovered.source && /列表/.test(String(recovered.source)))
+              ? (allBatchAccountsToPost[0] || resolvedAccount)
+              : "";
             postRes = {
               ok: true,
               postUrl: recovered.postUrl,
               postEntries: Array.isArray(recovered.postEntries) ? recovered.postEntries : [],
+              resolvedAccountMap: recovered.resolvedAccountMap || postRes?.resolvedAccountMap,
               dryRun: false,
               accountMatched: true,
               fromRecovery: true,
+              recoveryVerifiedAccount,
               recoverySource: recovered.source || "发布结果页",
             };
             appendLog(`已从【${recovered.source || "发布结果页"}】复制到链接: ${recovered.postUrl}`, "success");
@@ -7378,6 +10161,7 @@ async function startPipeline(config, reservation = null) {
             postRes = {
               ok: false,
               submitted: true,
+              wbListFirstAcctExhausted,
               error: `已确认提交发布，但结果页与微博列表均未取到链接${diagParts ? `（${diagParts}）` : ""}，请手动核对补写，切勿重发`,
             };
           }
@@ -7391,37 +10175,94 @@ async function startPipeline(config, reservation = null) {
       if (!taskDryRun && (ambiguousInject || (postRes && (postRes.submitted === true || postRes.ok === true)))) {
         contentSubmitted = true;
       }
-      if (postRes && !postRes.ok && postRes.submitted === true && !taskDryRun && !isPoll) {
+      if (postRes && !postRes.ok && postRes.submitted === true && !taskDryRun && !isPoll && !isScatterMode) {
         if (postRes.error) appendLog(postRes.error, "warn");
         postRes = { ...postRes, ok: true, postUrl: "" };
       }
       if (!postRes || !postRes.ok) {
+        if (pendingIds.length > 0 && !taskDryRun) {
+          for (const bItem of batchItems) {
+            if (bItem?.task?.fromSchedule && bItem?.task?.id) {
+              await updateScheduledTask(bItem.task.id, {
+                status: "done",
+                submittedWithoutReceipt: true,
+                writeBackOk: false,
+                writeBackError: "已提交或状态不明，缺少回执链接，请人工核对，禁止自动重发",
+              }).catch(() => {});
+            }
+          }
+        }
         throw new Error(`[${taskDocName}] 第 ${task.row} 行发博失败: ${postRes?.error || postErr?.message || "未知异常"}`);
       }
 
       const normAcctKey = (val) => String(val || "").replace(/\s+/g, "").trim().toLowerCase().replace(/[^0-9a-z一-鿿]/g, "");
       const stripAcctParens = (val) => String(val || "").replace(/[（(].*?[）)]/g, "").trim();
+      const hasAcctParens = (val) => /[（(].*?[）)]/.test(String(val || ""));
+      const canonicalWeiboUrlKey = (raw) => {
+        try {
+          const u = new URL(String(raw || "").trim());
+          return `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "")}`;
+        } catch {
+          return String(raw || "").trim();
+        }
+      };
+      const isPipelinePostUrl = (raw) => {
+        if (isVerifiedWeiboPostUrl(raw)) return true;
+        try {
+          const u = new URL(String(raw || "").trim());
+          if (!/^https?:$/.test(u.protocol)) return false;
+          const host = u.hostname.toLowerCase().replace(/^www\./, "");
+          const path = u.pathname.replace(/\/+$/, "");
+          if (host === "weibo.com" || host === "weibo.cn") {
+            const m = path.match(/^\/(\d+)\/([^/]+)$/);
+            if (!m) return false;
+            return !/^(?:profile|follow|fans|home|about|info|manage|myfollow|mygroups|friends|like|likes|album|p|u|n)$/i.test(m[2]);
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      };
       const postEntriesList = Array.isArray(postRes.postEntries) ? postRes.postEntries : [];
-      const validWeiboUrlRe = /^https?:\/\/(?:www\.)?(?:weibo\.com|m\.weibo\.cn|weibo\.cn|t\.cn)\/\S+$/i;
 
       let wbListNeedsReload = false;
+      let lastBatchRecoveryDetail = String(postRes?.error || "");
+      const usedBatchUrls = new Set();
+      const mappedUrls = Object.values(postRes.postUrlsByAccount || {});
+      const duplicateMappedUrls = new Set(mappedUrls.filter((url, index) => mappedUrls.indexOf(url) !== index));
       const resolveUrlForBatchAccount = async (bItem, targetAcct) => {
         const prevAcctReceipt = bItem.previousReceiptsByAccount && bItem.previousReceiptsByAccount[targetAcct];
         if (prevAcctReceipt && prevAcctReceipt.postUrl) return String(prevAcctReceipt.postUrl);
         const directMapped = postRes.postUrlsByAccount && postRes.postUrlsByAccount[targetAcct];
-        if (directMapped) return String(directMapped);
+        if (directMapped && (!isBatchMulti || (!duplicateMappedUrls.has(String(directMapped)) && !usedBatchUrls.has(canonicalWeiboUrlKey(directMapped))))) {
+          return String(directMapped);
+        }
         const hasNamedEntries = postEntriesList.some((e) => e.normNick || e.baseNormNick);
         if (!isBatchMulti && !hasNamedEntries) return String(postRes.postUrl || "");
-        // 注入异常后后台已为「本批首账号」单独找回回执时，仅在无命名条目可区分时才复用首条链接
-        if (postRes.fromRecovery && postRes.postUrl && targetAcct === (allBatchAccountsToPost[0] || resolvedAccount) && postEntriesList.length === 0) {
+        if (allBatchAccountsToPost.length <= 1 && targetAcct === (allBatchAccountsToPost[0] || resolvedAccount) && !hasNamedEntries && postRes.postUrl) {
+          return String(postRes.postUrl);
+        }
+        // 注入异常后后台已为「本批首账号」经微博列表严格核对找回回执时，才在无命名条目时复用首条链接
+        if (postRes.fromRecovery && postRes.postUrl && postEntriesList.length === 0 &&
+            (!isBatchMulti || (postRes.recoveryVerifiedAccount && postRes.recoveryVerifiedAccount === targetAcct))) {
           return String(postRes.postUrl);
         }
 
+        const mappedTargetAcct = String(postRes?.resolvedAccountMap?.[targetAcct] || "").trim();
         const targetN = normAcctKey(targetAcct);
+        const targetHasParens = hasAcctParens(targetAcct);
         const baseN = normAcctKey(stripAcctParens(targetAcct));
+        const mappedN = mappedTargetAcct ? normAcctKey(mappedTargetAcct) : "";
+        const mappedHasParens = hasAcctParens(mappedTargetAcct);
+        const mappedBaseN = mappedTargetAcct ? normAcctKey(stripAcctParens(mappedTargetAcct)) : "";
         const entryMatches = postEntriesList.filter((e) => {
-          const candidates = [e.normNick, e.baseNormNick].filter(Boolean);
-          return candidates.some((n) => n === targetN || (baseN && n === baseN));
+          const entryHasParens = hasAcctParens(e.nick || "");
+          if (e.normNick && (e.normNick === targetN || (mappedN && e.normNick === mappedN))) return true;
+          const fallbackBaseNorm = e.baseNormNick || (e.nick ? normAcctKey(stripAcctParens(e.nick)) : "");
+          const candidates = [e.normNick, fallbackBaseNorm].filter(Boolean);
+          const matchBaseTarget = !(entryHasParens && targetHasParens) && Boolean(baseN) && candidates.some((n) => n === baseN);
+          const matchBaseMapped = !(entryHasParens && mappedHasParens) && Boolean(mappedBaseN) && candidates.some((n) => n === mappedBaseN);
+          return matchBaseTarget || matchBaseMapped;
         });
         const uniqueEntryUrls = Array.from(new Set(entryMatches.map((e) => e.url).filter(Boolean)));
         if (uniqueEntryUrls.length === 1 &&
@@ -7432,10 +10273,19 @@ async function startPipeline(config, reservation = null) {
           // 单账号场景下结果页已有命名条目但均不匹配目标账号，继续走微博列表兜底核对，不误用他人链接
         }
 
+        if (postRes.wbListFirstAcctExhausted && targetAcct === (allBatchAccountsToPost[0] || resolvedAccount) && postEntriesList.length === 0) {
+          return "";
+        }
+
         if (!bItem.taskDryRun && weiboTab?.id) {
           const wbListUrl = "https://ai-publish-platform.weibo.com/#/wb-list";
           const curT = await chrome.tabs.get(weiboTab.id).catch(() => null);
-          if (!String(curT?.url || "").includes("#/wb-list")) {
+          if (!curT) {
+            await ensureWeiboTab(wbListUrl, true).catch(() => {});
+            await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
+            await new Promise((r) => setTimeout(r, 1200));
+            wbListNeedsReload = false;
+          } else if (!String(curT?.url || "").includes("#/wb-list")) {
             await chrome.tabs.update(weiboTab.id, { url: wbListUrl }).catch(() => {});
             await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
             await new Promise((r) => setTimeout(r, 1200));
@@ -7452,15 +10302,24 @@ async function startPipeline(config, reservation = null) {
           }
           let lastListErr = "";
           for (let listPoll = 0; listPoll < 5; listPoll++) {
+            if (listPoll > 0 && (listPoll === 2 || /状态=发布中|rows=0/.test(lastListErr)) && listPoll % 2 === 0 && typeof chrome.tabs?.reload === "function") {
+              await chrome.tabs.reload(weiboTab.id).catch(() => {});
+              await waitForTabLoaded(weiboTab.id, 12000, true).catch(() => {});
+              await new Promise((r) => setTimeout(r, 1200));
+            }
             const recovered = await executeInTabDirect(
               weiboTab.id,
               directRecoverPublishedWeiboUrl,
-              [targetAcct, bItem.task.content],
+              [mappedTargetAcct || targetAcct, bItem.task.content],
               "MAIN",
               wbListUrl,
               false,
-              () => job.aborted
-            ).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+              null,
+              45000
+            ).catch(async (e) => {
+              if (isTabGoneError(e)) await ensureWeiboTab(wbListUrl, true).catch(() => {});
+              return { ok: false, error: e?.message || String(e) };
+            });
             if (recovered && recovered.ok && recovered.postUrl) {
               if (Array.isArray(recovered.postEntries)) {
                 for (const pe of recovered.postEntries) {
@@ -7475,16 +10334,16 @@ async function startPipeline(config, reservation = null) {
             await new Promise((r) => setTimeout(r, 1000));
           }
           wbListNeedsReload = true;
-          if (lastListErr) appendLog(`账号 [${targetAcct || "默认"}] 微博列表核对详情: ${lastListErr}`, "warn");
+          if (lastListErr) {
+            lastBatchRecoveryDetail = lastListErr;
+            appendLog(`账号 [${targetAcct || "默认"}] 微博列表核对详情: ${lastListErr}`, "warn");
+          }
         }
         return "";
       };
 
       const preparedOnly = postRes.preparedOnly === true;
       const batchUrlFailures = [];
-      const usedBatchUrls = new Set();
-      const mappedUrls = Object.values(postRes.postUrlsByAccount || {});
-      const duplicateMappedUrls = new Set(mappedUrls.filter((url, index) => mappedUrls.indexOf(url) !== index));
       for (let bIdx = 0; bIdx < batchItems.length; bIdx++) {
         const bItem = batchItems[bIdx];
         const bTask = bItem.task;
@@ -7496,6 +10355,8 @@ async function startPipeline(config, reservation = null) {
         const bDocUrl = bItem.taskDocUrl;
         const bSheetId = bItem.taskSheetId;
         const bDryRun = bItem.taskDryRun;
+        const isScatter = Boolean(bTask.scatterPublish || postRes.scatterPublish || postRes.skipLinkExtraction);
+        const skipLinkExtraction = preparedOnly || isScatter;
         const scheduled = !!(bTask.fromSchedule || (bTask.id && String(bTask.id).startsWith("sched_")));
 
         const resolvedEntriesForRow = [];
@@ -7503,10 +10364,11 @@ async function startPipeline(config, reservation = null) {
           const targetAcct = bAccounts[aIdx];
           const pendingId = bItem.pendingIdByAccount?.[targetAcct] || (bAccounts.length === 1 ? pendingIds[bIdx] : "");
           const acctPrevReceipt = bItem.previousReceiptsByAccount?.[targetAcct] || (bAccounts.length === 1 ? bItem.previousReceipt : null);
-          const candidateUrl = preparedOnly ? "" : await resolveUrlForBatchAccount(bItem, targetAcct);
-          const acctUrl = isBatchMulti && (usedBatchUrls.has(candidateUrl) || duplicateMappedUrls.has(candidateUrl)) ? "" : candidateUrl;
-          if (acctUrl) usedBatchUrls.add(acctUrl);
-          if (!preparedOnly && (!acctUrl || (!bDryRun && !validWeiboUrlRe.test(acctUrl)))) {
+          const candidateUrl = skipLinkExtraction ? "" : await resolveUrlForBatchAccount(bItem, targetAcct);
+          const candidateUrlKey = candidateUrl ? canonicalWeiboUrlKey(candidateUrl) : "";
+          const acctUrl = isBatchMulti && candidateUrlKey && usedBatchUrls.has(candidateUrlKey) ? "" : candidateUrl;
+          if (acctUrl) usedBatchUrls.add(canonicalWeiboUrlKey(acctUrl));
+          if (!bDryRun && !skipLinkExtraction && (!acctUrl || !isPipelinePostUrl(acctUrl))) {
             // 已提交但未取得回执，持久记录并在处理其他成员后统一报错。
             batchUrlFailures.push(`${targetAcct || "默认"}(第${bTask.row}行)`);
             const missingReceiptErr = "已提交但缺少回执，请人工核对，禁止自动重发";
@@ -7535,9 +10397,11 @@ async function startPipeline(config, reservation = null) {
             });
             chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
             if (scheduled) {
-              await updateScheduledTask(bTask.id, { status: "done", submittedWithoutReceipt: true, postUrl: "", writeBackOk: false, writeBackError: missingReceiptErr });
+              const partialUrls = resolvedEntriesForRow.map((entry) => entry.postUrl).filter(Boolean).join("\n");
+              await updateScheduledTask(bTask.id, { status: "done", submittedWithoutReceipt: true, postUrl: partialUrls, writeBackOk: false, writeBackError: missingReceiptErr });
             }
-            appendLog(`账号 [${targetAcct || "默认"}] 已随批次提交，但未取到博文回执链接，请人工核对补写，切勿重发`, "error");
+            const detailSuffix = lastBatchRecoveryDetail ? `（${lastBatchRecoveryDetail}）` : "";
+            appendLog(`账号 [${targetAcct || "默认"}] 已随批次提交，但未取到博文回执链接${detailSuffix}，请人工核对补写，切勿重发`, "error");
             continue;
           }
 
@@ -7557,10 +10421,12 @@ async function startPipeline(config, reservation = null) {
             resolvedAccount: targetAcct,
             contentSummary: bTask.content.substring(0, 45),
             fullContent: bTask.content,
+            repostUrl: String(bTask.repostUrl || "").trim(),
             writeSnapshot: bTask.writeSnapshot,
             postUrl: acctUrl,
-            mode: bDryRun ? "安全演练" : preparedOnly ? "投票草稿" : "真实发布",
+            mode: bDryRun ? "安全演练" : preparedOnly ? "投票草稿" : isScatter ? "散列发布" : "真实发布",
             preparedOnly,
+            scatterPublish: isScatter,
             dryRun: bDryRun,
             trigger: bTask.fromSchedule ? "定时触发" : "即时同步",
             imageCount: postRes.imageCount || 0,
@@ -7576,13 +10442,21 @@ async function startPipeline(config, reservation = null) {
               item.resolvedAccount === targetAcct && item.fullContent === bTask.content);
             const nextLedger = [ledgerItem, ...publishLedger.filter((item) => (!pendingId || item.id !== pendingId) && !replacesReceipt(item))];
             const evictedUnwritten = nextLedger.slice(500).filter((item) => item.mode === "真实发布" && (item.submittedWithoutReceipt || (item.postUrl && !item.writeBackOk)));
-            const unwritten = [...evictedUnwritten, ...__unwrittenReceipts__.filter((item) => !pendingId || item.id !== pendingId)];
+            const seenUnwrittenIds = new Set();
+            const unwritten = [...evictedUnwritten, ...__unwrittenReceipts__.filter((item) => (!pendingId || item.id !== pendingId) && !replacesReceipt(item))]
+              .filter((item) => {
+                if (!item) return false;
+                if (!item.id) return true;
+                if (seenUnwrittenIds.has(item.id)) return false;
+                seenUnwrittenIds.add(item.id);
+                return true;
+              });
             await chrome.storage.local.set({
               publishLedger: nextLedger.slice(0, 500),
               __unwrittenReceipts__: unwritten,
             });
           });
-          resolvedEntriesForRow.push({ targetAcct, postUrl: acctUrl, ledgerItem });
+          resolvedEntriesForRow.push({ targetAcct, postUrl: acctUrl, ledgerItem, fromPrevReceipt: Boolean(acctPrevReceipt) });
         }
 
         if (resolvedEntriesForRow.length === 0) {
@@ -7593,16 +10467,20 @@ async function startPipeline(config, reservation = null) {
         const postUrl = combinedPostUrl || resolvedEntriesForRow[0].postUrl || "";
         const allAccountsResolvedForRow = resolvedEntriesForRow.length === bAccounts.length;
         if (scheduled && allAccountsResolvedForRow) {
-          const receipt = { status: "done", postUrl, dryRun: bDryRun, preparedOnly, error: "", writeBackOk: false, writeBackError: "", completedAt: Date.now(), writeSnapshot: bTask.writeSnapshot };
+          const receipt = { status: "done", postUrl, dryRun: bDryRun, preparedOnly, scatterPublish: isScatter, submittedWithoutReceipt: false, error: "", writeBackOk: false, writeBackError: "", completedAt: Date.now(), writeSnapshot: bTask.writeSnapshot };
           await updateScheduledTask(bTask.id, receipt);
+        } else if (scheduled && combinedPostUrl) {
+          await updateScheduledTask(bTask.id, { postUrl: combinedPostUrl });
         }
 
         let writeBackOk = false;
         let writeBackError = "";
-        if (!bDryRun && !preparedOnly && bTask.targetCell && bTask.targetCell !== "-" && combinedPostUrl) {
+        if (!bDryRun && !skipLinkExtraction && allAccountsResolvedForRow && bTask.targetCell && bTask.targetCell !== "-" && combinedPostUrl) {
           try {
             if (currentDocTab?.id) {
-              const aliveDocTab = await chrome.tabs.get(currentDocTab.id).catch(() => null);
+              const liveDocTabId = resolveLiveTabId(currentDocTab.id);
+              const aliveDocTab = await chrome.tabs.get(liveDocTabId).catch(() => null);
+              if (aliveDocTab?.id) currentDocTab = aliveDocTab;
               const targetDocBase = bDocUrl ? bDocUrl.split("?")[0].split("#")[0] : "";
               let tabQueryConflict = false;
               if (aliveDocTab?.url && bDocUrl) {
@@ -7621,32 +10499,61 @@ async function startPipeline(config, reservation = null) {
               }
               if (!aliveDocTab || tabQueryConflict || (targetDocBase && aliveDocTab.url && !String(aliveDocTab.url).includes(targetDocBase))) {
                 currentDocTab = null;
+              } else if (aliveDocTab.discarded || aliveDocTab.status === "unloaded" || aliveDocTab.status === "loading") {
+                await waitForTabLoaded(currentDocTab.id, 15000, false).catch(() => {});
               }
             }
             if (!currentDocTab?.id && bDocUrl) {
-              currentDocTab = await findOrCreateTab(bDocUrl.split("?")[0], bDocUrl, false);
+              let docTabCreated = false;
+              currentDocTab = await findOrCreateTab(bDocUrl.split("?")[0], bDocUrl, false, () => {
+                docTabCreated = true;
+              });
               if (currentDocTab?.id) {
-                await waitForTabLoaded(currentDocTab.id, 15000, false).catch(() => {});
+                const expectNav = docTabCreated || Boolean(currentDocTab.discarded || currentDocTab.status === "unloaded");
+                await waitForTabLoaded(currentDocTab.id, 15000, expectNav).catch(() => {});
               }
             }
             if (!currentDocTab?.id) throw new Error("目标云文档未连接");
             updateProgress(`回写 [${bDocName}] 单元格 ${bTask.targetCell}...`, pct);
             let writeRes;
+            let usedBgTencentTab = false;
             if (isDingTalkDocUrl(bDocUrl)) {
-              appendLog("钉钉链接写回使用已打开的文档标签，不切换当前页面，也不移动鼠标", "info");
+              const dtWriteTab = await getOrCreateBackgroundDingTalkWriteTab(bDocUrl, currentDocTab);
+              appendLog(
+                dtWriteTab?.id !== currentDocTab.id
+                  ? "检测到您正在浏览钉钉文档，已启用专属后台页无感写回（云端实时同步到当前视图，不抢光标）"
+                  : "钉钉链接写回使用已打开的文档标签，不切换当前页面，也不移动鼠标",
+                "info"
+              );
               const dingTalkSignal = { aborted: false };
-              writeRes = await Promise.race([
-                writeDingTalkCellInTab(currentDocTab.id, bTask.targetCell, combinedPostUrl, bSheetId, { signal: dingTalkSignal, snapshot: bTask.writeSnapshot || bTask }),
-                new Promise((_, reject) => setTimeout(() => {
-                  dingTalkSignal.aborted = true;
-                  reject(new Error("钉钉写回超时（45秒），请手动核对单元格"));
-                }, 45000)),
-              ]);
+              let dtWriteTimer = null;
+              try {
+                writeRes = await Promise.race([
+                  writeDingTalkCellInTab(dtWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, { signal: dingTalkSignal, snapshot: bTask.writeSnapshot || bTask }),
+                  new Promise((_, reject) => {
+                    dtWriteTimer = setTimeout(() => {
+                      dingTalkSignal.aborted = true;
+                      releaseStuckDingTalkWriteTab(dtWriteTab.id);
+                      reject(new Error("钉钉写回超时（45秒），请手动核对单元格"));
+                    }, 45000);
+                  }),
+                ]);
+              } finally {
+                if (dtWriteTimer) clearTimeout(dtWriteTimer);
+              }
             } else {
-              writeRes = await writeTencentCellQuietly(currentDocTab.id, bTask.targetCell, combinedPostUrl, bSheetId, bTask.writeSnapshot, bDocUrl);
+              const txWriteTab = await getOrCreateBackgroundTencentWriteTab(bDocUrl, currentDocTab);
+              usedBgTencentTab = Boolean(txWriteTab?.id && txWriteTab.id !== currentDocTab.id);
+              writeRes = await writeTencentCellQuietly(txWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, bTask.writeSnapshot, bDocUrl);
             }
             if (!writeRes?.ok) throw new Error(writeRes?.error || "回写未验证成功");
             writeBackOk = true;
+            if (!isDingTalkDocUrl(bDocUrl) && !usedBgTencentTab && writeRes?.tabId && currentDocTab?.id !== writeRes.tabId) {
+              currentDocTab = { ...(currentDocTab || {}), id: writeRes.tabId };
+            }
+            if (!isDingTalkDocUrl(bDocUrl) && currentDocTab?.id && bDocUrl) {
+              verifySession.freshDocs.set(`${bDocUrl.split("#")[0]}|${bSheetId || ""}`, { tabId: currentDocTab.id, ts: Date.now() });
+            }
             writtenBackCount++;
             appendLog(
               resolvedEntriesForRow.length > 1
@@ -7673,11 +10580,12 @@ async function startPipeline(config, reservation = null) {
             ? __unwrittenReceipts__.filter((item) => !(
                 item.docUrl === bDocUrl &&
                 item.targetCell === bTask.targetCell &&
-                item.targetSheetId === bSheetId &&
+                String(item.targetSheetId || "") === String(bSheetId || "") &&
                 resolvedAcctSet.has(item.resolvedAccount) &&
                 item.fullContent === bTask.content
               ))
-            : __unwrittenReceipts__;
+            : __unwrittenReceipts__.map((item) =>
+                resolvedLedgerIds.has(item.id) ? { ...item, writeBackOk, writeBackError } : item);
           await chrome.storage.local.set({ publishLedger: nextLedger, __unwrittenReceipts__: nextUnwritten });
         });
         chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
@@ -7685,6 +10593,7 @@ async function startPipeline(config, reservation = null) {
           action: "TASK_ITEM_COMPLETED",
           payload: { row: bTask.row, targetCell: bTask.targetCell, postUrl, docId: bTask.docId,
             docUrl: bDocUrl, targetSheetId: bSheetId, dryRun: bDryRun, preparedOnly, writeBackOk,
+            writeBackError,
             manualImagesRequired: !!postRes.manualImagesRequired },
         }).catch(() => {});
         if (preparedOnly) {
@@ -7704,12 +10613,17 @@ async function startPipeline(config, reservation = null) {
         } else {
           publishedCount++;
           for (const entry of resolvedEntriesForRow) {
-            appendLog(`[${bDocName}] 第 ${bTask.row} 行 (${entry.targetAcct || "默认"}) 已发布: ${entry.postUrl}`, "success");
-            if (typeof maybeEnqueueAutoPinForPublishedPost === "function") {
+            if (isScatter) {
+              appendLog(`[${bDocName}] 第 ${bTask.row} 行 (${entry.targetAcct || "默认"}) 已按【散列发布】提交（无需取链回写）`, "success");
+            } else {
+              appendLog(`[${bDocName}] 第 ${bTask.row} 行 (${entry.targetAcct || "默认"}) 已发布: ${entry.postUrl}`, "success");
+            }
+            if (entry.postUrl && !entry.fromPrevReceipt && typeof maybeEnqueueAutoPinForPublishedPost === "function") {
               maybeEnqueueAutoPinForPublishedPost({
                 postUrl: entry.postUrl,
                 content: bTask.content,
-                account: entry.targetAcct || bTask.account || "",
+                account: String(postRes?.resolvedAccountMap?.[entry.targetAcct] || entry.targetAcct || bTask.account || "").trim(),
+                isVote: Boolean(bTask.poll && Array.isArray(bTask.poll.options) && bTask.poll.options.length >= 2),
               }).catch((err) => appendLog(`[话题置顶] 自动入队异常: ${err.message}`, "warn"));
             }
           }
@@ -7770,6 +10684,24 @@ async function startPipeline(config, reservation = null) {
         await chrome.tabs.remove(tabId).catch(() => {});
       }
       appendLog("已自动关闭本次静默新建的发博标签页", "info");
+    }
+    if (managedSilentWeiboTabId) {
+      const silentTabId = resolveLiveTabId(managedSilentWeiboTabId);
+      if (chrome?.tabs?.update) {
+        await chrome.tabs.update(silentTabId, { autoDiscardable: true }).catch(() => {});
+      }
+      await scheduleIdleSilentWeiboTabCleanup(silentTabId).catch(() => {});
+    }
+    if (verifySession.tempTabs.size > 0) {
+      for (const tempId of verifySession.tempTabs.values()) {
+        const rmId = resolveLiveTabId(tempId);
+        ephemeralDocTabIds.delete(tempId);
+        ephemeralDocTabIds.delete(rmId);
+        if (chrome.tabs && typeof chrome.tabs.remove === "function") {
+          await chrome.tabs.remove(rmId).catch(() => {});
+        }
+      }
+      verifySession.tempTabs.clear();
     }
     // 流水线结束后，尚存的待核对记录转为可人工补录/解除状态。
     activePendingSubmissionIds.clear();
@@ -7839,6 +10771,65 @@ function pruneExpiredLedgerItems(ledger, now = Date.now()) {
   return { ledger: kept, removed };
 }
 
+async function pruneOrphanLocalImages(now = Date.now()) {
+  try {
+    const stored = await chrome.storage.local.get([
+      LOCAL_IMG_INDEX_KEY,
+      "cachedParsedTasks",
+      "cachedParsedSharedImages",
+      "scheduledTasks",
+      "cachedScannedTasks",
+    ]);
+    const indexEntries = Array.isArray(stored?.[LOCAL_IMG_INDEX_KEY]) ? stored[LOCAL_IMG_INDEX_KEY] : [];
+    if (!indexEntries.length) return 0;
+
+    const referencedIds = new Set();
+    const collectFromTaskList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const task of list) {
+        if (!task || !Array.isArray(task.imgUrls)) continue;
+        for (const u of task.imgUrls) {
+          const id = extractLocalImgId(u);
+          if (id) referencedIds.add(id);
+        }
+      }
+    };
+    collectFromTaskList(stored?.cachedParsedTasks);
+    collectFromTaskList(stored?.scheduledTasks);
+    collectFromTaskList(stored?.cachedScannedTasks);
+    if (Array.isArray(stored?.cachedParsedSharedImages)) {
+      for (const item of stored.cachedParsedSharedImages) {
+        const id = extractLocalImgId(typeof item === "string" ? item : item?.url);
+        if (id) referencedIds.add(id);
+      }
+    }
+
+    const keptIndex = [];
+    const keysToRemove = [];
+    for (const entry of indexEntries) {
+      const id = String(entry?.id || "").trim();
+      if (!id) continue;
+      const ageMs = now - Number(entry?.createdAt || 0);
+      if (!referencedIds.has(id) && ageMs >= LOCAL_IMG_ORPHAN_TTL_MS) {
+        keysToRemove.push(LOCAL_IMG_STORAGE_PREFIX + id);
+      } else {
+        keptIndex.push(entry);
+      }
+    }
+
+    if (keysToRemove.length > 0) {
+      if (typeof chrome.storage.local.remove === "function") {
+        await chrome.storage.local.remove(keysToRemove).catch(() => {});
+      }
+      await chrome.storage.local.set({ [LOCAL_IMG_INDEX_KEY]: keptIndex }).catch(() => {});
+    }
+    return keysToRemove.length;
+  } catch (err) {
+    console.warn("pruneOrphanLocalImages failed:", err);
+    return 0;
+  }
+}
+
 async function cleanupMaintenanceStorage(now = Date.now()) {
   const ledgerRemoved = await withScheduleMutation(async () => {
     const { publishLedger = [] } = await chrome.storage.local.get(["publishLedger"]);
@@ -7876,14 +10867,51 @@ async function cleanupMaintenanceStorage(now = Date.now()) {
     topicPinRemoved = await cleanupExpiredTopicPinTasks(now).catch(() => 0);
   }
 
+  let errorLogRemoved = 0;
+  errorLogMutationQueue = errorLogMutationQueue.then(async () => {
+    const stored = await chrome.storage.local.get(["errorLogs"]).catch(() => ({}));
+    const current = Array.isArray(stored?.errorLogs) ? stored.errorLogs : [];
+    const pruned = pruneErrorLogs(current, now);
+    errorLogRemoved = Math.max(0, current.length - pruned.length);
+    if (errorLogRemoved > 0) {
+      errorLogsCache = pruned;
+      await chrome.storage.local.set({ errorLogs: pruned });
+    }
+  }).catch(() => {});
+  await errorLogMutationQueue;
+
+  const localImagesRemoved = await pruneOrphanLocalImages(now);
+
+  let parsedDraftCleared = 0;
+  const { cachedParsedTasks = [], cachedParsedSharedImages = [], cachedParsedAt = 0 } = await chrome.storage.local.get([
+    "cachedParsedTasks", "cachedParsedSharedImages", "cachedParsedAt",
+  ]);
+  if (
+    Number(cachedParsedAt) > 0 &&
+    now - Number(cachedParsedAt) >= 7 * 24 * 60 * 60 * 1000 &&
+    ((Array.isArray(cachedParsedTasks) && cachedParsedTasks.length > 0) ||
+      (Array.isArray(cachedParsedSharedImages) && cachedParsedSharedImages.length > 0))
+  ) {
+    parsedDraftCleared = Array.isArray(cachedParsedTasks) ? cachedParsedTasks.length : 1;
+    await chrome.storage.local.set({
+      cachedParsedTasks: [],
+      cachedParsedSharedImages: [],
+      cachedParsedInput: "",
+      cachedParsedAt: 0,
+    }).catch(() => {});
+  }
+
   const parts = [];
   if (ledgerRemoved > 0) parts.push(`发博记录 ${ledgerRemoved} 条（超3天）`);
   if (topicPinRemoved > 0) parts.push(`话题置顶 ${topicPinRemoved} 条（超1天）`);
   if (cacheCleared > 0) parts.push(`扫描缓存 ${cacheCleared} 条（超24小时）`);
+  if (parsedDraftCleared > 0) parts.push(`过期解析草稿 ${parsedDraftCleared} 条（超7天）`);
+  if (errorLogRemoved > 0) parts.push(`异常日志 ${errorLogRemoved} 条（超7天）`);
+  if (localImagesRemoved > 0) parts.push(`过期本地配图 ${localImagesRemoved} 张（超24小时）`);
   if (parts.length > 0) {
     appendLog(`定时维护清理：已自动清除 ${parts.join("、")}`, "info");
   }
-  return { ledgerRemoved, topicPinRemoved, cacheCleared };
+  return { ledgerRemoved, topicPinRemoved, cacheCleared, parsedDraftCleared, errorLogRemoved, localImagesRemoved };
 }
 
 function pruneExpiredDoneSchedules(tasks, now = Date.now()) {
@@ -7926,6 +10954,7 @@ async function rearmPendingSchedules() {
     let recoveredOrphanFiring = false;
     if (!state.isRunning && !pipelineReservation && !activeJob) {
       await withScheduleMutation(async () => {
+        if (state.isRunning || pipelineReservation || activeJob) return;
         const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
         if (scheduledTasks.some((t) => t && t.status === "firing")) {
           const cleaned = scheduledTasks.map((t) =>
@@ -7941,8 +10970,8 @@ async function rearmPendingSchedules() {
         chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
       }
     }
-    const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     await cleanupExpiredDoneSchedules().catch(() => {});
+    const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     const pending = scheduledTasks.filter((t) => t && t.status === "pending" && Number.isFinite(t.fireAtTimestamp));
     for (const task of pending) {
       await armSchedule(task);
@@ -8026,8 +11055,29 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
   if (isScheduleSweepRunning) return;
   isScheduleSweepRunning = true;
   const reservation = {};
+  let ranBatch = false;
   try {
     const { schedulePaused = false } = await chrome.storage.local.get(["schedulePaused"]);
+    // 即使定时队列处于暂停状态，只要当前无活跃流水线，也应先恢复 MV3 休眠中断留下的孤立 firing 任务，避免永久死锁
+    if (!state.isRunning && !pipelineReservation && !activeJob) {
+      let recoveredPausedFiring = false;
+      await withScheduleMutation(async () => {
+        if (state.isRunning || pipelineReservation || activeJob) return;
+        const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+        if (scheduledTasks.some((t) => t && t.status === "firing")) {
+          const cleaned = scheduledTasks.map((t) =>
+            t && t.status === "firing"
+              ? { ...t, status: "error", error: "上次执行已中断，请先核对已发博文，避免重复发布" }
+              : t
+          );
+          await chrome.storage.local.set({ scheduledTasks: cleaned });
+          recoveredPausedFiring = true;
+        }
+      });
+      if (recoveredPausedFiring) {
+        chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+      }
+    }
     if (schedulePaused || state.isRunning || pipelineReservation) return;
     pipelineReservation = reservation;
     const { dryRun: globalDryRun, silentMode } = await chrome.storage.local.get(["dryRun", "silentMode"]);
@@ -8042,7 +11092,8 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
         } else if (task.status === "pending" && Number.isFinite(task.fireAtTimestamp) && task.fireAtTimestamp <= now) {
           const claimed = await claimPublishTaskLock(`sched::${task.id}`, 10 * 60 * 1000);
           if (claimed) {
-            const item = { ...task, status: "firing", firingAt: now, fromSchedule: true };
+            const effectiveDryRun = typeof task.dryRun === "boolean" ? task.dryRun : globalDryRun !== false;
+            const item = { ...task, status: "firing", firingAt: now, fromSchedule: true, dryRun: effectiveDryRun };
             updated.push(item);
             due.push(item);
             await chrome.alarms.clear(task.id);
@@ -8053,12 +11104,13 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
       return due.sort((a, b) => a.fireAtTimestamp - b.fireAtTimestamp);
     });
     if (!claimedBatch.length) return;
+    ranBatch = true;
     chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
     appendLog(`定时调度：开始依次执行 ${claimedBatch.length} 条到期任务`, "info");
     let error = "未完成全部发布流程，请检查运行日志";
     const startedScheduleIds = new Set();
     try {
-      await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: typeof globalDryRun !== "boolean",
+      await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: true,
         silentMode: silentMode !== false, selectedTasks: claimedBatch, __startedScheduleIds: startedScheduleIds }, reservation);
     } catch (batchError) {
       error = batchError.message;
@@ -8069,6 +11121,13 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
   } finally {
     if (pipelineReservation === reservation) pipelineReservation = null;
     isScheduleSweepRunning = false;
+    if (typeof ranBatch !== "undefined" && ranBatch) {
+      chrome.storage.local.get(["scheduledTasks", "schedulePaused"]).then(({ scheduledTasks = [], schedulePaused = false }) => {
+        if (!schedulePaused && scheduledTasks.some((t) => t && t.status === "pending" && Number.isFinite(t.fireAtTimestamp) && t.fireAtTimestamp <= Date.now())) {
+          setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
+        }
+      }).catch(() => {});
+    }
   }
 }
 
@@ -8095,11 +11154,23 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm?.name === "topicMonitorTick" && typeof checkWeiboMonitorOnce === "function") {
     await checkWeiboMonitorOnce()
       .then((res) => {
-        if (res && res.ok === false && res.reason) {
+        if (res && res.ok === false && res.reason && !res.alreadyLogged) {
           appendLog(`[话题置顶] 巡检失败: ${res.reason}`, res.loginRequired ? "error" : "warn");
         }
       })
       .catch((err) => appendLog(`[话题置顶] 巡检异常: ${err.message}`, "error"));
+    return;
+  }
+  if (alarm?.name === "hotsearchOcrIdleClose" && typeof closeIdleLocalOcrOffscreen === "function") {
+    await closeIdleLocalOcrOffscreen().catch(() => {});
+    return;
+  }
+  if (alarm?.name === BG_TENCENT_TAB_CLEANUP_ALARM && typeof cleanupExpiredBackgroundTencentTabs === "function") {
+    await cleanupExpiredBackgroundTencentTabs().catch(() => {});
+    return;
+  }
+  if (alarm?.name === SILENT_WEIBO_TAB_CLEANUP_ALARM && typeof cleanupIdleSilentWeiboTab === "function") {
+    await cleanupIdleSilentWeiboTab().catch(() => {});
     return;
   }
   if (alarm?.name === MAINTENANCE_ALARM_NAME) {
@@ -8112,32 +11183,105 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (typeof ensureTopicPinAlarms === "function") {
       await ensureTopicPinAlarms({ recoverRunningTasks: true }).catch(() => {});
     }
-    await autoRetryUnwrittenReceipts().catch(() => {});
   }
   await cleanupExpiredDoneSchedules().catch(() => {});
   await sweepAndRunDueSchedules(alarm.name);
+  if (alarm?.name === HEARTBEAT_ALARM_NAME) {
+    autoRetryUnwrittenReceipts().catch(() => {});
+  }
 });
 
 let isAutoRetryWriteBackRunning = false;
 const autoWriteBackCooldownMap = new Map();
+const autoWriteBackFailCountMap = new Map();
+const AUTO_WB_COOLDOWN_KEY = "__autoWriteBackCooldown__";
+const AUTO_WB_FAIL_COUNT_KEY = "__autoWriteBackFailCount__";
+const MAX_AUTO_WB_FAILS = 2;
+
+async function loadAutoWriteBackCooldowns(now = Date.now()) {
+  if (chrome.storage?.session?.get) {
+    try {
+      const res = await chrome.storage.session.get([AUTO_WB_COOLDOWN_KEY, AUTO_WB_FAIL_COUNT_KEY]);
+      const obj = res?.[AUTO_WB_COOLDOWN_KEY];
+      if (obj && typeof obj === "object") {
+        for (const [k, ts] of Object.entries(obj)) {
+          if (typeof ts === "number" && now - ts < 30 * 60 * 1000) {
+            const prev = autoWriteBackCooldownMap.get(k) || 0;
+            if (ts > prev) autoWriteBackCooldownMap.set(k, ts);
+          }
+        }
+      }
+      const fails = res?.[AUTO_WB_FAIL_COUNT_KEY];
+      if (fails && typeof fails === "object") {
+        for (const [k, cnt] of Object.entries(fails)) {
+          if (typeof cnt === "number" && cnt > 0) {
+            const prev = autoWriteBackFailCountMap.get(k) || 0;
+            if (cnt > prev) autoWriteBackFailCountMap.set(k, cnt);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+}
+
+async function saveAutoWriteBackCooldowns(now = Date.now()) {
+  if (chrome.storage?.session?.set) {
+    try {
+      const obj = {};
+      for (const [k, ts] of autoWriteBackCooldownMap.entries()) {
+        if (now - ts < 30 * 60 * 1000) obj[k] = ts;
+      }
+      const fails = {};
+      for (const [k, cnt] of autoWriteBackFailCountMap.entries()) {
+        if (cnt > 0) fails[k] = cnt;
+      }
+      await chrome.storage.session.set({ [AUTO_WB_COOLDOWN_KEY]: obj, [AUTO_WB_FAIL_COUNT_KEY]: fails });
+    } catch (_) {}
+  }
+}
 
 async function autoRetryUnwrittenReceipts(now = Date.now()) {
   if (isAutoRetryWriteBackRunning || state.isRunning || pipelineReservation || activeJob) return 0;
   isAutoRetryWriteBackRunning = true;
   let retriedSuccess = 0;
   try {
+    await loadAutoWriteBackCooldowns(now);
     const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
+    const allRecords = (typeof ReceiptStore !== "undefined" && typeof ReceiptStore.mergeReceiptLists === "function")
+      ? ReceiptStore.mergeReceiptLists(publishLedger, __unwrittenReceipts__)
+      : [...publishLedger, ...__unwrittenReceipts__];
+    const pendingRecords = allRecords.filter((r) =>
+      r && r.mode === "真实发布" && r.submittedWithoutReceipt && r.docUrl && r.targetCell && r.targetCell !== "-"
+    );
+    const hasSameSourcePendingSibling = (candidate) => {
+      const cSched = String(candidate.scheduleId || "").trim();
+      const cBody = String(candidate.fullContent || candidate.content || "").trim();
+      return pendingRecords.some((p) => {
+        if (p.docUrl !== candidate.docUrl || p.targetCell !== candidate.targetCell) return false;
+        if (String(p.targetSheetId || "") !== String(candidate.targetSheetId || "")) return false;
+        const pSched = String(p.scheduleId || "").trim();
+        if (cSched && pSched && cSched !== pSched) return false;
+        const pBody = String(p.fullContent || p.content || "").trim();
+        if (cBody && pBody && cBody !== pBody) return false;
+        return true;
+      });
+    };
     const seen = new Set();
     const candidates = [];
-    for (const item of [...__unwrittenReceipts__, ...publishLedger]) {
+    for (const item of allRecords) {
       if (!item || item.mode !== "真实发布" || !item.postUrl || item.writeBackOk || item.submittedWithoutReceipt) continue;
       if (!item.docUrl || !item.targetCell || item.targetCell === "-" || !item.writeSnapshot) continue;
       if (/只读|已有不同内容|不一致|缺少完整/.test(String(item.writeBackError || ""))) continue;
-      const dedupeKey = `${item.docUrl}|${item.targetSheetId || ""}|${item.targetCell}|${item.postUrl}`;
+      const dedupeKey = `${item.docUrl}|${item.targetSheetId || ""}|${item.targetCell}`;
+      // 多账号单格任务存在同源待核对兄弟时，禁止自动补写残缺单链
+      if (hasSameSourcePendingSibling(item)) continue;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
+      const failCount = autoWriteBackFailCountMap.get(dedupeKey) || 0;
+      if (failCount >= MAX_AUTO_WB_FAILS) continue;
       const lastAttempt = autoWriteBackCooldownMap.get(dedupeKey) || 0;
-      if (now - lastAttempt < 3 * 60 * 1000) continue;
+      const cooldownMs = failCount > 0 ? 10 * 60 * 1000 : 3 * 60 * 1000;
+      if (now - lastAttempt < cooldownMs) continue;
       candidates.push({ item, dedupeKey });
       if (candidates.length >= 3) break;
     }
@@ -8145,6 +11289,7 @@ async function autoRetryUnwrittenReceipts(now = Date.now()) {
     for (const { item, dedupeKey } of candidates) {
       if (state.isRunning || pipelineReservation || activeJob) break;
       autoWriteBackCooldownMap.set(dedupeKey, now);
+      await saveAutoWriteBackCooldowns(now);
       const res = await handleRetryWriteBack({
         ledgerId: item.id || "",
         scheduleId: item.scheduleId || "",
@@ -8155,7 +11300,12 @@ async function autoRetryUnwrittenReceipts(now = Date.now()) {
         docName: item.docName || "云文档",
       }).catch(() => null);
       if (res?.ok) {
+        autoWriteBackFailCountMap.delete(dedupeKey);
+        await saveAutoWriteBackCooldowns(now);
         retriedSuccess += 1;
+      } else {
+        autoWriteBackFailCountMap.set(dedupeKey, (autoWriteBackFailCountMap.get(dedupeKey) || 0) + 1);
+        await saveAutoWriteBackCooldowns(now);
       }
     }
     return retriedSuccess;
@@ -8572,7 +11722,7 @@ async function extractPollFromWeiboUrl(weiboUrl) {
     if (m2) rawId = m2[1];
   }
   if (!rawId) {
-    const m3 = cleanUrl.match(/m\.weibo\.cn\/(?:status|detail)\/([0-9A-Za-z]+)/i);
+    const m3 = cleanUrl.match(/m\.weibo\.cn\/(?:status|detail|\d+)\/([0-9A-Za-z]+)/i);
     if (m3) rawId = m3[1];
   }
   if (!rawId) {
@@ -8714,6 +11864,69 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+  if (request.action === "GET_PENDING_ACTION_CENTER") {
+    (async () => {
+      const data = await chrome.storage.local.get(["scheduledTasks", "publishLedger", "__unwrittenReceipts__", "topicPinTasks"]);
+      const summary = typeof ReceiptStore !== "undefined" && typeof ReceiptStore.summarizePendingActionCenter === "function"
+        ? ReceiptStore.summarizePendingActionCenter({
+            scheduledTasks: data.scheduledTasks,
+            publishLedger: data.publishLedger,
+            unwrittenReceipts: data.__unwrittenReceipts__,
+            topicPinTasks: data.topicPinTasks,
+          })
+        : { missingReceiptCount: 0, writeBackFailCount: 0, ledgerPendingCount: 0, scheduleErrorCount: 0, topicPinErrorCount: 0, totalPending: 0 };
+      return { ok: true, summary };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+  if (request.action === "EXPORT_DIAGNOSTIC_BUNDLE") {
+    (async () => {
+      await stateReady;
+      const keys = [
+        "dryRun", "silentMode", "schedulePaused", "docPresets",
+        "disabledAccounts", "accountAliases", "hotsearchConfig", "topicPinConfig",
+        "scheduledTasks", "publishLedger", "__unwrittenReceipts__", "topicPinTasks", "errorLogs",
+      ];
+      const storage = await chrome.storage.local.get(keys);
+      const alarms = chrome.alarms && typeof chrome.alarms.getAll === "function"
+        ? await new Promise((resolve) => {
+            try {
+              const p = chrome.alarms.getAll((list) => resolve(Array.isArray(list) ? list : []));
+              if (p && typeof p.then === "function") p.then((l) => resolve(Array.isArray(l) ? l : []), () => resolve([]));
+            } catch (_) {
+              resolve([]);
+            }
+          })
+        : [];
+      const pendingSummary = typeof ReceiptStore !== "undefined" && typeof ReceiptStore.summarizePendingActionCenter === "function"
+        ? ReceiptStore.summarizePendingActionCenter({
+            scheduledTasks: storage.scheduledTasks,
+            publishLedger: storage.publishLedger,
+            unwrittenReceipts: storage.__unwrittenReceipts__,
+            topicPinTasks: storage.topicPinTasks,
+          })
+        : null;
+      const manifestVersion = chrome.runtime && typeof chrome.runtime.getManifest === "function"
+        ? (chrome.runtime.getManifest()?.version || "unknown")
+        : "unknown";
+      const bundle = typeof DiagnosticsKit !== "undefined" && typeof DiagnosticsKit.buildDiagnosticBundle === "function"
+        ? DiagnosticsKit.buildDiagnosticBundle({
+            manifestVersion,
+            state,
+            storage,
+            errorLogs: errorLogsCache.length ? errorLogsCache : (storage.errorLogs || []),
+            pendingSummary,
+            alarms,
+          })
+        : { exportedAt: new Date().toISOString(), extensionVersion: manifestVersion, pendingSummary };
+      return { ok: true, bundle };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
   if (request.action === "SWEEP_DUE_SCHEDULES") {
     ensureScheduleHeartbeat();
     cleanupExpiredDoneSchedules()
@@ -8731,14 +11944,48 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "GET_PIPELINE_STATUS") {
-    stateReady.then(() => sendResponse({ ok: true, state, activeJobs: Object.values(activeJobsMap) }));
+    stateReady.then(() => sendResponse({
+      ok: true,
+      state,
+      errorLogs: errorLogsCache,
+      activeJobs: Object.values(activeJobsMap),
+    }));
+    return true;
+  }
+
+  if (request.action === "RECORD_ERROR_LOG") {
+    const detail = String(request.detail || "").trim();
+    if (detail) {
+      const now = Date.now();
+      const entry = {
+        time: String(request.time || formatLogTime(now)),
+        timestamp: now,
+        detail,
+        level: "error",
+      };
+      persistErrorLogEntry(entry);
+    }
+    sendResponse({ ok: true });
     return true;
   }
 
   if (request.action === "CLEAR_LOGS") {
-    state.logs = [];
-    syncState();
-    sendResponse({ ok: true });
+    const scope = request.scope || "run";
+    stateReady.then(async () => {
+      if (scope === "error" || scope === "all") {
+        errorLogsCache = [];
+        errorLogMutationQueue = errorLogMutationQueue.then(async () => {
+          errorLogsCache = [];
+          await chrome.storage.local.set({ errorLogs: [] });
+        }).catch(() => {});
+        await errorLogMutationQueue;
+      }
+      if (scope === "run" || scope === "all") {
+        state.logs = [];
+        syncState();
+      }
+      sendResponse({ ok: true });
+    }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
@@ -8752,8 +11999,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "START_PIPELINE") {
-    startPipeline(request.config || {})
-      .then((summary) => sendResponse({ ok: true, summary }))
+    const config = request.config || {};
+    startPipeline(config)
+      .then(async (summary) => {
+        if (config.clearParserCacheOnSuccess && summary && !summary.dryRun) {
+          await chrome.storage.local.set({
+            cachedParsedTasks: [],
+            cachedParsedSharedImages: [],
+            cachedParsedInput: "",
+            cachedParsedAt: 0,
+          }).catch(() => {});
+        }
+        sendResponse({ ok: true, summary });
+      })
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true;
   }
@@ -8772,9 +12030,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       updateProgress("正在停止：已提交任务仍会保存回执，后续任务将取消", state.percentage);
       appendLog("已触发停止信号...", "warn");
       sendResponse({ ok: true, message: "已发送停止指令" });
+    } else if (pipelineReservation) {
+      pipelineReservation.aborted = true;
+      appendLog("已触发停止信号（启动阶段中止）...", "warn");
+      sendResponse({ ok: true, message: "已发送停止指令" });
     } else {
       if (!state.isRunning && !pipelineReservation) {
         withScheduleMutation(async () => {
+          if (state.isRunning || pipelineReservation || activeJob) return;
           const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
           if (scheduledTasks.some((t) => t && t.status === "firing")) {
             await chrome.storage.local.set({
@@ -8877,13 +12140,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "CLEAR_PUBLISH_LEDGER") {
     withScheduleMutation(async () => {
       const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
-      const retained = publishLedger.filter((item) => item && item.mode === "真实发布" && (item.submittedWithoutReceipt || (item.postUrl && !item.writeBackOk)));
-      const merged = [...retained, ...__unwrittenReceipts__].filter((item, index, all) =>
+      const directRetained = publishLedger.filter((item) => item && item.mode === "真实发布" && (item.submittedWithoutReceipt || (item.postUrl && !item.writeBackOk)));
+      const cellKey = (it) => (it && it.docUrl && it.targetCell && it.targetCell !== "-")
+        ? `${it.docUrl}|${String(it.targetSheetId || "")}|${it.targetCell}`
+        : "";
+      const retainedCellKeys = new Set([...directRetained, ...__unwrittenReceipts__].map(cellKey).filter(Boolean));
+      // 保留同单元格已写回兄弟账号，避免多账号补写时只写单链覆盖原链接
+      const siblingRetained = publishLedger.filter((item) => item && item.mode === "真实发布" && item.postUrl && retainedCellKeys.has(cellKey(item)));
+      const merged = [...directRetained, ...siblingRetained, ...__unwrittenReceipts__].filter((item, index, all) =>
         !item?.id || all.findIndex((other) => other?.id === item.id) === index);
       await chrome.storage.local.set({ publishLedger: [], __unwrittenReceipts__: merged });
-      return retained.length;
-    }).then((retained) => sendResponse({ ok: true, retained }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+      return directRetained.length;
+    }).then((retained) => {
+      chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+      sendResponse({ ok: true, retained });
+    }).catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "CLEAR_PENDING_RECEIPTS") {
+    handleClearPendingReceipts()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
@@ -8947,6 +12225,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const tasks = await getTopicPinTasks();
         const next = tasks.map((t) => {
           if (t.id !== request.taskId) return t;
+          if (t.status === "running") return t;
           const resetTopics = (t.topics || []).map((tp) =>
             tp && (tp.status === "error" || tp.status === "timeout")
               ? { ...tp, status: "pending", note: "等待重试", pinAttempts: 0 }
@@ -8979,7 +12258,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       await withTopicPinMutation(async () => {
         const tasks = await getTopicPinTasks();
         const next = tasks.map((t) => {
-          if (t.status !== "error") return t;
+          if (t.status !== "error" && t.status !== "timeout") return t;
           retriedCount += 1;
           const resetTopics = (t.topics || []).map((tp) =>
             tp && (tp.status === "error" || tp.status === "timeout")
@@ -9127,18 +12406,43 @@ async function handleResolvePendingSubmission(payload = {}) {
       return { ok: false, error: "记录状态已变化，请刷新账本后重试" };
     }
     const scheduleId = String(entries.find((item) => item.scheduleId)?.scheduleId || "").trim();
-    const nextScheduled = scheduledTasks.map((item) => (item && (item.id === ledgerId || (scheduleId && item.id === scheduleId)))
-      ? { ...item, status: "error", submittedWithoutReceipt: false, postUrl: "", writeBackOk: false,
-          writeBackError: "", error: "已人工核实未发布，阻断已解除，可重新排程", resolvedAt: Date.now() }
-      : item);
     const nextPublishLedger = publishLedger.filter((item) => !item || item.id !== ledgerId);
     const nextUnwritten = __unwrittenReceipts__.filter((item) => !item || item.id !== ledgerId);
+    const remainingReceipts = [...nextPublishLedger, ...nextUnwritten];
+    const siblingEntries = scheduleId
+      ? remainingReceipts.filter((item) => item && item.scheduleId === scheduleId)
+      : [];
+    const siblingStillPending = siblingEntries.some((item) => item.submittedWithoutReceipt);
+    const allSiblingsWrittenBack = !siblingStillPending && siblingEntries.length > 0 && siblingEntries.every((item) => Boolean(item.writeBackOk));
+    const siblingUrls = Array.from(new Set(siblingEntries.map((item) => String(item.postUrl || "").trim()).filter(Boolean)));
+    const nextScheduled = scheduledTasks.map((item) => {
+      if (!item || !(item.id === ledgerId || (scheduleId && item.id === scheduleId))) return item;
+      if (siblingStillPending || siblingUrls.length > 0) {
+        return {
+          ...item,
+          submittedWithoutReceipt: siblingStillPending,
+          postUrl: siblingUrls.join("\n"),
+          ...(allSiblingsWrittenBack ? { writeBackOk: true } : {}),
+          ...(allSiblingsWrittenBack && item.status === "error" ? { status: "done", error: "" } : {}),
+          ...(!siblingStillPending ? { writeBackError: "" } : {}),
+        };
+      }
+      return {
+        ...item,
+        status: "error",
+        submittedWithoutReceipt: false,
+        postUrl: "",
+        writeBackOk: false,
+        writeBackError: "",
+        error: "已人工核实未发布，阻断已解除，可重新排程",
+        resolvedAt: Date.now(),
+      };
+    });
     await chrome.storage.local.set({
       publishLedger: nextPublishLedger,
       __unwrittenReceipts__: nextUnwritten,
       scheduledTasks: nextScheduled,
     });
-    const remainingReceipts = [...nextPublishLedger, ...nextUnwritten];
     const lockKeysToRelease = new Set();
     for (const entry of entries) {
       const acct = String(entry.resolvedAccount || entry.account || "").trim();
@@ -9156,7 +12460,127 @@ async function handleResolvePendingSubmission(payload = {}) {
     for (const lockKey of lockKeysToRelease) {
       await releasePublishTaskLock(lockKey).catch(() => {});
     }
+    chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+    chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
     return { ok: true };
+  });
+}
+
+async function handleClearPendingReceipts() {
+  return withScheduleMutation(async () => {
+    const {
+      publishLedger = [],
+      __unwrittenReceipts__ = [],
+      scheduledTasks = [],
+    } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__", "scheduledTasks"]);
+
+    const isPendingIssue = (item) => {
+      if (!item || item.mode !== "真实发布") return false;
+      if (item.submittedWithoutReceipt && !item.postUrl) return true;
+      const hasDoc = Boolean(item.docUrl && item.targetCell && item.targetCell !== "-");
+      return Boolean(hasDoc && item.postUrl && !item.writeBackOk);
+    };
+    const cellKey = (it) => (it && it.docUrl && it.targetCell && it.targetCell !== "-")
+      ? `${it.docUrl}|${String(it.targetSheetId || "")}|${it.targetCell}`
+      : "";
+
+    const activeIds = new Set();
+    const activeCellKeys = new Set();
+    const clearedMap = new Map();
+    const clearedAnonymous = [];
+
+    for (const item of [...publishLedger, ...__unwrittenReceipts__]) {
+      if (!item) continue;
+      const isActive = Boolean(item.id && activePendingSubmissionIds.has(item.id));
+      if (isActive && isPendingIssue(item)) {
+        activeIds.add(item.id);
+        const ck = cellKey(item);
+        if (ck) activeCellKeys.add(ck);
+        continue;
+      }
+      if (isPendingIssue(item) && !isActive) {
+        if (item.id) {
+          if (!clearedMap.has(item.id)) clearedMap.set(item.id, item);
+        } else {
+          clearedAnonymous.push(item);
+        }
+      }
+    }
+
+    const clearedEntries = [...clearedMap.values(), ...clearedAnonymous];
+    const clearedIds = new Set(clearedMap.keys());
+    const clearedScheduleIds = new Set(
+      clearedEntries.map((e) => String(e.scheduleId || "").trim()).filter(Boolean)
+    );
+
+    const nextPublishLedger = publishLedger.filter((item) => !(isPendingIssue(item) && (!item.id || !activePendingSubmissionIds.has(item.id))));
+    const nextUnwritten = __unwrittenReceipts__.filter((item) => {
+      if (!item) return false;
+      if (item.id && activePendingSubmissionIds.has(item.id)) return true;
+      const ck = cellKey(item);
+      return Boolean(ck && activeCellKeys.has(ck));
+    });
+    const remainingReceipts = [...nextPublishLedger, ...nextUnwritten];
+
+    const nextScheduled = scheduledTasks.map((t) => {
+      if (!t) return t;
+      const matched = clearedScheduleIds.has(t.id) || clearedIds.has(t.id);
+      if (!matched) return t;
+      const remEntries = remainingReceipts.filter((r) => r && (r.scheduleId === t.id || r.id === t.id));
+      if (remEntries.some((r) => isPendingIssue(r) || r.submittedWithoutReceipt)) {
+        return t;
+      }
+      const remUrls = Array.from(new Set(remEntries.map((r) => String(r.postUrl || "").trim()).filter(Boolean)));
+      if (t.submittedWithoutReceipt && remUrls.length === 0) {
+        return {
+          ...t,
+          status: "error",
+          submittedWithoutReceipt: false,
+          postUrl: "",
+          writeBackOk: false,
+          writeBackError: "",
+          error: "已一键清空待处理，可重新核对或排程",
+          resolvedAt: Date.now(),
+        };
+      }
+      const allSiblingsWrittenBack = remEntries.length > 0 && remEntries.every((r) => Boolean(r.writeBackOk));
+      return {
+        ...t,
+        submittedWithoutReceipt: false,
+        writeBackError: "",
+        ...(remUrls.length > 0 ? { postUrl: remUrls.join("\n") } : {}),
+        ...(allSiblingsWrittenBack ? { writeBackOk: true, ...(t.status === "error" ? { status: "done", error: "" } : {}) } : {}),
+      };
+    });
+
+    await chrome.storage.local.set({
+      publishLedger: nextPublishLedger,
+      __unwrittenReceipts__: nextUnwritten,
+      scheduledTasks: nextScheduled,
+    });
+
+    const lockKeysToRelease = new Set();
+    for (const entry of clearedEntries) {
+      if (!entry.submittedWithoutReceipt) continue;
+      const acct = String(entry.resolvedAccount || entry.account || "").trim();
+      const body = String(entry.fullContent || "").trim();
+      if (!body) continue;
+      const stillReferenced = remainingReceipts.some((item) =>
+        item && item.mode === "真实发布" &&
+        String(item.resolvedAccount || item.account || "").trim() === acct &&
+        String(item.fullContent || "").trim() === body
+      );
+      if (!stillReferenced) {
+        lockKeysToRelease.add(`post::${acct}::${body}`);
+      }
+    }
+    for (const lockKey of lockKeysToRelease) {
+      await releasePublishTaskLock(lockKey).catch(() => {});
+    }
+
+    chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+    chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+    return { ok: true, cleared: clearedEntries.length, skippedActive: activeIds.size };
   });
 }
 
@@ -9167,9 +12591,12 @@ function isVerifiedWeiboPostUrl(raw) {
     const host = url.hostname.toLowerCase().replace(/^www\./, "");
     const path = url.pathname.replace(/\/+$/, "");
     if (host === "t.cn") return /^\/[A-Za-z0-9]+$/.test(path);
-    if (host === "m.weibo.cn") return /^\/(?:status|detail)\/[A-Za-z0-9]+$/.test(path);
+    if (host === "m.weibo.cn") return /^\/(?:status|detail|\d+)\/[A-Za-z0-9_-]+$/.test(path);
     if (host === "weibo.com" || host === "weibo.cn") {
-      return /^\/\d+\/[A-Za-z0-9]+$/.test(path) || /^\/detail\/[A-Za-z0-9]+$/.test(path);
+      if (/^\/detail\/[A-Za-z0-9_-]+$/.test(path)) return true;
+      const m = path.match(/^\/(\d+)\/([A-Za-z0-9_-]+)$/);
+      if (!m) return false;
+      return !/^(?:profile|follow|fans|home|about|info|manage|myfollow|mygroups|friends|like|likes|album|p|u|n)$/i.test(m[2]);
     }
     return false;
   } catch {
@@ -9211,21 +12638,57 @@ async function handleManualReceiptWriteBack(payload = {}) {
     if (entries.some((item) => item && item.id !== ledgerId && item.postUrl && identity(item.postUrl) === identity(postUrl))) {
       return { error: "该微博链接已归属于其他记录" };
     }
-    if (!entry.docUrl || !entry.targetCell || entry.targetCell === "-") return { error: "记录缺少文档或回写单元格" };
+    const hasDocTarget = Boolean(entry.docUrl && entry.targetCell && entry.targetCell !== "-");
     const savedUrl = copies.find((item) => item.postUrl)?.postUrl || postUrl;
     const scheduleId = String(entry.scheduleId || "").trim();
-    const update = (item) => item && item.id === ledgerId ? { ...item, postUrl: savedUrl, submittedWithoutReceipt: false } : item;
+    const update = (item) => item && item.id === ledgerId
+      ? { ...item, postUrl: savedUrl, submittedWithoutReceipt: false, ...(hasDocTarget ? {} : { writeBackOk: true, writeBackError: "" }) }
+      : item;
+    const updatedLedger = publishLedger.map(update);
+    const updatedUnwritten = hasDocTarget
+      ? __unwrittenReceipts__.map(update)
+      : __unwrittenReceipts__.filter((item) => !item || item.id !== ledgerId);
+    const updatedSiblings = scheduleId
+      ? [...updatedLedger, ...updatedUnwritten].filter((item) => item && item.scheduleId === scheduleId)
+      : [];
+    const anySiblingStillPending = updatedSiblings.some((item) => item.submittedWithoutReceipt);
+    const mergedSiblingUrls = Array.from(new Set(
+      [savedUrl, ...updatedSiblings.map((item) => String(item.postUrl || "").trim())].filter(Boolean)
+    )).join("\n");
     const nextScheduled = scheduleId
-      ? scheduledTasks.map((item) => item && item.id === scheduleId ? { ...item, postUrl: savedUrl, submittedWithoutReceipt: false } : item)
+      ? scheduledTasks.map((item) => item && item.id === scheduleId
+          ? {
+              ...item,
+              postUrl: mergedSiblingUrls || savedUrl,
+              submittedWithoutReceipt: anySiblingStillPending,
+              ...(hasDocTarget ? {} : { writeBackOk: !anySiblingStillPending, writeBackError: "" }),
+            }
+          : item)
       : scheduledTasks;
-    await chrome.storage.local.set({ publishLedger: publishLedger.map(update), __unwrittenReceipts__: __unwrittenReceipts__.map(update), scheduledTasks: nextScheduled });
-    return { entry: { ...entry, postUrl: savedUrl, scheduleId } };
+    await chrome.storage.local.set({ publishLedger: updatedLedger, __unwrittenReceipts__: updatedUnwritten, scheduledTasks: nextScheduled });
+    return { entry: { ...entry, postUrl: savedUrl, scheduleId }, hasDocTarget };
   });
   if (prepared.error) return { ok: false, error: prepared.error };
+  if (!prepared.hasDocTarget) {
+    chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+    chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+    return { ok: true, skippedWriteBack: true, postUrl: prepared.entry.postUrl };
+  }
   return handleRetryWriteBack({ ...prepared.entry, ledgerId, scheduleId: prepared.entry.scheduleId || "", strictLedgerId: true });
 }
 
+let writeBackSerialQueue = Promise.resolve();
+function withWriteBackLock(operation) {
+  const run = writeBackSerialQueue.then(operation, operation);
+  writeBackSerialQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 async function handleRetryWriteBack(payload = {}) {
+  return withWriteBackLock(() => handleRetryWriteBackInner(payload));
+}
+
+async function handleRetryWriteBackInner(payload = {}) {
   const docUrl = String(payload.docUrl || "").trim();
   const origTargetCell = String(payload.targetCell || "").trim();
   const overrideCell = String(payload.overrideTargetCell || "").trim().toUpperCase();
@@ -9250,16 +12713,39 @@ async function handleRetryWriteBack(payload = {}) {
 
   let writeValue = inputUrlLines.join("\n");
   let peerUrlsSet = new Set(inputUrlLines);
+  let anchorContent = "";
+  const splitValidUrlLines = (raw) => String(raw || "").split(/\r?\n/).map((s) => s.trim()).filter((u) => validUrlLineRe.test(u) && !/mock_dryrun_/i.test(u));
+  const entryMatchesUrls = (entryPostUrl) => {
+    const lines = String(entryPostUrl || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    return lines.length > 0 && lines.every((u) => peerUrlsSet.has(u));
+  };
   try {
-    const preStored = await chrome.storage.local.get(["__unwrittenReceipts__"]);
-    const unwrittenPeers = (preStored.__unwrittenReceipts__ || []).filter((u) =>
-      u && u.docUrl === docUrl && u.targetCell === origTargetCell &&
-      String(u.targetSheetId || "") === targetSheetId && u.postUrl && validUrlLineRe.test(String(u.postUrl).trim())
-    );
-    if (unwrittenPeers.length > 1) {
-      for (const peer of unwrittenPeers) {
-        for (const line of String(peer.postUrl).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-          if (validUrlLineRe.test(line)) peerUrlsSet.add(line);
+    const preStored = await chrome.storage.local.get(["scheduledTasks", "publishLedger", "__unwrittenReceipts__"]);
+    const allPre = [...(preStored.publishLedger || []), ...(preStored.__unwrittenReceipts__ || []), ...(preStored.scheduledTasks || [])];
+    const anchorRecord = allPre.find((u) => u && ((ledgerId && u.id === ledgerId) || (scheduleId && (u.id === scheduleId || u.scheduleId === scheduleId))));
+    const anchorScheduleId = String(scheduleId || anchorRecord?.scheduleId || "").trim();
+    anchorContent = String(anchorRecord?.fullContent || anchorRecord?.content || "").trim();
+    const seenPeerIds = new Set();
+    const sameCellPeers = allPre.filter((u) => {
+      if (!u || u.docUrl !== docUrl || u.targetCell !== origTargetCell) return false;
+      if (String(u.targetSheetId || "") !== targetSheetId) return false;
+      if (u.dryRun === true) return false;
+      if (u.mode && u.mode !== "真实发布") return false;
+      if (splitValidUrlLines(u.postUrl).length === 0) return false;
+      // 仅聚合同一排程或同一文案的兄弟账号，避免跨日复用单元格时混入历史旧链
+      const itemSchedId = String(u.scheduleId || (String(u.id || "").startsWith("sched_") ? u.id : "")).trim();
+      if (anchorScheduleId && itemSchedId && itemSchedId !== anchorScheduleId) return false;
+      if (anchorContent && (u.fullContent || u.content) && String(u.fullContent || u.content).trim() !== anchorContent) return false;
+      if (u.id) {
+        if (seenPeerIds.has(u.id)) return false;
+        seenPeerIds.add(u.id);
+      }
+      return true;
+    });
+    if (sameCellPeers.length > 1) {
+      for (const peer of sameCellPeers) {
+        for (const line of splitValidUrlLines(peer.postUrl)) {
+          peerUrlsSet.add(line);
         }
       }
       writeValue = Array.from(peerUrlsSet).join("\n");
@@ -9269,32 +12755,46 @@ async function handleRetryWriteBack(payload = {}) {
   let writeBackOk = false;
   let writeBackError = "";
   try {
-    const docTab = await findOrCreateTab(docUrl.split("?")[0], docUrl, false);
+    let docTabCreated = false;
+    const docTab = await findOrCreateTab(docUrl.split("?")[0], docUrl, false, () => {
+      docTabCreated = true;
+    });
     if (!docTab?.id) throw new Error("目标云文档未连接");
-    await waitForTabLoaded(docTab.id, 15000, false).catch(() => {});
+    const expectNav = docTabCreated || Boolean(docTab.discarded || docTab.status === "unloaded");
+    await waitForTabLoaded(docTab.id, 15000, expectNav).catch(() => {});
 
     let writeRes;
     if (isDingTalkDocUrl(docUrl)) {
       const stored = await chrome.storage.local.get(["scheduledTasks", "publishLedger", "__unwrittenReceipts__"]);
-      const entry = [...(stored.scheduledTasks || []), ...(stored.publishLedger || []), ...(stored.__unwrittenReceipts__ || [])]
-        .find((item) => item && ((scheduleId && item.id === scheduleId) || (ledgerId && item.id === ledgerId)) &&
-          item.docUrl === docUrl && item.targetCell === origTargetCell && String(item.targetSheetId || "") === targetSheetId && peerUrlsSet.has(String(item.postUrl || "").trim()));
+      const matched = [...(stored.scheduledTasks || []), ...(stored.publishLedger || []), ...(stored.__unwrittenReceipts__ || [])]
+        .filter((item) => item && ((scheduleId && (item.id === scheduleId || item.scheduleId === scheduleId)) || (ledgerId && item.id === ledgerId)) &&
+          item.docUrl === docUrl && item.targetCell === origTargetCell && String(item.targetSheetId || "") === targetSheetId && entryMatchesUrls(item.postUrl));
+      const entry = matched.find((e) => e.writeSnapshot) || matched[0];
       const snapshot = entry?.writeSnapshot || (entry && { account: entry.account, content: entry.fullContent || entry.content });
+      const dtWriteTab = await getOrCreateBackgroundDingTalkWriteTab(docUrl, docTab);
       const dingTalkSignal = { aborted: false };
-      writeRes = await Promise.race([
-        writeDingTalkCellInTab(docTab.id, targetCell, writeValue, targetSheetId, { signal: dingTalkSignal, snapshot }),
-        new Promise((_, reject) => setTimeout(() => {
-          dingTalkSignal.aborted = true;
-          reject(new Error("钉钉补写超时（45秒），请手动核对单元格"));
-        }, 45000)),
-      ]);
+      let retryDtTimer = null;
+      try {
+        writeRes = await Promise.race([
+          writeDingTalkCellInTab(dtWriteTab.id, targetCell, writeValue, targetSheetId, { signal: dingTalkSignal, snapshot }),
+          new Promise((_, reject) => {
+            retryDtTimer = setTimeout(() => {
+              dingTalkSignal.aborted = true;
+              releaseStuckDingTalkWriteTab(dtWriteTab.id);
+              reject(new Error("钉钉补写超时（45秒），请手动核对单元格"));
+            }, 45000);
+          }),
+        ]);
+      } finally {
+        if (retryDtTimer) clearTimeout(retryDtTimer);
+      }
     } else {
       const { scheduledTasks = [], publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["scheduledTasks", "publishLedger", "__unwrittenReceipts__"]);
-      const entries = [...scheduledTasks, ...publishLedger, ...__unwrittenReceipts__];
-      const saved = entries.find((entry) => entry &&
-        ((scheduleId && entry.id === scheduleId) || (ledgerId && entry.id === ledgerId)) &&
+      const matched = [...scheduledTasks, ...publishLedger, ...__unwrittenReceipts__].filter((entry) => entry &&
+        ((scheduleId && (entry.id === scheduleId || entry.scheduleId === scheduleId)) || (ledgerId && entry.id === ledgerId)) &&
         entry.docUrl === docUrl && entry.targetCell === origTargetCell &&
-        String(entry.targetSheetId || "") === targetSheetId && peerUrlsSet.has(String(entry.postUrl || "").trim()));
+        String(entry.targetSheetId || "") === targetSheetId && entryMatchesUrls(entry.postUrl));
+      const saved = matched.find((e) => e.writeSnapshot) || matched[0];
       let effectiveSnapshot = saved?.writeSnapshot;
       if (effectiveSnapshot && overrideCell && overrideCell !== origTargetCell) {
         const colMatch = overrideCell.match(/^[A-Z]+/);
@@ -9303,7 +12803,8 @@ async function handleRetryWriteBack(payload = {}) {
           effectiveSnapshot = { ...effectiveSnapshot, linkCol: overrideCol0 };
         }
       }
-      writeRes = await writeTencentCellQuietly(docTab.id, targetCell, writeValue, targetSheetId, effectiveSnapshot, docUrl);
+      const txWriteTab = await getOrCreateBackgroundTencentWriteTab(docUrl, docTab);
+      writeRes = await writeTencentCellQuietly(txWriteTab.id, targetCell, writeValue, targetSheetId, effectiveSnapshot, docUrl);
     }
     if (!writeRes?.ok) throw new Error(writeRes?.error || "回写未验证成功");
     writeBackOk = true;
@@ -9322,10 +12823,6 @@ async function handleRetryWriteBack(payload = {}) {
 
     const linkedScheduleId = scheduleId || [...publishLedger, ...__unwrittenReceipts__]
       .find((entry) => entry && ledgerId && entry.id === ledgerId)?.scheduleId || "";
-    const entryMatchesUrls = (entryPostUrl) => {
-      const lines = String(entryPostUrl || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      return lines.length > 0 && lines.every((u) => peerUrlsSet.has(u));
-    };
     const matchesEntry = (entry) => {
       if (!entry) return false;
       const idHit = Boolean((scheduleId && entry.id === scheduleId) || (ledgerId && entry.id === ledgerId));
@@ -9341,26 +12838,95 @@ async function handleRetryWriteBack(payload = {}) {
     };
 
     const nextTargetCell = writeBackOk ? targetCell : origTargetCell;
-    const nextScheduled = scheduledTasks.map((t) => (
-      matchesEntry(t) ? { ...t, targetCell: nextTargetCell, writeBackOk, writeBackError } : t
-    ));
+    const overrideCol0 = (writeBackOk && overrideCell && overrideCell !== origTargetCell)
+      ? (() => {
+          const m = overrideCell.match(/^[A-Z]+/);
+          return m ? Array.from(m[0]).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1 : -1;
+        })()
+      : -1;
+    const patchSnapshotCol = (snap) => (snap && overrideCol0 >= 0 ? { ...snap, linkCol: overrideCol0 } : snap);
+    const hasPendingCellSibling = [...publishLedger, ...__unwrittenReceipts__].some((u) => {
+      if (!u || u.mode !== "真实发布" || !u.submittedWithoutReceipt) return false;
+      if (u.docUrl !== docUrl || u.targetCell !== origTargetCell || String(u.targetSheetId || "") !== targetSheetId) return false;
+      // 与 sameCellPeers 保持一致的同源过滤，避免跨日复用单元格时被历史待核对记录永久卡死
+      if (linkedScheduleId && u.scheduleId && String(u.scheduleId) !== linkedScheduleId) return false;
+      if (anchorContent && (u.fullContent || u.content) && String(u.fullContent || u.content).trim() !== anchorContent) return false;
+      return true;
+    });
+    const shouldUpdateItem = (item) => {
+      if (!matchesEntry(item)) return false;
+      // 补写失败时，绝不把同格已写回成功的兄弟账号翻回 writeBackOk: false
+      if (!writeBackOk && item.writeBackOk === true) return false;
+      return true;
+    };
+    const nextScheduled = scheduledTasks.map((t) => {
+      if (!shouldUpdateItem(t)) return t;
+      if (typeof ReceiptStore !== "undefined" && typeof ReceiptStore.reconcileScheduledTaskReceipt === "function") {
+        return ReceiptStore.reconcileScheduledTaskReceipt(t, {
+          writeBackOk,
+          writeBackError,
+          hasPendingSibling: hasPendingCellSibling,
+          nextTargetCell,
+          patchSnapshotCol,
+        });
+      }
+      const effectiveWbOk = writeBackOk && !hasPendingCellSibling;
+      return {
+        ...t,
+        ...(effectiveWbOk && t.status === "error" ? { status: "done", error: "" } : {}),
+        targetCell: nextTargetCell,
+        writeBackOk: effectiveWbOk,
+        writeBackError: effectiveWbOk ? "" : (writeBackError || (hasPendingCellSibling ? "同单元格仍有待核对账号，待补全后完成写回" : "")),
+        ...(t.writeSnapshot ? { writeSnapshot: patchSnapshotCol(t.writeSnapshot) } : {}),
+      };
+    });
     const nextLedger = publishLedger.map((item) => (
-      matchesEntry(item) ? { ...item, targetCell: nextTargetCell, writeBackOk, writeBackError } : item
+      shouldUpdateItem(item)
+        ? {
+            ...item,
+            targetCell: nextTargetCell,
+            writeBackOk,
+            writeBackError,
+            ...(item.writeSnapshot ? { writeSnapshot: patchSnapshotCol(item.writeSnapshot) } : {}),
+          }
+        : item
     ));
-    const retainedEntry = __unwrittenReceipts__.find(matchesEntry);
-    if (ledgerId && retainedEntry && !nextLedger.some((item) => item?.id === ledgerId)) {
-      nextLedger.unshift({ ...retainedEntry, targetCell: nextTargetCell, writeBackOk, writeBackError });
+    const existingLedgerIds = new Set(nextLedger.map((item) => item?.id).filter(Boolean));
+    for (const retainedEntry of __unwrittenReceipts__.filter(shouldUpdateItem)) {
+      const rid = retainedEntry?.id;
+      if (rid && !existingLedgerIds.has(rid)) {
+        existingLedgerIds.add(rid);
+        nextLedger.unshift({
+          ...retainedEntry,
+          targetCell: nextTargetCell,
+          writeBackOk,
+          writeBackError,
+          ...(retainedEntry.writeSnapshot ? { writeSnapshot: patchSnapshotCol(retainedEntry.writeSnapshot) } : {}),
+        });
+      }
     }
-    const nextUnwritten = writeBackOk
+    const cappedNextLedger = nextLedger.slice(0, 500);
+    const evictedUnwritten = nextLedger
+      .slice(500)
+      .filter((item) => item && item.mode === "真实发布" && (item.submittedWithoutReceipt || (item.postUrl && !item.writeBackOk)));
+    const baseNextUnwritten = writeBackOk
       ? __unwrittenReceipts__.filter((u) => payload.strictLedgerId
           ? !matchesEntry(u)
-          : !(u && entryMatchesUrls(u.postUrl) && u.targetCell === origTargetCell &&
-              u.docUrl === docUrl && String(u.targetSheetId || "") === targetSheetId))
-      : __unwrittenReceipts__.map((item) => matchesEntry(item) ? { ...item, writeBackOk, writeBackError } : item);
+          : !(matchesEntry(u) || (u && entryMatchesUrls(u.postUrl) && u.targetCell === origTargetCell &&
+              u.docUrl === docUrl && String(u.targetSheetId || "") === targetSheetId)))
+      : __unwrittenReceipts__.map((item) => shouldUpdateItem(item) ? { ...item, writeBackOk, writeBackError } : item);
+    const seenUnwrittenIds = new Set();
+    const nextUnwritten = [...evictedUnwritten, ...baseNextUnwritten].filter((item) => {
+      if (!item) return false;
+      if (!item.id) return true;
+      if (seenUnwrittenIds.has(item.id)) return false;
+      seenUnwrittenIds.add(item.id);
+      return true;
+    });
 
     await chrome.storage.local.set({
       scheduledTasks: nextScheduled,
-      publishLedger: nextLedger,
+      publishLedger: cappedNextLedger,
       __unwrittenReceipts__: nextUnwritten,
     });
   });
@@ -9375,6 +12941,10 @@ async function handleFetchPreviewImage(imageUrl, docUrl) {
   if (!cleanUrl) return { dataUrl: "" };
   if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(cleanUrl)) {
     return { dataUrl: cleanUrl };
+  }
+  if (cleanUrl.startsWith(LOCAL_IMG_URI_PREFIX)) {
+    const asset = await loadLocalImageAsset(cleanUrl);
+    return { dataUrl: asset?.dataUrl || "" };
   }
 
   const cleanDocUrl = String(docUrl || "").trim();
@@ -9461,22 +13031,36 @@ async function handleFetchPreviewImage(imageUrl, docUrl) {
 async function handleAddScheduleTasks(newTasks) {
   ensureScheduleHeartbeat();
   if (!Array.isArray(newTasks)) throw new Error("定时任务格式无效");
-  const addedTasks = await withScheduleMutation(async () => {
+  const { addedTasks, finalTasks } = await withScheduleMutation(async () => {
     const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     const ids = new Set(scheduledTasks.map((task) => task.id));
     const added = newTasks.map((task, index) => {
       if (!task || typeof task.content !== "string" || !task.content.trim()) throw new Error("定时任务正文不能为空");
       if (!Number.isFinite(task.fireAtTimestamp) || task.fireAtTimestamp <= 0) throw new Error("定时任务时间无效");
       const id = task.id || `sched_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 8)}`;
-      if (typeof id !== "string" || ids.has(id)) throw new Error("定时任务ID重复或无效");
+      const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose"]);
+      if (typeof id !== "string" || ids.has(id) || reservedAlarmNames.has(id)) throw new Error("定时任务ID重复或无效");
       ids.add(id);
-      return { ...task, id, status: "pending", error: "", postUrl: "", dryRun: task.dryRun !== false };
+      return {
+        ...task,
+        id,
+        status: "pending",
+        error: "",
+        postUrl: "",
+        firingAt: 0,
+        completedAt: 0,
+        resolvedAt: 0,
+        submittedWithoutReceipt: false,
+        writeBackOk: false,
+        writeBackError: "",
+        dryRun: task.dryRun !== false,
+      };
     });
     const merged = pruneExpiredDoneSchedules([...scheduledTasks, ...added]).tasks;
     // 待核对及待补写无条件保留，数量上限仅适用于可安全清理的完成历史。
-    const needsFollowUp = (t) => t && (t.submittedWithoutReceipt || (t.postUrl && !t.writeBackOk));
+    const needsFollowUp = (t) => t && (t.submittedWithoutReceipt || (t.postUrl && !t.writeBackOk && t.dryRun !== true && !t.preparedOnly && !/mock_dryrun_/i.test(String(t.postUrl))));
     const doneTasks = merged.filter((t) => t && t.status === "done" && !needsFollowUp(t));
-    let finalTasks = merged;
+    let nextTasks = merged;
     if (doneTasks.length > 300) {
       const keepDoneIds = new Set(
         doneTasks
@@ -9485,17 +13069,17 @@ async function handleAddScheduleTasks(newTasks) {
           .slice(0, 300)
           .map((t) => t.id)
       );
-      finalTasks = merged.filter((t) => !t || t.status !== "done" || needsFollowUp(t) || keepDoneIds.has(t.id));
+      nextTasks = merged.filter((t) => !t || t.status !== "done" || needsFollowUp(t) || keepDoneIds.has(t.id));
     }
-    await chrome.storage.local.set({ scheduledTasks: finalTasks });
-    for (const task of added) await armSchedule(task);
-    return added;
+    await chrome.storage.local.set({ scheduledTasks: nextTasks });
+    await Promise.all(added.map((task) => armSchedule(task)));
+    return { addedTasks: added, finalTasks: nextTasks };
   });
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
   if (addedTasks.some((task) => task.fireAtTimestamp <= Date.now())) {
     sweepAndRunDueSchedules().catch((error) => appendLog(`调度启动失败: ${error.message}`, "error"));
   }
-  return { added: addedTasks.length };
+  return { added: addedTasks.length, scheduledTasks: finalTasks };
 }
 
 async function armSchedule(task) {
@@ -9524,9 +13108,13 @@ async function handleBatchCancelSchedule(taskIds) {
     if (scheduledTasks.some((task) => taskIds.includes(task.id) && task.status === "firing")) {
       throw new Error("发布中的任务不能删除，请先停止并等待当前处理结束");
     }
+    const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose"]);
+    const removedIds = scheduledTasks
+      .filter((task) => task && taskIds.includes(task.id) && !reservedAlarmNames.has(task.id))
+      .map((task) => task.id);
     const remaining = scheduledTasks.filter((task) => !taskIds.includes(task.id));
     await chrome.storage.local.set({ scheduledTasks: remaining });
-    for (const id of taskIds) await chrome.alarms.clear(id);
+    await Promise.all(removedIds.map((id) => chrome.alarms.clear(id)));
     return scheduledTasks.length - remaining.length;
   });
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
@@ -9540,7 +13128,10 @@ async function handleBatchFireSchedule(taskIds) {
   const reservation = {};
   pipelineReservation = reservation;
   try {
-    const { dryRun: globalDryRun, silentMode } = await chrome.storage.local.get(["dryRun", "silentMode"]);
+    const { dryRun: globalDryRun, silentMode, schedulePaused = false } = await chrome.storage.local.get(["dryRun", "silentMode", "schedulePaused"]);
+    if (schedulePaused) {
+      throw new Error("定时队列当前已暂停，请先恢复定时后再执行立即发布");
+    }
     const targets = await withScheduleMutation(async () => {
       const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
       const selected = scheduledTasks.filter((task) => taskIds.includes(task.id));
@@ -9549,9 +13140,9 @@ async function handleBatchFireSchedule(taskIds) {
         throw new Error("所选任务包含发布中或已完成项，不可重复发布");
       }
       const claimed = selected.map((task) => ({ ...task, status: "firing", firingAt: Date.now(), fromSchedule: true,
-        dryRun: typeof globalDryRun === "boolean" ? globalDryRun : task.dryRun !== false }));
+        dryRun: typeof task.dryRun === "boolean" ? task.dryRun : globalDryRun !== false }));
       await chrome.storage.local.set({ scheduledTasks: scheduledTasks.map((task) => claimed.find((item) => item.id === task.id) || task) });
-      for (const task of claimed) await chrome.alarms.clear(task.id);
+      await Promise.all(claimed.map((task) => chrome.alarms.clear(task.id)));
       return claimed;
     });
     chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
@@ -9559,14 +13150,17 @@ async function handleBatchFireSchedule(taskIds) {
       let error = "任务未完成，请核对运行日志";
       const startedScheduleIds = new Set();
       try {
-        await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: typeof globalDryRun !== "boolean",
+        await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: true,
           silentMode: silentMode !== false, selectedTasks: targets, __startedScheduleIds: startedScheduleIds }, reservation);
       } catch (pipelineError) {
         error = pipelineError.message;
         appendLog(`立即发布异常: ${error}`, "error");
       } finally {
         try { await finalizeScheduledBatch(targets.map((task) => task.id), error, startedScheduleIds); }
-        finally { if (pipelineReservation === reservation) pipelineReservation = null; }
+        finally {
+          if (pipelineReservation === reservation) pipelineReservation = null;
+          setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
+        }
       }
     };
     run().catch((error) => console.error("保存排程执行结果失败:", error));
@@ -9584,7 +13178,11 @@ async function handleUpdateScheduleTask(taskId, updates) {
   if ("account" in updates && typeof updates.account !== "string") throw new Error("账号格式无效");
   if ("content" in updates && (typeof updates.content !== "string" || !updates.content.trim())) throw new Error("正文不能为空");
   if ("dryRun" in updates && typeof updates.dryRun !== "boolean") throw new Error("演练模式参数无效");
+  if ("imgUrls" in updates && !Array.isArray(updates.imgUrls)) throw new Error("配图列表格式无效");
   if (updates.poll && (!Array.isArray(updates.poll.options) || updates.poll.options.filter(Boolean).length < 2)) throw new Error("投票至少需要两个选项");
+  const sanitizedImgUrls = "imgUrls" in updates
+    ? Array.from(new Set(updates.imgUrls.map((u) => String(u || "").trim()).filter(Boolean))).slice(0, 9)
+    : null;
   const task = await withScheduleMutation(async () => {
     const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     const current = scheduledTasks.find((item) => item.id === taskId);
@@ -9595,9 +13193,11 @@ async function handleUpdateScheduleTask(taskId, updates) {
       ...("account" in updates ? { account: updates.account.trim() } : {}),
       ...("content" in updates ? { content: updates.content.trim() } : {}),
       ...("dryRun" in updates ? { dryRun: updates.dryRun } : {}),
+      ...(sanitizedImgUrls !== null ? { imgUrls: sanitizedImgUrls } : {}),
       ...("poll" in updates ? { poll: updates.poll } : {}),
       ...(rescheduled ? { fireAtTimestamp: updates.fireAtTimestamp,
-        fireAtTime: updates.fireAtTime || new Date(updates.fireAtTimestamp).toLocaleString(), status: "pending", error: "" } : {}) };
+        fireAtTime: updates.fireAtTime || new Date(updates.fireAtTimestamp).toLocaleString(),
+        status: "pending", error: "", firingAt: 0, completedAt: 0, resolvedAt: 0 } : {}) };
     await chrome.storage.local.set({ scheduledTasks: scheduledTasks.map((item) => item.id === taskId ? next : item) });
     if (rescheduled) {
       await releasePublishTaskLock(`sched::${taskId}`);
@@ -9617,7 +13217,7 @@ async function handleClearAllSchedule() {
     const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     if (scheduledTasks.some((task) => task.status === "firing")) throw new Error("存在发布中任务，请停止并等待处理结束后再清空");
     await chrome.storage.local.set({ scheduledTasks: [] });
-    for (const task of scheduledTasks) await chrome.alarms.clear(task.id);
+    await Promise.all(scheduledTasks.map((task) => chrome.alarms.clear(task.id)));
   });
   ensureScheduleHeartbeat();
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
@@ -9696,6 +13296,9 @@ async function handleBatchRescheduleTasks(taskIds, options = {}) {
         fireAtTime: newTimeStr,
         status: "pending",
         error: "",
+        firingAt: 0,
+        completedAt: 0,
+        resolvedAt: 0,
       };
       nextMap.set(t.id, next);
       return next;
@@ -9710,9 +13313,7 @@ async function handleBatchRescheduleTasks(taskIds, options = {}) {
       await chrome.storage.local.set({ __publishClaims__: nextClaims });
     });
     await chrome.storage.local.set({ scheduledTasks: nextTasks });
-    for (const next of nextMap.values()) {
-      await armSchedule(next);
-    }
+    await Promise.all(Array.from(nextMap.values(), (next) => armSchedule(next)));
     return Array.from(nextMap.values());
   });
 
@@ -9733,12 +13334,17 @@ async function handleSetDryRunMode(dryRun) {
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
 }
 
-async function updateActionErrorBadge() {
+let badgeUpdateSeq = 0;
+async function updateActionErrorBadge(preloadedTasks = null) {
+  const seq = ++badgeUpdateSeq;
   try {
     if (typeof chrome === "undefined" || !chrome.action || typeof chrome.action.setBadgeText !== "function") {
       return 0;
     }
-    const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+    const scheduledTasks = Array.isArray(preloadedTasks)
+      ? preloadedTasks
+      : (await chrome.storage.local.get(["scheduledTasks"]))?.scheduledTasks || [];
+    if (seq !== badgeUpdateSeq) return 0;
     const errorCount = (Array.isArray(scheduledTasks) ? scheduledTasks : [])
       .filter((t) => t && t.status === "error")
       .length;
@@ -9759,7 +13365,7 @@ async function updateActionErrorBadge() {
 if (typeof chrome !== "undefined" && chrome.storage?.onChanged?.addListener) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === "local" && changes.scheduledTasks) {
-      updateActionErrorBadge().catch(() => {});
+      updateActionErrorBadge(changes.scheduledTasks.newValue).catch(() => {});
     }
   });
 }
@@ -9776,4 +13382,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onInstalled?.addListener) {
   });
 }
 
-updateActionErrorBadge().catch(() => {});
+if (typeof chrome !== "undefined" && chrome.storage?.session?.get) {
+  chrome.storage.session.get(["__actionBadgeReady"]).then((res) => {
+    if (!res?.__actionBadgeReady) {
+      updateActionErrorBadge().catch(() => {});
+      chrome.storage.session.set({ __actionBadgeReady: true }).catch(() => {});
+    }
+  }).catch(() => updateActionErrorBadge().catch(() => {}));
+} else {
+  updateActionErrorBadge().catch(() => {});
+}

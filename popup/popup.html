@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>微博与云文档同步助手</title>
+  <script src="popup_boot.js"></script>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -13,6 +14,7 @@
       <div class="brand">
         <div class="logo-dot"></div>
         <h1>微博智能中台</h1>
+        <span class="version-tag" id="extVersionTag" title="当前插件版本">v1.0.46</span>
       </div>
       <div class="header-right" style="display:flex;align-items:center;gap:6px;">
         <button id="btnOpenInTab" class="btn-icon-link" title="在新标签页以独立大屏模式打开">
@@ -207,6 +209,22 @@
 
         <textarea id="taskParserInput" rows="7" class="ui-textarea" placeholder="粘贴整段群聊派单文案，或单条微博投票链接 (https://weibo.com/UID/MID)..."></textarea>
 
+        <div id="parserImagesDropzone" class="parser-images-box">
+          <input type="file" id="parserSharedFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display: none;">
+          <input type="file" id="parserTaskFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display: none;">
+          <div class="parser-images-toolbar">
+            <div class="parser-images-left">
+              <button type="button" id="btnParserPickImages" class="btn-xs btn-outline" title="选择本地配图（最多9张），自动附带到全部解析任务">🖼️ 上传配图</button>
+              <span id="parserImagesHint" class="parser-images-hint">支持多选、拖拽或 Ctrl+V 粘贴（最多 9 张，自动同步到全部任务）</span>
+            </div>
+            <div class="parser-images-actions">
+              <button type="button" id="btnParserApplySharedImages" class="btn-xs btn-outline" style="display: none;" title="将上方配图同步覆盖到全部解析任务">📌 同步到全部</button>
+              <button type="button" id="btnParserClearSharedImages" class="btn-xs btn-outline danger-text" style="display: none;" title="清空通用配图并从任务中移除">🗑️ 清空配图</button>
+            </div>
+          </div>
+          <div id="parserSharedThumbsList" class="hs-thumbs-list parser-shared-thumbs" style="display: none;"></div>
+        </div>
+
         <div class="parser-options-row" style="margin-top: 8px;">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
             <label class="checkbox-label highlight">
@@ -247,6 +265,7 @@
             <button id="btnCopyLedgerLinks" class="btn-xs btn-outline">📋 复制账号与链接</button>
             <button id="btnExportLedgerCsv" class="btn-xs btn-outline">📥 导出 CSV</button>
             <button id="btnClearPublishClaims" class="btn-xs btn-outline" title="仅清除15分钟并发防重锁（不影响12小时账本防重；如需同文案重发请在任务解析勾选【本次放行重发】）">🔓 清并发锁</button>
+            <button id="btnClearPendingLedger" class="btn-xs btn-outline danger-text" style="display: none;" title="一键强制清空全部待核对与待补写记录（正在发布中的除外）">🧹 清空待处理</button>
             <button id="btnClearLedger" class="btn-xs btn-outline danger-text">🗑️ 清空</button>
           </div>
         </div>
@@ -314,7 +333,7 @@
           <div class="switch-row">
             <div class="switch-label-group">
               <span class="switch-title">📌 发博成功后自动申请并置顶</span>
-              <span class="switch-desc">真实发博拿到链接后自动检测 #话题#、申请主持人并置顶</span>
+              <span class="switch-desc">仅当发博账号匹配下方「本账号昵称 / 监控 UID」时，自动检测 #话题#、申请主持人并置顶</span>
             </div>
             <label class="toggle-switch">
               <input type="checkbox" id="topicAutoPublishToggle">
@@ -850,6 +869,7 @@
           <button type="button" id="btnExportAllConfig" class="btn-sm btn-outline">⬇️ 导出配置 JSON</button>
           <button type="button" id="btnCopyAllConfig" class="btn-sm btn-outline">📋 复制配置</button>
           <button type="button" id="btnImportAllConfig" class="btn-sm btn-primary">⬆️ 导入配置 JSON</button>
+          <button type="button" id="btnExportDiagnosticBundle" class="btn-sm btn-outline" title="导出已自动脱敏 API Key 与密钥的诊断包 JSON，方便排查问题">🩺 导出脱敏诊断包</button>
           <input type="file" id="importAllConfigInput" accept="application/json,.json" style="display: none;">
         </div>
       </section>
@@ -900,7 +920,11 @@
           </div>
 
           <div class="modal-form-group" id="editModalImagesGroup" style="display: none;">
-            <label class="modal-form-label">已绑定的素材图片</label>
+            <div class="form-label-split">
+              <label class="modal-form-label" id="editModalImagesLabel">已绑定的素材图片</label>
+              <button type="button" id="btnEditModalAddImages" class="btn-xs btn-outline" style="display: none;">🖼️ +添加配图</button>
+            </div>
+            <input type="file" id="editModalImageFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display: none;">
             <div class="modal-images-row" id="editModalImagesList"></div>
           </div>
 
@@ -1040,7 +1064,11 @@
           <span class="log-status-peek" id="logStatusPeek">就绪</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <button id="btnCopyLog" class="btn-text" title="复制全部运行日志">📋 复制</button>
+          <div class="log-filter-group" id="logFilterGroup">
+            <button type="button" id="btnLogFilterAll" class="log-filter-btn active">全部</button>
+            <button type="button" id="btnLogFilterError" class="log-filter-btn" title="仅查看最近7天持久化错误日志">仅异常 (0)</button>
+          </div>
+          <button id="btnCopyLog" class="btn-text" title="复制当前视图日志">📋 复制</button>
           <button id="btnClearLog" class="btn-text">清空</button>
         </div>
       </div>
@@ -1055,6 +1083,6 @@
   </div>
 
   <div id="uiToastContainer" class="ui-toast-container" aria-live="polite"></div>
-  <script src="popup.js"></script>
+  <script src="popup.js" defer></script>
 </body>
 </html>

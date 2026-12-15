@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Weibo Doc Sync Assistant",
-  "version": "1.0.45",
+  "version": "1.0.46",
   "description": "Auto fetch pending posts and images from Tencent/DingTalk Docs runtime, publish to Weibo AI Platform, and write back post URLs with Schedule Management.",
   "icons": {
     "16": "icons/icon16.png",
@@ -22,7 +22,8 @@
     "declarativeNetRequest",
     "debugger",
     "clipboardRead",
-    "offscreen"
+    "offscreen",
+    "unlimitedStorage"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
@@ -32,25 +33,5 @@
   ],
   "background": {
     "service_worker": "background/service_worker.js"
-  },
-  "content_scripts": [
-    {
-      "matches": [
-        "*://docs.qq.com/*",
-        "*://alidocs.dingtalk.com/*"
-      ],
-      "js": ["content_scripts/doc_parser.js"],
-      "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "*://ai-publish-platform.weibo.com/*",
-        "*://weibo.com/*",
-        "*://www.weibo.com/*",
-        "*://m.weibo.cn/*"
-      ],
-      "js": ["content_scripts/weibo_poster.js"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }

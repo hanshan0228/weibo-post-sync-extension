@@ -125,6 +125,42 @@ test('发博后自动置顶开关关闭时不入队，开启时自动入队并�
   assert.equal(hOn.data.topicPinTasks.length, 1);
 });
 
+test('发博后自动置顶仅对匹配配置账号/UID 的内容入队，其他账号跳过', async () => {
+  const h = createTopicHarness({
+    topicPinConfig: {
+      autoPinOnPublish: true,
+      hostAccountName: '新浪热点',
+      monitorUid: '2318910945',
+    },
+  });
+  h.run(`processTopicPinQueue = async () => {};`);
+
+  // 非目标账号名（即便有话题词）应跳过
+  const rOther = await h.run(`maybeEnqueueAutoPinForPublishedPost({ postUrl: 'https://weibo.com/1642591402/Other1', content: '#其他账号话题# 正文', account: '新浪娱乐' })`);
+  assert.equal(rOther, null);
+  assert.equal((h.data.topicPinTasks || []).length, 0);
+
+  // 未传账号名但 UID 不匹配也应跳过
+  const rOtherUid = await h.run(`maybeEnqueueAutoPinForPublishedPost({ postUrl: 'https://weibo.com/1642591402/Other2', content: '#其他UID话题# 正文', account: '' })`);
+  assert.equal(rOtherUid, null);
+  assert.equal((h.data.topicPinTasks || []).length, 0);
+
+  // 未传账号名但 UID 匹配应放行入队
+  const rMatchUid = await h.run(`maybeEnqueueAutoPinForPublishedPost({ postUrl: 'https://weibo.com/2318910945/Hot1', content: '#热点UID话题# 正文', account: '' })`);
+  assert.equal(rMatchUid.mode, 'auto_publish');
+  assert.equal(rMatchUid.topics[0].hashtag, '热点UID话题');
+
+  // 账号名带 @ 前缀且匹配应放行入队
+  const rMatchAt = await h.run(`maybeEnqueueAutoPinForPublishedPost({ postUrl: 'https://weibo.com/2318910945/Hot2', content: '#热点昵称话题# 正文', account: '@新浪热点' })`);
+  assert.equal(rMatchAt.mode, 'auto_publish');
+  assert.equal(h.data.topicPinTasks.length, 2);
+
+  // 未传账号名且链接无 UID（无法确认归属）应安全跳过
+  const rUnknown = await h.run(`maybeEnqueueAutoPinForPublishedPost({ postUrl: 'https://m.weibo.cn/detail/5000000000000', content: '#未知归属话题# 正文', account: '' })`);
+  assert.equal(rUnknown, null);
+  assert.equal(h.data.topicPinTasks.length, 2);
+});
+
 test('手动申请主持人支持直接输入话题名，且等待审核时注册闹钟', async () => {
   const h = createTopicHarness({ topicPinConfig: { minWaitSec: 90, maxWaitSec: 600 } });
   h.run(`

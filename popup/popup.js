@@ -4,6 +4,13 @@
  */
 
 document.addEventListener("DOMContentLoaded", async () => {
+  // 动态同步 manifest 版本号到顶部标签
+  const extVersionTag = document.getElementById("extVersionTag");
+  const manifestVersion = chrome?.runtime?.getManifest?.()?.version;
+  if (extVersionTag && manifestVersion) {
+    extVersionTag.textContent = `v${manifestVersion}`;
+  }
+
   // ── 1. 独立大屏模式绑定 ──
   const btnOpenInTab = document.getElementById("btnOpenInTab");
   if (btnOpenInTab) {
@@ -34,11 +41,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   const navTabIndicator = document.getElementById("navTabIndicator");
   const tabOrder = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch", "settings"];
   let activeTabName = "parser";
+  const isBrowserPaint = typeof requestAnimationFrame === "function";
+  let logsRenderDirty = false;
+  let syncSlotsDirty = false;
+  let syncTasksDirty = false;
+  let scheduleDirty = false;
+  let parserDirty = false;
+  let preloadedScheduleData = null;
+  let topicPinLoaded = false;
+  let scannedCacheLoaded = false;
+  let parsedDraftLoaded = false;
+  let scheduleBadgeLoaded = false;
+  let scannedCacheLoadPromise = null;
+  let parsedDraftLoadPromise = null;
+  let scheduleBadgeLoadPromise = null;
 
-  const syncNavIndicator = (activeBtn, instant = false) => {
+  const syncNavIndicator = (activeBtn, instant = false, measuredRect = null) => {
     if (!navTabIndicator || !activeBtn) return;
-    const width = activeBtn.offsetWidth || 0;
-    const left = activeBtn.offsetLeft || 0;
+    const width = measuredRect ? measuredRect.width : (activeBtn.offsetWidth || 0);
+    const left = measuredRect ? measuredRect.left : (activeBtn.offsetLeft || 0);
     if (width <= 0) {
       activeBtn.classList.add("is-fallback-bg");
       return;
@@ -51,8 +72,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     navTabIndicator.style.transform = `translate3d(${left}px, 0, 0)`;
     navTabIndicator.style.opacity = "1";
     if (instant) {
-      navTabIndicator.offsetWidth;
-      navTabIndicator.style.transition = "";
+      if (isBrowserPaint) {
+        requestAnimationFrame(() => {
+          navTabIndicator.style.transition = "";
+        });
+      } else {
+        navTabIndicator.style.transition = "";
+      }
     }
   };
 
@@ -62,18 +88,47 @@ document.addEventListener("DOMContentLoaded", async () => {
       panel.style.setProperty("--panel-enter-x", dir > 0 ? "10px" : dir < 0 ? "-10px" : "0px");
     }
     panel.classList.remove("is-entering");
-    void panel.offsetWidth;
-    panel.classList.add("is-entering");
+    if (isBrowserPaint) {
+      requestAnimationFrame(() => {
+        if (panel.style.display !== "none") {
+          panel.classList.add("is-entering");
+        }
+      });
+    } else {
+      panel.classList.add("is-entering");
+    }
   };
 
+  let tabSwitchSeq = 0;
   const switchTab = (tabName, persist = true) => {
+    const seq = ++tabSwitchSeq;
     const prevIdx = tabOrder.indexOf(activeTabName);
     const nextIdx = tabOrder.indexOf(tabName);
     const dir = prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx ? (nextIdx > prevIdx ? 1 : -1) : 0;
     activeTabName = tabName;
+    document.documentElement?.removeAttribute?.("data-boot-tab");
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("wb_last_tab", tabName);
+      }
+    } catch (_) {}
     if (persist && chrome?.storage?.local?.set) {
       chrome.storage.local.set({ lastActivePopupTab: tabName }).catch(() => {});
     }
+
+    const tabMap = {
+      sync: [tabNavSync, panelSync],
+      schedule: [tabNavSchedule, panelSchedule],
+      parser: [tabNavParser, panelParser],
+      ledger: [tabNavLedger, panelLedger],
+      topicPin: [tabNavTopicPin, panelTopicPin],
+      hotsearch: [tabNavHotsearch, panelHotsearch],
+      settings: [tabNavSettings, panelSettings],
+    };
+    const [activeBtn, activePanel] = tabMap[tabName] || [null, null];
+
+    // 先在任何 DOM 写操作前读取按钮几何尺寸，避免强制同步回流（Layout Thrashing）
+    const measuredRect = activeBtn ? { width: activeBtn.offsetWidth || 0, left: activeBtn.offsetLeft || 0 } : null;
 
     [tabNavSync, tabNavSchedule, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavSettings].forEach((btn) => {
       btn?.classList.remove("active", "is-fallback-bg");
@@ -85,55 +140,66 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     });
 
-    let activeBtn = null;
-    let activePanel = null;
-
-    if (tabName === "sync") {
-      activeBtn = tabNavSync;
-      activePanel = panelSync;
-    } else if (tabName === "schedule") {
-      activeBtn = tabNavSchedule;
-      activePanel = panelSchedule;
-      refreshScheduleQueue();
-    } else if (tabName === "parser") {
-      activeBtn = tabNavParser;
-      activePanel = panelParser;
-    } else if (tabName === "ledger") {
-      activeBtn = tabNavLedger;
-      activePanel = panelLedger;
-      renderLedgerList();
-    } else if (tabName === "topicPin") {
-      activeBtn = tabNavTopicPin;
-      activePanel = panelTopicPin;
-      refreshTopicPinState();
-    } else if (tabName === "hotsearch") {
-      activeBtn = tabNavHotsearch;
-      activePanel = panelHotsearch;
-      refreshHotsearchState();
-    } else if (tabName === "settings") {
-      activeBtn = tabNavSettings;
-      activePanel = panelSettings;
-      renderSupportedAccountsList();
-      renderAliasList();
-      updateSchedulePauseUI();
-    }
-
     if (activeBtn) {
       activeBtn.classList.add("active");
-      syncNavIndicator(activeBtn);
+      syncNavIndicator(activeBtn, !persist, measuredRect);
     }
     if (activePanel) {
       activePanel.style.display = "block";
-      animatePanelEnter(activePanel, dir);
+      if (persist) animatePanelEnter(activePanel, dir);
+    }
+
+    const hydrateActiveTab = () => {
+      if (seq !== tabSwitchSeq) return;
+      if (tabName === "sync") {
+        if (syncSlotsDirty) {
+          syncSlotsDirty = false;
+          renderDocSlots();
+        }
+        if (!scannedCacheLoaded) {
+          ensureScannedCacheLoaded();
+        } else if (syncTasksDirty) {
+          syncTasksDirty = false;
+          renderTaskList(scannedTasks);
+        }
+        if (!scheduleBadgeLoaded) {
+          ensureScheduleBadgeLoaded();
+        }
+      } else if (tabName === "schedule") {
+        const pre = scheduleDirty ? preloadedScheduleData : null;
+        scheduleDirty = false;
+        preloadedScheduleData = null;
+        scheduleBadgeLoaded = true;
+        refreshScheduleQueue(pre);
+      } else if (tabName === "parser") {
+        if (!parsedDraftLoaded) {
+          ensureParsedDraftLoaded();
+        } else if (parserDirty) {
+          parserDirty = false;
+          renderParserSharedImages();
+          renderParsedTasksPreview();
+        }
+      } else if (tabName === "ledger") {
+        renderLedgerList();
+      } else if (tabName === "topicPin") {
+        topicPinLoaded = true;
+        refreshTopicPinState();
+      } else if (tabName === "hotsearch") {
+        refreshHotsearchState();
+      } else if (tabName === "settings") {
+        renderSupportedAccountsList();
+        renderAliasList();
+        updateSchedulePauseUI(initialSchedulePausedFlag);
+      }
+    };
+
+    if (isBrowserPaint && persist) {
+      requestAnimationFrame(hydrateActiveTab);
+    } else {
+      hydrateActiveTab();
     }
   };
 
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(() => {
-      const initialActive = document.querySelector(".nav-tab.active");
-      if (initialActive) syncNavIndicator(initialActive, true);
-    });
-  }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("resize", () => {
       const currentActive = document.querySelector(".nav-tab.active");
@@ -156,11 +222,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   const logStatusPeek = document.getElementById("logStatusPeek");
   const btnCopyLog = document.getElementById("btnCopyLog");
   const btnClearLog = document.getElementById("btnClearLog");
+  const btnLogFilterAll = document.getElementById("btnLogFilterAll");
+  const btnLogFilterError = document.getElementById("btnLogFilterError");
+
+  let currentLogFilter = "all";
+  let allRunLogs = [];
+  let persistedErrorLogs = [];
 
   logHeaderToggle.addEventListener("click", (e) => {
-    if (e.target.id === "btnClearLog" || e.target.id === "btnCopyLog") return;
+    if (["btnClearLog", "btnCopyLog", "btnLogFilterAll", "btnLogFilterError"].includes(e.target?.id)) return;
     logWindow.classList.toggle("collapsed");
     logArrow.classList.toggle("collapsed");
+    if (!logWindow.classList.contains("collapsed") && logsRenderDirty) {
+      renderLogsByFilter();
+    }
   });
 
   // ── 4. 核心控件绑定 ──
@@ -380,10 +455,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnCopyLedgerLinks = document.getElementById("btnCopyLedgerLinks");
   const btnExportLedgerCsv = document.getElementById("btnExportLedgerCsv");
   const btnClearLedger = document.getElementById("btnClearLedger");
+  const btnClearPendingLedger = document.getElementById("btnClearPendingLedger");
   const btnClearPublishClaims = document.getElementById("btnClearPublishClaims");
 
   // 任务解析控件
   const taskParserInput = document.getElementById("taskParserInput");
+  const parserImagesDropzone = document.getElementById("parserImagesDropzone");
+  const parserSharedFileInput = document.getElementById("parserSharedFileInput");
+  const parserTaskFileInput = document.getElementById("parserTaskFileInput");
+  const btnParserPickImages = document.getElementById("btnParserPickImages");
+  const parserImagesHint = document.getElementById("parserImagesHint");
+  const btnParserApplySharedImages = document.getElementById("btnParserApplySharedImages");
+  const btnParserClearSharedImages = document.getElementById("btnParserClearSharedImages");
+  const parserSharedThumbsList = document.getElementById("parserSharedThumbsList");
   const btnToggleParserInput = document.getElementById("btnToggleParserInput");
   const taskParserStripKeywords = document.getElementById("taskParserStripKeywords");
   const taskParserPollToggle = document.getElementById("taskParserPollQuickToggle") || document.getElementById("taskParserPollToggle");
@@ -423,6 +507,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const editModalContent = document.getElementById("editModalContent");
   const editModalCharCount = document.getElementById("editModalCharCount");
   const editModalImagesGroup = document.getElementById("editModalImagesGroup");
+  const editModalImagesLabel = document.getElementById("editModalImagesLabel");
+  const btnEditModalAddImages = document.getElementById("btnEditModalAddImages");
+  const editModalImageFileInput = document.getElementById("editModalImageFileInput");
   const editModalImagesList = document.getElementById("editModalImagesList");
   const editModalPollTitle = document.getElementById("editModalPollTitle");
   const editModalPollOpt1 = document.getElementById("editModalPollOpt1");
@@ -452,8 +539,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   let selectedSchedIds = new Set();
   let pendingEnqueueSource = "sync";
   let pipelineRunning = false;
+  const LOCAL_IMG_URI_PREFIX = "localimg://";
+  const LOCAL_IMG_STORAGE_PREFIX = "localImgAsset:";
+  const LOCAL_IMG_INDEX_KEY = "__localImgAssetIndex__";
+  const MAX_WEIBO_IMAGES = 9;
   let parsedTaskGroups = [];
+  let parserSharedImages = [];
   const previewImageCache = new Map();
+  const localImageMetaCache = new Map();
+  let localImageStorageQueue = Promise.resolve();
+  let parserImageGen = 0;
+  let pendingParserTaskImageIdx = -1;
+  let editModalImages = [];
+  let editModalImagesEditable = false;
   let previewState = { urls: [], index: 0, docUrl: "" };
 
   function updatePipelineControls(isRunning) {
@@ -489,7 +587,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     { id: "slot_2", name: "文档 2 (副表)", url: "", linkCol: "H" },
   ];
 
+  let cachedDocLinkColsMap = {};
   function renderScanWriteColBanner(docLinkCols) {
+    cachedDocLinkColsMap = (docLinkCols && typeof docLinkCols === "object") ? docLinkCols : {};
     if (!scanWriteColBanner) return;
     const entries = Object.values(docLinkCols || {}).filter((item) => item && item.col);
     if (!entries.length) {
@@ -510,10 +610,161 @@ document.addEventListener("DOMContentLoaded", async () => {
     scanWriteColBanner.style.display = "flex";
   }
 
-  chrome.storage.local.get(["docPresets", "docUrl", "linkCol", "dryRun", "silentMode", "allowDuplicateBypass", "cachedScannedTasks", "cachedScannedAt", "cachedDocLinkCols", "scheduledTasks", "cachedPlatformAccounts", "customAccounts", "disabledAccounts", "docSlotsCollapsed"], (stored) => {
-    if (Array.isArray(stored.scheduledTasks)) {
-      cachedScheduledTasks = stored.scheduledTasks;
+  const applyScheduleBadgeAndSweep = (schedArr, schedPausedFlag) => {
+    cachedScheduledTasks = Array.isArray(schedArr) ? schedArr : [];
+    scheduleBadgeLoaded = true;
+    if (!isBrowserPaint || activeTabName === "schedule") {
+      scheduleDirty = false;
+      refreshScheduleQueue({ scheduledTasks: cachedScheduledTasks, schedulePaused: schedPausedFlag });
+      return;
     }
+    scheduleDirty = true;
+    preloadedScheduleData = { scheduledTasks: cachedScheduledTasks, schedulePaused: schedPausedFlag };
+    const pendingCnt = cachedScheduledTasks.filter((t) => t.status === "pending" || t.status === "firing").length;
+    if (schedBadge) {
+      if (pendingCnt > 0) {
+        schedBadge.style.display = "inline-block";
+        schedBadge.textContent = pendingCnt;
+      } else {
+        schedBadge.style.display = "none";
+      }
+    }
+    if (activeTabName === "sync" && scannedTasks.length > 0) {
+      renderTaskList(scannedTasks);
+    }
+    if (!schedPausedFlag && cachedScheduledTasks.some((t) => t.status === "firing" || (t.status === "pending" && Number(t.fireAtTimestamp || 0) <= Date.now() + 2000))) {
+      try {
+        chrome.runtime.sendMessage({ action: "SWEEP_DUE_SCHEDULES" }, () => {
+          if (chrome.runtime.lastError) {}
+        });
+      } catch (_) {}
+    }
+  };
+
+  const applyScannedCacheData = (stored, forceRender = false) => {
+    scannedCacheLoaded = true;
+    if (scannedTasks.length > 0) return;
+    if (!Array.isArray(stored.cachedScannedTasks) || stored.cachedScannedTasks.length === 0) return;
+    const cacheAgeMs = stored.cachedScannedAt ? Date.now() - Number(stored.cachedScannedAt) : 0;
+    if (stored.cachedScannedAt && cacheAgeMs >= 24 * 60 * 60 * 1000) {
+      chrome.storage.local.set({ cachedScannedTasks: [], cachedScannedAt: 0 });
+      return;
+    }
+    scannedTasks = stored.cachedScannedTasks.map(enrichScannedTaskPoll);
+    renderScanWriteColBanner(stored.cachedDocLinkCols || {});
+    if (forceRender || !isBrowserPaint || activeTabName === "sync") {
+      syncTasksDirty = false;
+      renderTaskList(scannedTasks);
+    } else {
+      syncTasksDirty = true;
+    }
+    if (taskCountBadge && stored.cachedScannedAt) {
+      const cacheTime = new Date(stored.cachedScannedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+      taskCountBadge.textContent = `共 ${scannedTasks.length} 条 (缓存 ${cacheTime})`;
+      taskCountBadge.title = "来自上次扫描缓存，若云文档已更新请点击【重新扫描全部文档】";
+    }
+  };
+
+  const applyParsedDraftData = (stored, forceRender = false) => {
+    parsedDraftLoaded = true;
+    const parsedDraftAgeMs = stored.cachedParsedAt ? Date.now() - Number(stored.cachedParsedAt) : 0;
+    const isParsedDraftExpired = Boolean(stored.cachedParsedAt && parsedDraftAgeMs >= 7 * 24 * 60 * 60 * 1000);
+    if (isParsedDraftExpired) {
+      clearParsedTasksDraftStorage();
+      return;
+    }
+    if (taskParserInput && typeof stored.cachedParsedInput === "string" && stored.cachedParsedInput && !taskParserInput.value) {
+      taskParserInput.value = stored.cachedParsedInput;
+    }
+    if (Array.isArray(stored.cachedParsedSharedImages) && stored.cachedParsedSharedImages.length > 0 && parserSharedImages.length === 0) {
+      parserSharedImages = sanitizeParsedSharedImagesForStorage(stored.cachedParsedSharedImages);
+      hydrateLocalImagePreviews(parserSharedImages.map((it) => it.url)).then(() => {
+        patchHydratedImagesInContainer(parserSharedThumbsList);
+      }).catch(() => {});
+      if (forceRender || !isBrowserPaint || activeTabName === "parser") {
+        renderParserSharedImages();
+      } else {
+        parserDirty = true;
+      }
+    }
+    if (Array.isArray(stored.cachedParsedTasks) && stored.cachedParsedTasks.length > 0 && parsedTaskGroups.length === 0) {
+      parsedTaskGroups = sanitizeParsedTasksForStorage(stored.cachedParsedTasks);
+      const taskImgUrls = parsedTaskGroups.flatMap((t) => (Array.isArray(t.imgUrls) ? t.imgUrls : []));
+      if (taskImgUrls.some((u) => isLocalImgUrl(u))) {
+        hydrateLocalImagePreviews(taskImgUrls).then(() => {
+          patchHydratedImagesInContainer(parsedTasksPreviewContainer);
+        }).catch(() => {});
+      }
+      if (forceRender || !isBrowserPaint || activeTabName === "parser") {
+        parserDirty = false;
+        renderParsedTasksPreview();
+      } else {
+        parserDirty = true;
+        if (parserCountBadge) {
+          parserCountBadge.textContent = `已解析 ${parsedTaskGroups.length} 条任务`;
+        }
+        if (btnParserToSchedule) btnParserToSchedule.disabled = pipelineRunning || parsedTaskGroups.length === 0;
+        if (btnParserRunNow) btnParserRunNow.disabled = pipelineRunning || parsedTaskGroups.length === 0;
+      }
+      if (parserCountBadge && stored.cachedParsedAt) {
+        const draftTime = new Date(stored.cachedParsedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+        parserCountBadge.title = `已自动保留上次未发布的解析内容 (${draftTime})`;
+      }
+    }
+  };
+
+  function ensureScannedCacheLoaded() {
+    if (scannedCacheLoaded) return Promise.resolve();
+    if (!scannedCacheLoadPromise) {
+      scannedCacheLoadPromise = chrome.storage.local
+        .get(["cachedScannedTasks", "cachedScannedAt", "cachedDocLinkCols"])
+        .then((res) => applyScannedCacheData(res || {}, true))
+        .catch(() => { scannedCacheLoaded = true; });
+    }
+    return scannedCacheLoadPromise;
+  }
+
+  function ensureParsedDraftLoaded() {
+    if (parsedDraftLoaded) return Promise.resolve();
+    if (!parsedDraftLoadPromise) {
+      parsedDraftLoadPromise = chrome.storage.local
+        .get(["cachedParsedTasks", "cachedParsedSharedImages", "cachedParsedInput", "cachedParsedAt"])
+        .then((res) => applyParsedDraftData(res || {}, true))
+        .catch(() => { parsedDraftLoaded = true; });
+    }
+    return parsedDraftLoadPromise;
+  }
+
+  let initialSchedulePausedFlag = false;
+  function ensureScheduleBadgeLoaded() {
+    if (scheduleBadgeLoaded) return Promise.resolve();
+    if (!scheduleBadgeLoadPromise) {
+      scheduleBadgeLoadPromise = chrome.storage.local
+        .get(["scheduledTasks", "schedulePaused"])
+        .then((res) => {
+          if (scheduleBadgeLoaded) return;
+          const arr = Array.isArray(res?.scheduledTasks) ? res.scheduledTasks : [];
+          const paused = typeof res?.schedulePaused === "boolean" ? res.schedulePaused : initialSchedulePausedFlag;
+          applyScheduleBadgeAndSweep(arr, paused);
+        })
+        .catch(() => { scheduleBadgeLoaded = true; });
+    }
+    return scheduleBadgeLoadPromise;
+  }
+
+  const LIGHT_INIT_KEYS = [
+    "docPresets", "docUrl", "linkCol", "dryRun", "silentMode", "allowDuplicateBypass",
+    "schedulePaused", "stripKeywords", "lastActivePopupTab",
+    "cachedPlatformAccounts", "customAccounts", "disabledAccounts", "docSlotsCollapsed",
+  ];
+  const FULL_INIT_KEYS = [
+    ...LIGHT_INIT_KEYS,
+    "cachedScannedTasks", "cachedScannedAt", "cachedDocLinkCols",
+    "scheduledTasks",
+    "cachedParsedTasks", "cachedParsedSharedImages", "cachedParsedInput", "cachedParsedAt",
+  ];
+
+  chrome.storage.local.get(isBrowserPaint ? LIGHT_INIT_KEYS : FULL_INIT_KEYS, (stored) => {
     if (Array.isArray(stored.cachedPlatformAccounts)) {
       cachedPlatformAccounts = stored.cachedPlatformAccounts.filter((n) => isValidCachedPlatformAccount(n));
     }
@@ -523,7 +774,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (Array.isArray(stored.disabledAccounts)) {
       disabledAccounts = Array.from(new Set(stored.disabledAccounts.map((n) => String(n || "").trim()).filter(Boolean)));
     }
-    renderSupportedAccountsList();
+
+    const savedTab = stored.lastActivePopupTab;
+    const initialTab = (savedTab && tabOrder.includes(savedTab)) ? savedTab : activeTabName;
+    if (!isBrowserPaint || initialTab === "settings") {
+      renderSupportedAccountsList();
+    }
     if (Array.isArray(stored.docPresets) && stored.docPresets.length > 0) {
       docSlots = stored.docPresets.map((s) => ({
         ...s,
@@ -547,7 +803,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       allowDuplicateBypassToggle.checked = stored.allowDuplicateBypass === true;
     }
 
-    renderDocSlots();
+    if (!isBrowserPaint || initialTab === "sync") {
+      syncSlotsDirty = false;
+      renderDocSlots();
+    } else {
+      syncSlotsDirty = true;
+      if (docSlotsCount) docSlotsCount.textContent = `${docSlots.length} 个卡槽`;
+    }
     if (docSlotsContainer && btnToggleDocSlots) {
       const applyDocSlotsCollapsed = (collapsed) => {
         docSlotsContainer.style.display = collapsed ? "none" : "flex";
@@ -560,62 +822,91 @@ document.addEventListener("DOMContentLoaded", async () => {
         chrome.storage.local.set({ docSlotsCollapsed: nextCollapsed });
       });
     }
+    initialSchedulePausedFlag = !!stored.schedulePaused;
     updateDryRunUI(dryRunToggle.checked);
-    updateSchedulePauseUI();
+    updateSchedulePauseUI(initialSchedulePausedFlag);
 
-    if (taskParserStripKeywords) {
-      chrome.storage.local.get(["stripKeywords"], (res) => {
-        if (res && res.stripKeywords) {
-          taskParserStripKeywords.value = res.stripKeywords;
-        }
-      });
+    if (taskParserStripKeywords && stored.stripKeywords) {
+      taskParserStripKeywords.value = stored.stripKeywords;
     }
 
-    if (Array.isArray(stored.cachedScannedTasks) && stored.cachedScannedTasks.length > 0) {
-      const cacheAgeMs = stored.cachedScannedAt ? Date.now() - Number(stored.cachedScannedAt) : 0;
-      if (stored.cachedScannedAt && cacheAgeMs >= 24 * 60 * 60 * 1000) {
-        chrome.storage.local.set({ cachedScannedTasks: [], cachedScannedAt: 0 });
-      } else {
-        scannedTasks = stored.cachedScannedTasks.map(enrichScannedTaskPoll);
-        renderScanWriteColBanner(stored.cachedDocLinkCols || {});
-        renderTaskList(scannedTasks);
-        if (taskCountBadge && stored.cachedScannedAt) {
-          const cacheTime = new Date(stored.cachedScannedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
-          taskCountBadge.textContent = `共 ${scannedTasks.length} 条 (缓存 ${cacheTime})`;
-          taskCountBadge.title = "来自上次扫描缓存，若云文档已更新请点击【重新扫描全部文档】";
+    if (isBrowserPaint) {
+      document.documentElement?.removeAttribute?.("data-boot-tab");
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("wb_last_tab", initialTab);
         }
+      } catch (_) {}
+      if (tabSwitchSeq === 0 && initialTab !== activeTabName) {
+        switchTab(initialTab, false);
+      } else {
+        const currentActive = document.querySelector(".nav-tab.active");
+        if (currentActive) syncNavIndicator(currentActive, true);
+        if (initialTab === "parser") ensureParsedDraftLoaded();
+        else if (initialTab === "sync") {
+          ensureScannedCacheLoaded();
+          ensureScheduleBadgeLoaded();
+        }
+      }
+      if (!scheduleBadgeLoaded) {
+        setTimeout(() => {
+          if (!scheduleBadgeLoaded) ensureScheduleBadgeLoaded();
+        }, 120);
+      }
+    } else {
+      document.documentElement?.removeAttribute?.("data-boot-tab");
+      applyScheduleBadgeAndSweep(Array.isArray(stored.scheduledTasks) ? stored.scheduledTasks : [], initialSchedulePausedFlag);
+      applyScannedCacheData(stored, initialTab === "sync");
+      applyParsedDraftData(stored, initialTab === "parser");
+      if (tabSwitchSeq === 0 && initialTab !== activeTabName) {
+        switchTab(initialTab, false);
       }
     }
   });
 
-  // 恢复正在执行的任务进度与日志
-  try {
-    chrome.runtime.sendMessage({ action: "GET_PIPELINE_STATUS" }, (resp) => {
-      if (chrome.runtime.lastError) return;
-      if (resp && resp.ok && resp.state) {
-        const { isRunning, stage, percentage, logs } = resp.state;
-        if (logs && logs.length > 0) {
-          logWindow.innerHTML = "";
-          logs.forEach((item) => renderLogItem(item.detail, item.level, item.time));
+  // 恢复正在执行的任务进度与日志（浏览器模式下放到首帧稳定后再唤醒后台拉取，避免首次开窗卡顿）
+  const restorePipelineStatus = () => {
+    try {
+      chrome.runtime.sendMessage({ action: "GET_PIPELINE_STATUS" }, (resp) => {
+        if (chrome.runtime.lastError) return;
+        if (resp && resp.ok && resp.state) {
+          const { isRunning, stage, percentage, logs } = resp.state;
+          const serverErrorLogs = Array.isArray(resp.errorLogs) ? resp.errorLogs : null;
+          if (serverErrorLogs) {
+            persistedErrorLogs = serverErrorLogs.slice(-500);
+          }
+          if (logs && logs.length > 0) {
+            allRunLogs = logs.slice(-400);
+            if (!serverErrorLogs) {
+              persistedErrorLogs = allRunLogs.filter((item) => item && item.level === "error").slice(-500);
+            }
+            updateErrorLogBadge();
+            renderLogsByFilter();
+          } else {
+            updateErrorLogBadge();
+          }
+          updatePipelineControls(!!isRunning);
+          const recentJobs = Array.isArray(resp.activeJobs) ? resp.activeJobs : [];
+          const hasRecentActivity = isRunning ||
+            recentJobs.some((j) => j.isRunning || j.status === "error" || (j.updatedAt && Date.now() - j.updatedAt < 5000));
+          if (hasRecentActivity) {
+            syncProgressUI(stage, percentage, !!isRunning, recentJobs);
+          }
         }
-        updatePipelineControls(!!isRunning);
-        const recentJobs = Array.isArray(resp.activeJobs) ? resp.activeJobs : [];
-        const hasRecentActivity = isRunning ||
-          recentJobs.some((j) => j.isRunning || j.status === "error" || (j.updatedAt && Date.now() - j.updatedAt < 5000));
-        if (hasRecentActivity) {
-          syncProgressUI(stage, percentage, !!isRunning, recentJobs);
-        }
-      }
-    });
-  } catch (_) {}
-
-  refreshScheduleQueue();
+      });
+    } catch (_) {}
+  };
+  if (isBrowserPaint) {
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(restorePipelineStatus, 60)));
+  } else {
+    restorePipelineStatus();
+  }
 
   function saveSlotsConfig() {
     chrome.storage.local.set({
       docPresets: docSlots,
       docUrl: docSlots[0] ? docSlots[0].url : "",
-      linkCol: docSlots[0] ? docSlots[0].linkCol : "E",
+      linkCol: docSlots[0] ? docSlots[0].linkCol : "H",
       dryRun: dryRunToggle.checked,
       silentMode: silentModeToggle ? silentModeToggle.checked : true,
     });
@@ -699,7 +990,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         });
         if (changed) {
-          chrome.storage.local.set({ cachedScannedTasks: scannedTasks });
+          persistScannedTasksCache();
           renderTaskList(scannedTasks);
         }
       };
@@ -846,6 +1137,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       saveSlotsConfig();
       try {
         await chrome.runtime.sendMessage({ action: "SET_DRY_RUN_MODE", dryRun: false });
+        await refreshScheduleQueue();
       } catch (_) {}
     });
   }
@@ -937,26 +1229,8 @@ document.addEventListener("DOMContentLoaded", async () => {
           saveSlotsConfig();
           renderDocSlots();
         }
-        const compactCached = scannedTasks.slice(0, 300).map((t) => ({
-          docId: t.docId,
-          docIndex: t.docIndex,
-          docName: t.docName,
-          docUrl: t.docUrl,
-          targetSheetId: t.targetSheetId,
-          writeSnapshot: t.writeSnapshot,
-          row: t.row,
-          targetCell: t.targetCell,
-          account: t.account,
-          content: t.content,
-          time: t.time,
-          imgUrls: Array.isArray(t.imgUrls) ? t.imgUrls.slice(0, 9) : [],
-          poll: t.poll || null,
-          repostUrl: t.repostUrl,
-          commentOriginal: t.commentOriginal,
-        }));
+        persistScannedTasksCache();
         chrome.storage.local.set({
-          cachedScannedTasks: compactCached,
-          cachedScannedAt: compactCached.length > 0 ? Date.now() : 0,
           cachedDocLinkCols: resp.docLinkCols || {},
         }).catch(() => {});
         renderScanWriteColBanner(resp.docLinkCols || {});
@@ -979,6 +1253,71 @@ document.addEventListener("DOMContentLoaded", async () => {
     return `task-card-${encodeURIComponent(JSON.stringify(identity))}`;
   }
 
+  function isLocalImgUrl(rawUrl) {
+    return String(rawUrl || "").trim().startsWith(LOCAL_IMG_URI_PREFIX);
+  }
+
+  function extractLocalImgId(rawUrl) {
+    const key = String(rawUrl || "").trim();
+    if (!key.startsWith(LOCAL_IMG_URI_PREFIX)) return "";
+    const id = key.slice(LOCAL_IMG_URI_PREFIX.length);
+    return /^[A-Za-z0-9_-]{4,80}$/.test(id) ? id : "";
+  }
+
+  function sanitizeImgUrlsList(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of list) {
+      const u = String(raw || "").trim();
+      if (!u || seen.has(u)) continue;
+      seen.add(u);
+      out.push(u);
+      if (out.length >= MAX_WEIBO_IMAGES) break;
+    }
+    return out;
+  }
+
+  async function hydrateLocalImagePreviews(urls) {
+    const keysToLoad = [];
+    const keyToUrl = new Map();
+    for (const raw of (Array.isArray(urls) ? urls : [])) {
+      const url = String(raw || "").trim();
+      const id = extractLocalImgId(url);
+      if (!id || previewImageCache.has(url)) continue;
+      const storageKey = LOCAL_IMG_STORAGE_PREFIX + id;
+      if (!keyToUrl.has(storageKey)) {
+        keyToUrl.set(storageKey, url);
+        keysToLoad.push(storageKey);
+      }
+    }
+    if (!keysToLoad.length) return;
+    try {
+      const res = await chrome.storage.local.get(keysToLoad);
+      for (const [storageKey, url] of keyToUrl.entries()) {
+        const asset = res?.[storageKey];
+        if (asset && typeof asset.dataUrl === "string" && /^data:image\//i.test(asset.dataUrl)) {
+          previewImageCache.set(url, asset.dataUrl);
+          localImageMetaCache.set(url, {
+            filename: String(asset.filename || "").trim(),
+            mime: String(asset.mime || "").trim(),
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  function patchHydratedImagesInContainer(container) {
+    if (!container) return;
+    container.querySelectorAll(".task-thumb-img, .modal-thumb-img").forEach((img) => {
+      const rawUrl = img.dataset?.rawUrl || "";
+      if (isLocalImgUrl(rawUrl) && previewImageCache.has(rawUrl)) {
+        img.src = previewImageCache.get(rawUrl);
+        img.style.display = "";
+      }
+    });
+  }
+
   function getPreviewImageSrc(rawUrl) {
     const key = String(rawUrl || "").trim();
     return previewImageCache.get(key) || key;
@@ -988,6 +1327,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const key = String(rawUrl || "").trim();
     if (!key) return "";
     if (previewImageCache.has(key)) return previewImageCache.get(key);
+    if (isLocalImgUrl(key)) {
+      await hydrateLocalImagePreviews([key]);
+      if (previewImageCache.has(key)) return previewImageCache.get(key);
+    }
     try {
       const resp = await chrome.runtime.sendMessage({
         action: "FETCH_PREVIEW_IMAGE",
@@ -1011,14 +1354,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     const resolvedSrc = getPreviewImageSrc(rawUrl);
 
     if (imagePreviewCounter) imagePreviewCounter.textContent = `${idx + 1} / ${total}`;
-    if (imagePreviewCaption) imagePreviewCaption.textContent = rawUrl;
+    if (imagePreviewCaption) {
+      if (isLocalImgUrl(rawUrl)) {
+        const meta = localImageMetaCache.get(rawUrl);
+        imagePreviewCaption.textContent = `本地上传图片${meta?.filename ? ` · ${meta.filename}` : ` · 图 ${idx + 1}`}`;
+      } else if (/^data:image\//i.test(rawUrl)) {
+        imagePreviewCaption.textContent = `本地图片 · 图 ${idx + 1}`;
+      } else {
+        imagePreviewCaption.textContent = rawUrl;
+      }
+    }
     if (btnImagePreviewPrev) btnImagePreviewPrev.style.display = total > 1 ? "flex" : "none";
     if (btnImagePreviewNext) btnImagePreviewNext.style.display = total > 1 ? "flex" : "none";
 
     if (imagePreviewImg) {
       imagePreviewImg.dataset.rawUrl = rawUrl;
       imagePreviewImg.dataset.fallbackTried = "0";
-      const needsProxyFetch = rawUrl.includes("alidocs.dingtalk.com") && !previewImageCache.has(rawUrl);
+      const needsProxyFetch = (rawUrl.includes("alidocs.dingtalk.com") || isLocalImgUrl(rawUrl)) && !previewImageCache.has(rawUrl);
       if (needsProxyFetch) {
         imagePreviewImg.src = "";
         imagePreviewImg.dataset.fallbackTried = "1";
@@ -1078,8 +1430,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.addEventListener?.("keydown", (e) => {
     if (!imagePreviewModal || imagePreviewModal.style.display === "none") return;
-    if (e.key === "Escape") closeImagePreview();
-    else if (e.key === "ArrowLeft" && previewState.urls.length > 1) {
+    if (e.key === "ArrowLeft" && previewState.urls.length > 1) {
       previewState.index -= 1;
       renderImagePreviewFrame();
     } else if (e.key === "ArrowRight" && previewState.urls.length > 1) {
@@ -1088,8 +1439,62 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  const THUMB_FETCH_MAX_CONCURRENCY = 4;
+  let thumbFetchActive = 0;
+  const thumbFetchQueue = [];
+  function enqueueThumbFallbackFetch(img, rawUrl, docUrl) {
+    if (!img || !rawUrl || img.dataset?.fallbackEnqueued === "1") return Promise.resolve();
+    if (img.dataset) {
+      img.dataset.fallbackEnqueued = "1";
+      img.dataset.fallbackTried = "1";
+    }
+    return new Promise((resolve) => {
+      thumbFetchQueue.push({ img, rawUrl, docUrl, resolve });
+      const pump = () => {
+        while (thumbFetchActive < THUMB_FETCH_MAX_CONCURRENCY && thumbFetchQueue.length > 0) {
+          const job = thumbFetchQueue.shift();
+          thumbFetchActive += 1;
+          Promise.resolve(resolvePreviewImageFallback(job.rawUrl, job.docUrl))
+            .then((dataUrl) => {
+              if (dataUrl) {
+                job.img.src = dataUrl;
+                job.img.style.display = "";
+              } else {
+                job.img.style.display = "none";
+              }
+            })
+            .catch(() => {
+              job.img.style.display = "none";
+            })
+            .finally(() => {
+              thumbFetchActive = Math.max(0, thumbFetchActive - 1);
+              job.resolve();
+              pump();
+            });
+        }
+      };
+      pump();
+    });
+  }
+
   function bindThumbImages(container, urlsList, getDocUrl) {
     if (!container) return;
+    const useObserver = typeof IntersectionObserver === "function";
+    let observer = null;
+    if (useObserver) {
+      observer = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const img = entry.target;
+          observer.unobserve(img);
+          const rawUrl = img.dataset?.rawUrl || "";
+          if (!rawUrl) return;
+          const taskIdx = parseInt(img.dataset?.taskIndex ?? "0", 10);
+          const docUrl = typeof getDocUrl === "function" ? getDocUrl(taskIdx) : getDocUrl;
+          enqueueThumbFallbackFetch(img, rawUrl, docUrl);
+        });
+      }, { root: container, rootMargin: "120px" });
+    }
     container.querySelectorAll(".task-thumb-img, .modal-thumb-img").forEach((img) => {
       img.addEventListener("click", (e) => {
         e.stopPropagation?.();
@@ -1102,30 +1507,20 @@ document.addEventListener("DOMContentLoaded", async () => {
       img.addEventListener("error", async () => {
         const rawUrl = img.dataset?.rawUrl || "";
         if (!rawUrl || img.dataset?.fallbackTried === "1") return;
-        if (img.dataset) img.dataset.fallbackTried = "1";
         const taskIdx = parseInt(img.dataset?.taskIndex ?? "0", 10);
         const docUrl = typeof getDocUrl === "function" ? getDocUrl(taskIdx) : getDocUrl;
-        const dataUrl = await resolvePreviewImageFallback(rawUrl, docUrl);
-        if (dataUrl) {
-          img.src = dataUrl;
-        } else {
-          img.style.display = "none";
-        }
+        await enqueueThumbFallbackFetch(img, rawUrl, docUrl);
       });
       if (img.dataset?.needsFetch === "1") {
         const rawUrl = img.dataset?.rawUrl || "";
         if (rawUrl) {
-          img.dataset.fallbackTried = "1";
-          const taskIdx = parseInt(img.dataset?.taskIndex ?? "0", 10);
-          const docUrl = typeof getDocUrl === "function" ? getDocUrl(taskIdx) : getDocUrl;
-          resolvePreviewImageFallback(rawUrl, docUrl).then((dataUrl) => {
-            if (dataUrl) {
-              img.src = dataUrl;
-              img.style.display = "";
-            } else {
-              img.style.display = "none";
-            }
-          });
+          if (observer && !isLocalImgUrl(rawUrl)) {
+            observer.observe(img);
+          } else {
+            const taskIdx = parseInt(img.dataset?.taskIndex ?? "0", 10);
+            const docUrl = typeof getDocUrl === "function" ? getDocUrl(taskIdx) : getDocUrl;
+            enqueueThumbFallbackFetch(img, rawUrl, docUrl);
+          }
         }
       }
     });
@@ -1138,18 +1533,23 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function persistScannedTasksCache() {
     const compactCached = scannedTasks.slice(0, 300).map((t) => ({
+      docId: t.docId,
       docUrl: t.docUrl,
       docName: t.docName,
       docIndex: t.docIndex,
       docPlatform: t.docPlatform,
       targetSheetId: t.targetSheetId,
       linkCol: t.linkCol,
+      writeSnapshot: t.writeSnapshot,
       row: t.row,
       targetCell: t.targetCell,
       account: t.account,
       content: t.content,
       time: t.time,
       imgUrls: Array.isArray(t.imgUrls) ? t.imgUrls.slice(0, 9) : [],
+      poll: t.poll || null,
+      repostUrl: t.repostUrl,
+      commentOriginal: t.commentOriginal,
     }));
     chrome.storage.local.set({
       cachedScannedTasks: compactCached,
@@ -1229,6 +1629,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const taskQuery = String(taskSearchInput?.value || "").trim().toLowerCase();
     let renderedTaskCount = 0;
+    const taskFrag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const taskTarget = taskFrag || taskListContainer;
 
     tasks.forEach((t, index) => {
       const docName = t.docName || `文档 ${t.docIndex || 1}`;
@@ -1267,12 +1669,48 @@ document.addEventListener("DOMContentLoaded", async () => {
             const isDingTalkImg = String(u || "").includes("alidocs.dingtalk.com");
             const cached = previewImageCache.has(String(u || "").trim());
             const needsFetch = isDingTalkImg && !cached;
-            const imgSrc = needsFetch ? "" : getPreviewImageSrc(u);
+            const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(u))}" `;
             return `
-            <img src="${escapeHtml(imgSrc)}" class="task-thumb-img"${isDingTalkImg ? "" : ' referrerpolicy="no-referrer"'}${needsFetch ? ' data-needs-fetch="1"' : ""} data-task-index="${index}" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" title="点击放大预览配图 ${imgIdx + 1}">
+            <img ${srcAttr}loading="lazy" decoding="async" class="task-thumb-img"${isDingTalkImg ? "" : ' referrerpolicy="no-referrer"'}${needsFetch ? ' data-needs-fetch="1"' : ""} data-task-index="${index}" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" title="点击放大预览配图 ${imgIdx + 1}">
           `;
           }).join("")}</div>`
         : "";
+
+      const buildTaskRiskBadgesHtml = (taskItem) => {
+        const risks = [];
+        const acctRaw = String(taskItem.account || "").trim();
+        const contentStr = String(taskItem.content || "").trim();
+        const rawImgs = Array.isArray(taskItem.imgUrls) ? taskItem.imgUrls : [];
+        const docColInfo = taskItem.docId && cachedDocLinkColsMap ? cachedDocLinkColsMap[taskItem.docId] : null;
+        if (!acctRaw) {
+          risks.push({ level: "warn", label: "⚠ 未指定账号", tip: "表格账号列为空，发博将沿用中台默认账号" });
+        } else if (/[、，,\r\n+]/.test(acctRaw)) {
+          const partsCnt = acctRaw.split(/[、，,\r\n+]+/).map((s) => (s.split(/[/／]+/).map((x) => x.trim()).filter(Boolean)[0] || "")).filter(Boolean).length;
+          if (partsCnt > 1) {
+            risks.push({ level: "info", label: `👥 多账号(${partsCnt})`, tip: "单行含多个账号，发布后将合并多行链接写回同一单元格" });
+          }
+        } else if (/[/／]/.test(acctRaw)) {
+          const slashParts = acctRaw.split(/[/／]+/).map((s) => s.trim()).filter(Boolean);
+          if (slashParts.length > 1) {
+            risks.push({ level: "info", label: `🎯 默认发: ${slashParts[0]}`, tip: `斜杠分隔为备选账号，发布时默认只取第一个账号「${slashParts[0]}」` });
+          }
+        }
+        if (docColInfo && docColInfo.source && !/^表头/.test(String(docColInfo.source))) {
+          risks.push({ level: "warn", label: `⚠ 推断列${docColInfo.col || ""}`, tip: `回写列通过「${docColInfo.source}」确定，非明确表头，请核对回写单元格` });
+        }
+        if (contentStr.length > 2000) {
+          risks.push({ level: "warn", label: `⚠ 超长(${contentStr.length}字)`, tip: "正文超过 2000 字，可能触发微博字数限制" });
+        }
+        if (rawImgs.length > 9) {
+          risks.push({ level: "warn", label: `⚠ 多图截断(${rawImgs.length}→9)`, tip: "微博单条最多 9 张图，超出部分将自动忽略" });
+        }
+        const rawSched = String(taskItem.time || taskItem.scheduleTime || "").trim();
+        if (rawSched.startsWith("=")) {
+          risks.push({ level: "warn", label: "⚠ 公式时间未求值", tip: `定时列为未求值公式 (${rawSched.slice(0, 24)})，请检查时间` });
+        }
+        return risks.map((r) => `<span class="task-risk-badge is-${r.level}" title="${escapeHtml(r.tip)}">${escapeHtml(r.label)}</span>`).join("");
+      };
+      const riskBadgesHtml = buildTaskRiskBadgesHtml(t);
 
       card.innerHTML = `
         <input type="checkbox" class="task-item-cb" data-task-index="${index}" ${isSelected ? "checked" : ""} style="margin-top: 3px;">
@@ -1281,11 +1719,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             <div class="sched-card-left-meta task-card-left-meta">
               <span class="sched-acct-name" title="${escapeHtml(t.account || "默认账号")}">👤 ${escapeHtml(t.account || "默认账号")}</span>
               <span class="sched-sub-meta is-doc-name" title="${escapeHtml(docName)}">📄 ${escapeHtml(docName)}</span>
-              <span class="sched-sub-meta">行 ${t.row}${cellHint}</span>
+              <span class="sched-sub-meta">行 ${escapeHtml(t.row)}${cellHint}</span>
               ${pollTag}
               ${charCountTag}
               ${imgHint}
               ${timeHint}
+              ${riskBadgesHtml}
               ${scheduledBadge}
             </div>
             <div class="sched-card-actions task-card-actions">
@@ -1297,11 +1736,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         </div>
       `;
 
-      taskListContainer.appendChild(card);
+      taskTarget.appendChild(card);
     });
 
     if (renderedTaskCount === 0) {
       taskListContainer.innerHTML = `<div class="empty-placeholder">当前搜索关键词下无匹配任务</div>`;
+    } else if (taskFrag) {
+      taskListContainer.appendChild(taskFrag);
     }
 
     taskListContainer.querySelectorAll(".task-item-cb").forEach((cb) => {
@@ -1458,6 +1899,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // ── 8. 加入定时任务队列（扫表后一键直达，无需二次确认） ──
   btnAddToSchedule.addEventListener("click", async () => {
+    if (btnAddToSchedule.disabled) return;
     const selected = getSelectedTasks();
     if (!selected.length) {
       appendLog("请先扫描并在列表中勾选要加入定时的任务！", "warn");
@@ -1473,6 +1915,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    btnAddToSchedule.disabled = true;
     try {
       const resp = await chrome.runtime.sendMessage({
         action: "ADD_SCHEDULE_TASKS",
@@ -1480,6 +1923,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (resp && resp.ok) {
+        const latestTasks = Array.isArray(resp?.res?.scheduledTasks) ? resp.res.scheduledTasks : null;
+        if (latestTasks) {
+          preloadedScheduleData = { scheduledTasks: latestTasks, schedulePaused: initialSchedulePausedFlag };
+          scheduleDirty = true;
+        } else {
+          scheduleDirty = false;
+          preloadedScheduleData = null;
+        }
         appendLog(`已成功将 ${newSchedTasks.length} 条任务加入定时队列 [${isDryRun ? "演练" : "实盘"}]！`, "success");
         tabNavSchedule.click();
       } else {
@@ -1487,10 +1938,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     } catch (e) {
       appendLog(`加入定时异常: ${e.message}`, "error");
+    } finally {
+      btnAddToSchedule.disabled = false;
     }
   });
 
   btnEnqueueConfirm?.addEventListener("click", async () => {
+    if (btnEnqueueConfirm.disabled) return;
     const dryRadioVal = document.querySelector('input[name="enqueueDryRun"]:checked')?.value;
     const isDryRun = dryRadioVal != null ? dryRadioVal === "true" : !!dryRunToggle?.checked;
     const staggerEnabled = !!customStaggerToggle?.checked;
@@ -1547,7 +2001,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           repostUrl: t.repostUrl || "",
           commentOriginal: !!t.commentOriginal,
           scatterPublish: !!t.scatterPublish,
-          imgUrls: [],
+          imgUrls: sanitizeImgUrlsList(t.imgUrls),
           fireAtTimestamp: fireTs,
           fireAtTime: fireStr,
           status: "pending",
@@ -1556,12 +2010,27 @@ document.addEventListener("DOMContentLoaded", async () => {
         };
       });
 
+      btnEnqueueConfirm.disabled = true;
       try {
         const resp = await chrome.runtime.sendMessage({
           action: "ADD_SCHEDULE_TASKS",
           tasks: schedList,
         });
         if (resp && resp.ok) {
+          const latestTasks = Array.isArray(resp?.res?.scheduledTasks) ? resp.res.scheduledTasks : null;
+          if (latestTasks) {
+            preloadedScheduleData = { scheduledTasks: latestTasks, schedulePaused: initialSchedulePausedFlag };
+            scheduleDirty = true;
+          } else {
+            scheduleDirty = false;
+            preloadedScheduleData = null;
+          }
+          clearParsedTasksDraftStorage();
+          parsedTaskGroups = [];
+          parserSharedImages = [];
+          if (taskParserInput) taskParserInput.value = "";
+          renderParserSharedImages();
+          renderParsedTasksPreview();
           closeEnqueueScheduleModal();
           appendLog(`✅ 已将解析出的 ${schedList.length} 条任务按${parserMode === "custom" ? (staggerEnabled ? "统一时刻+自动错峰" : "统一时刻") : "错峰 5 分钟"}排入定时队列！`, "success");
           switchTab("schedule");
@@ -1570,6 +2039,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       } catch (err) {
         appendLog(`加入定时队列异常: ${err.message}`, "error");
+      } finally {
+        btnEnqueueConfirm.disabled = false;
       }
       return;
     }
@@ -1602,6 +2073,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    btnEnqueueConfirm.disabled = true;
     try {
       const resp = await chrome.runtime.sendMessage({
         action: "ADD_SCHEDULE_TASKS",
@@ -1609,6 +2081,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (resp && resp.ok) {
+        const latestTasks = Array.isArray(resp?.res?.scheduledTasks) ? resp.res.scheduledTasks : null;
+        if (latestTasks) {
+          preloadedScheduleData = { scheduledTasks: latestTasks, schedulePaused: initialSchedulePausedFlag };
+          scheduleDirty = true;
+        } else {
+          scheduleDirty = false;
+          preloadedScheduleData = null;
+        }
         closeEnqueueScheduleModal();
         appendLog(`已成功将 ${newSchedTasks.length} 条任务加入定时队列 [${isDryRun ? "演练" : "实盘"}]！`, "success");
         tabNavSchedule.click();
@@ -1617,6 +2097,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     } catch (e) {
       appendLog(`加入定时异常: ${e.message}`, "error");
+    } finally {
+      btnEnqueueConfirm.disabled = false;
     }
   });
 
@@ -1715,7 +2197,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function parseSingleDateTimePart(part, now, rawForError) {
-    const fullDateMatch = part.match(/(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const fullDateMatch = part.match(/(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日号\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (fullDateMatch) {
       const year = fullDateMatch[1] ? parseInt(fullDateMatch[1], 10) : now.getFullYear();
       const month = parseInt(fullDateMatch[2], 10) - 1;
@@ -1730,7 +2212,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return { kind: "full", year, month, day, hour, minute, sec, ts: target.getTime() };
     }
 
-    const dayOnly = part.match(/(?:^|[^\d])(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const dayOnly = part.match(/(?:^|[^\d])(\d{1,2})[日号]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (dayOnly) {
       const day = parseInt(dayOnly[1], 10);
       const hour = parseInt(dayOnly[2], 10);
@@ -1753,7 +2235,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return { kind: "time", hour, minute, sec: second, ts: target.getTime() };
     }
 
-    if (/(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}|\d{1,2}日/.test(part)) {
+    if (/(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}|\d{1,2}[日号]/.test(part)) {
       throw new Error(`日期缺少具体时刻，无法排程: ${rawForError}`);
     }
     return null;
@@ -1808,7 +2290,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           endTs = startTs + spanMs;
         }
       } else if (endTs < startTs) {
-        throw new Error(`时间区间无效: ${raw}`);
+        if (startPart.kind === "full" && endPart.kind === "time" && startPart.hour >= 18 && endPart.hour <= 6) {
+          endTs += 24 * 60 * 60 * 1000;
+        } else {
+          throw new Error(`时间区间无效: ${raw}`);
+        }
       }
 
       const effectiveTs = (nowMs > startTs && nowMs <= endTs) ? nowMs : startTs;
@@ -1909,11 +2395,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // 9.3 批量全选与反选
+  let schedVisibleLimit = 40;
+  let editModalExtraPollOptions = [];
+  let editModalCustomPollDays = null;
+
   if (schedSelectAllCb) {
     schedSelectAllCb.addEventListener("change", (e) => {
       const isChecked = e.target.checked;
       const visibleCbs = schedListContainer.querySelectorAll(".sched-item-cb");
       visibleCbs.forEach((cb) => {
+        if (cb.disabled) return;
         cb.checked = isChecked;
         const id = cb.dataset.id;
         if (isChecked) selectedSchedIds.add(id);
@@ -1929,6 +2420,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnSchedInvertSelect.addEventListener("click", () => {
       const visibleCbs = schedListContainer.querySelectorAll(".sched-item-cb");
       visibleCbs.forEach((cb) => {
+        if (cb.disabled) return;
         cb.checked = !cb.checked;
         const id = cb.dataset.id;
         if (cb.checked) selectedSchedIds.add(id);
@@ -2057,11 +2549,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     const visibleCbs = Array.from(schedListContainer.querySelectorAll(".sched-item-cb"));
+    const selectableCbs = visibleCbs.filter((cb) => !cb.disabled);
+
     if (schedSelectAllCb) {
-      if (visibleCbs.length > 0 && visibleCbs.every((cb) => cb.checked)) {
+      if (selectableCbs.length > 0 && selectableCbs.every((cb) => cb.checked)) {
         schedSelectAllCb.checked = true;
         schedSelectAllCb.indeterminate = false;
-      } else if (visibleCbs.some((cb) => cb.checked)) {
+      } else if (selectableCbs.some((cb) => cb.checked)) {
         schedSelectAllCb.checked = false;
         schedSelectAllCb.indeterminate = true;
       } else {
@@ -2140,11 +2634,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  async function refreshScheduleQueue() {
-    const { scheduledTasks = [], schedulePaused = false } = await chrome.storage.local.get(["scheduledTasks", "schedulePaused"]);
+  let scheduleRenderSeq = 0;
+  async function refreshScheduleQueue(preloaded = null) {
+    const seq = ++scheduleRenderSeq;
+    if (!preloaded) {
+      scheduleDirty = false;
+      preloadedScheduleData = null;
+    }
+    const { scheduledTasks = [], schedulePaused = false } = (preloaded && Array.isArray(preloaded.scheduledTasks))
+      ? preloaded
+      : await chrome.storage.local.get(["scheduledTasks", "schedulePaused"]);
+    if (seq !== scheduleRenderSeq) return;
     cachedScheduledTasks = scheduledTasks;
     const validSelectableIds = new Set(
-      scheduledTasks.filter((t) => t && (t.status === "pending" || t.status === "error")).map((t) => t.id)
+      scheduledTasks.filter((t) => t && (t.status === "pending" || t.status === "error" || t.status === "done")).map((t) => t.id)
     );
     for (const sid of Array.from(selectedSchedIds)) {
       if (!validSelectableIds.has(sid)) selectedSchedIds.delete(sid);
@@ -2250,7 +2753,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
-    filteredTasks.forEach((t, index) => {
+    const schedFrag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const schedTarget = schedFrag || schedListContainer;
+    if (typeof schedVisibleLimit !== "number" || schedVisibleLimit < 40) {
+      schedVisibleLimit = 40;
+    }
+    const visibleSchedTasks = (isBrowserPaint && filteredTasks.length > schedVisibleLimit)
+      ? filteredTasks.slice(0, schedVisibleLimit)
+      : filteredTasks;
+    visibleSchedTasks.forEach((t, index) => {
       const card = document.createElement("div");
       card.className = "sched-item-card";
       card.id = `sched-card-${t.id}`;
@@ -2267,9 +2778,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       let countdownHtml = `<span class="sched-countdown" data-fire-at="${Number(t.fireAtTimestamp || 0)}">${formatRemaining(remainingSecs)}</span>`;
 
       if (t.status === "done") {
-        const pendingReceipt = Boolean(t.submittedWithoutReceipt && !t.postUrl);
-        statusClass = t.preparedOnly || t.dryRun !== false ? "pending" : (t.writeBackOk ? "done" : (pendingReceipt || t.writeBackError) ? "error" : "done");
-        statusText = t.preparedOnly ? "待人工发送" : t.dryRun !== false ? "演练完成" : (t.writeBackOk ? "已发布" : pendingReceipt ? "待核对回执" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
+        const pendingReceipt = Boolean(t.submittedWithoutReceipt && !t.postUrl && !t.scatterPublish);
+        statusClass = t.preparedOnly || t.dryRun !== false ? "pending" : (t.scatterPublish || t.writeBackOk ? "done" : (pendingReceipt || t.writeBackError) ? "error" : "done");
+        statusText = t.preparedOnly ? "待人工发送" : t.dryRun !== false ? "演练完成" : t.scatterPublish ? "散列已提交" : (t.writeBackOk ? "已发布" : pendingReceipt ? "待核对回执" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
         countdownHtml = "";
       } else if (t.status === "firing") {
         statusClass = "firing";
@@ -2292,15 +2803,18 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? `<span class="sched-sub-meta is-img btn-sched-img-preview" data-id="${safeTaskId}" title="点击放大预览全部配图">🖼️ ${schedImgList.length}图</span>`
         : "";
       const schedThumbsHtml = schedImgList.length > 0
-        ? `<div class="task-images-row">${schedImgList.map((u, imgIdx) => `
-            <img src="${escapeHtml(getPreviewImageSrc(u))}" class="task-thumb-img" referrerpolicy="no-referrer" data-task-index="${index}" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" title="点击放大预览配图 ${imgIdx + 1}">
-          `).join("")}</div>`
+        ? `<div class="task-images-row">${schedImgList.map((u, imgIdx) => {
+            const needsFetch = (u.includes("alidocs.dingtalk.com") || isLocalImgUrl(u)) && !previewImageCache.has(u);
+            const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(u))}" `;
+            return `<img ${srcAttr}class="task-thumb-img" referrerpolicy="no-referrer" data-task-index="${index}" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" data-needs-fetch="${needsFetch ? "1" : "0"}" title="点击放大预览配图 ${imgIdx + 1}">`;
+          }).join("")}</div>`
         : "";
 
       const isChecked = selectedSchedIds.has(t.id);
 
+      const isFiring = t.status === "firing";
       card.innerHTML = `
-        <input type="checkbox" class="task-item-cb sched-item-cb" data-id="${safeTaskId}" ${isChecked ? "checked" : ""} style="margin-top: 4px;">
+        <input type="checkbox" class="task-item-cb sched-item-cb" data-id="${safeTaskId}" ${isChecked && !isFiring ? "checked" : ""} ${isFiring ? "disabled title=\"发布中不可勾选\"" : ""} style="margin-top: 4px;">
         <div class="sched-card-body">
           <div class="sched-card-header">
             <div class="sched-card-left-meta">
@@ -2357,8 +2871,21 @@ document.addEventListener("DOMContentLoaded", async () => {
         </div>
       `;
 
-      schedListContainer.appendChild(card);
+      schedTarget.appendChild(card);
     });
+    if (visibleSchedTasks.length < filteredTasks.length) {
+      const moreSchedBtn = document.createElement("button");
+      moreSchedBtn.type = "button";
+      moreSchedBtn.className = "btn-sm btn-outline";
+      moreSchedBtn.style.cssText = "width:100%;margin-top:6px;";
+      moreSchedBtn.textContent = `🔽 显示更多定时记录（已显示 ${visibleSchedTasks.length} / ${filteredTasks.length} 条）`;
+      moreSchedBtn.addEventListener("click", () => {
+        schedVisibleLimit = (schedVisibleLimit || 40) + 40;
+        refreshScheduleQueue({ scheduledTasks, schedulePaused });
+      });
+      schedTarget.appendChild(moreSchedBtn);
+    }
+    if (schedFrag) schedListContainer.appendChild(schedFrag);
 
     // 绑定卡片复选框
     schedListContainer.querySelectorAll(".sched-item-cb").forEach((cb) => {
@@ -2390,6 +2917,19 @@ document.addEventListener("DOMContentLoaded", async () => {
       (taskIdx) => filteredTasks[taskIdx]?.docUrl || ""
     );
 
+    const schedLocalUrls = filteredTasks.flatMap((t) => (Array.isArray(t?.imgUrls) ? t.imgUrls : [])).filter((u) => isLocalImgUrl(u) && !previewImageCache.has(u));
+    if (schedLocalUrls.length > 0) {
+      hydrateLocalImagePreviews(schedLocalUrls).then(() => {
+        schedListContainer.querySelectorAll(".task-thumb-img").forEach((img) => {
+          const rawUrl = img.dataset?.rawUrl || "";
+          if (isLocalImgUrl(rawUrl) && previewImageCache.has(rawUrl)) {
+            img.src = previewImageCache.get(rawUrl);
+            img.style.display = "";
+          }
+        });
+      }).catch(() => {});
+    }
+
     schedListContainer.querySelectorAll(".sched-card-content").forEach((el) => {
       el.addEventListener("click", () => {
         el.classList.toggle("is-expanded");
@@ -2416,7 +2956,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     schedListContainer.querySelectorAll(".btn-fire-now").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const id = btn.dataset.id;
+        btn.disabled = true;
         appendLog(`准备立即触发任务: [${id}]`, "info");
         try {
           const resp = await chrome.runtime.sendMessage({ action: "FIRE_SCHEDULE_NOW", taskId: id });
@@ -2424,6 +2966,8 @@ document.addEventListener("DOMContentLoaded", async () => {
           await refreshScheduleQueue();
         } catch (err) {
           appendLog(`立即发布失败: ${err.message}`, "error");
+        } finally {
+          btn.disabled = false;
         }
       });
     });
@@ -2437,10 +2981,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     schedListContainer.querySelectorAll(".btn-cancel-sched").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const id = btn.dataset.id;
-        await chrome.runtime.sendMessage({ action: "CANCEL_SCHEDULE_TASK", taskId: id });
-        selectedSchedIds.delete(id);
-        refreshScheduleQueue();
+        btn.disabled = true;
+        try {
+          const resp = await chrome.runtime.sendMessage({ action: "CANCEL_SCHEDULE_TASK", taskId: id });
+          if (resp && resp.ok === false) {
+            appendLog(`取消定时任务失败: ${resp.error || "未知异常"}`, "error");
+            return;
+          }
+          selectedSchedIds.delete(id);
+          refreshScheduleQueue();
+        } catch (err) {
+          appendLog(`取消定时任务异常: ${err?.message || err}`, "error");
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
 
@@ -2510,29 +3066,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     const dryRadio = document.querySelector(`input[name="editModalDryRun"][value="${task.dryRun !== false ? "true" : "false"}"]`);
     if (dryRadio) dryRadio.checked = true;
 
-    // 渲染配图
-    if (task.imgUrls && task.imgUrls.length > 0) {
-      const modalImgs = task.imgUrls.filter(Boolean).slice(0, 9);
-      editModalImagesGroup.style.display = "block";
-      editModalImagesList.innerHTML = modalImgs.map((u, imgIdx) => `
-        <img src="${escapeHtml(getPreviewImageSrc(u))}" class="modal-thumb-img" referrerpolicy="no-referrer" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" title="点击放大预览配图 ${imgIdx + 1}">
-      `).join("");
-      bindThumbImages(editModalImagesList, modalImgs, task.docUrl || "");
-    } else {
-      editModalImagesGroup.style.display = "none";
-      editModalImagesList.innerHTML = "";
-    }
+    // 渲染配图（无云文档来源的任务支持增删本地配图）
+    editModalImagesEditable = !String(task.docUrl || "").trim();
+    editModalImages = sanitizeImgUrlsList(task.imgUrls);
+    renderEditModalImages(task.docUrl || "");
 
-    // 渲染投票配置
+    // 渲染投票配置（保留第 5~20 个选项及非标准有效期，防止保存时静默丢失）
+    editModalExtraPollOptions = [];
+    editModalCustomPollDays = null;
     if (task.poll) {
       if (editModalPollTitle) editModalPollTitle.value = task.poll.title || "";
       if (editModalPollOpt1) editModalPollOpt1.value = task.poll.options?.[0] || "";
       if (editModalPollOpt2) editModalPollOpt2.value = task.poll.options?.[1] || "";
       if (editModalPollOpt3) editModalPollOpt3.value = task.poll.options?.[2] || "";
       if (editModalPollOpt4) editModalPollOpt4.value = task.poll.options?.[3] || "";
+      editModalExtraPollOptions = Array.isArray(task.poll.options) ? task.poll.options.slice(4).filter(Boolean) : [];
       const days = task.poll.days || 30;
       const dRadio = document.querySelector(`input[name="editPollDays"][value="${days}"]`);
-      if (dRadio) dRadio.checked = true;
+      if (dRadio) {
+        dRadio.checked = true;
+      } else {
+        document.querySelectorAll('input[name="editPollDays"]').forEach((r) => { r.checked = false; });
+        editModalCustomPollDays = days;
+      }
     } else {
       if (editModalPollTitle) editModalPollTitle.value = "";
       if (editModalPollOpt1) editModalPollOpt1.value = "";
@@ -2545,6 +3101,82 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     scheduleEditModal.style.display = "flex";
   }
+
+  function renderEditModalImages(docUrl = "") {
+    if (!editModalImagesGroup || !editModalImagesList) return;
+    const modalImgs = sanitizeImgUrlsList(editModalImages);
+    editModalImages = modalImgs;
+    if (!editModalImagesEditable && modalImgs.length === 0) {
+      editModalImagesGroup.style.display = "none";
+      editModalImagesList.innerHTML = "";
+      if (btnEditModalAddImages) btnEditModalAddImages.style.display = "none";
+      return;
+    }
+    editModalImagesGroup.style.display = "block";
+    if (editModalImagesLabel) {
+      editModalImagesLabel.textContent = editModalImagesEditable
+        ? `任务配图 (${modalImgs.length}/${MAX_WEIBO_IMAGES})`
+        : "已绑定的素材图片";
+    }
+    if (btnEditModalAddImages) {
+      btnEditModalAddImages.style.display = editModalImagesEditable && modalImgs.length < MAX_WEIBO_IMAGES ? "inline-flex" : "none";
+    }
+    if (!modalImgs.length) {
+      editModalImagesList.innerHTML = `<span style="font-size:11px;color:var(--text-sub);">暂未绑定配图，可点击右上角添加（最多 9 张）</span>`;
+      return;
+    }
+    editModalImagesList.innerHTML = modalImgs.map((u, imgIdx) => {
+      const needsFetch = (u.includes("alidocs.dingtalk.com") || isLocalImgUrl(u)) && !previewImageCache.has(u);
+      const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(u))}" `;
+      const imgTag = `<img ${srcAttr}class="modal-thumb-img" referrerpolicy="no-referrer" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" data-needs-fetch="${needsFetch ? "1" : "0"}" title="点击放大预览配图 ${imgIdx + 1}">`;
+      if (!editModalImagesEditable) return imgTag;
+      return `<div class="modal-thumb-wrap">${imgTag}<button type="button" class="hs-thumb-remove btn-del-modal-img" data-img-idx="${imgIdx}" title="移除该配图">✕</button></div>`;
+    }).join("");
+    bindThumbImages(editModalImagesList, modalImgs, docUrl);
+    if (editModalImagesEditable) {
+      editModalImagesList.querySelectorAll(".btn-del-modal-img").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const imgIdx = parseInt(btn.dataset.imgIdx, 10);
+          if (Number.isInteger(imgIdx) && imgIdx >= 0 && imgIdx < editModalImages.length) {
+            editModalImages.splice(imgIdx, 1);
+            renderEditModalImages(docUrl);
+          }
+        });
+      });
+    }
+    const uncachedLocal = modalImgs.filter((u) => isLocalImgUrl(u) && !previewImageCache.has(u));
+    if (uncachedLocal.length > 0) {
+      hydrateLocalImagePreviews(uncachedLocal).then(() => {
+        patchHydratedImagesInContainer(editModalImagesList);
+      }).catch(() => {});
+    }
+  }
+
+  btnEditModalAddImages?.addEventListener("click", () => {
+    editModalImageFileInput?.click();
+  });
+
+  editModalImageFileInput?.addEventListener("change", async (e) => {
+    const files = Array.from(e.target?.files || []);
+    if (e.target) e.target.value = "";
+    if (!files.length || !editModalImagesEditable) return;
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - editModalImages.length);
+    if (remain <= 0) {
+      const msg = "单条微博最多支持上传 9 张配图！";
+      showToast(msg, "warn");
+      appendLog(msg, "warn");
+      return;
+    }
+    try {
+      const saved = await saveLocalImageAssets(files.slice(0, remain));
+      if (!saved.length) return;
+      editModalImages = sanitizeImgUrlsList([...editModalImages, ...saved.map((it) => it.url)]);
+      renderEditModalImages("");
+    } catch (err) {
+      appendLog(`定时任务添加配图失败: ${err?.message || err}`, "error");
+    }
+  });
 
   function closeEditScheduleModal() {
     scheduleEditModal.style.display = "none";
@@ -2592,13 +3224,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   // 保存修改
   if (btnEditModalSave) {
     btnEditModalSave.addEventListener("click", async () => {
+      if (btnEditModalSave.disabled) return;
       const taskId = editModalTaskId.value;
       const newAccount = editModalAccount.value.trim();
       const newContent = editModalContent.value.trim();
       const newDateVal = editModalDateTime.value;
 
       if (!newContent) {
-        alert("博文内容不能为空！");
+        const msg = "博文内容不能为空！";
+        showToast(msg, "warn");
+        appendLog(msg, "warn");
         return;
       }
 
@@ -2607,7 +3242,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (newDateVal) {
         fireTs = new Date(newDateVal).getTime();
         if (!Number.isFinite(fireTs) || fireTs <= 0) {
-          alert("计划发布时间格式无效！");
+          const msg = "计划发布时间格式无效！";
+          showToast(msg, "warn");
+          appendLog(msg, "warn");
           return;
         }
         fireStr = newDateVal.replace("T", " ");
@@ -2620,10 +3257,18 @@ document.addEventListener("DOMContentLoaded", async () => {
       const pOpt2 = editModalPollOpt2?.value.trim() || "";
       const pOpt3 = editModalPollOpt3?.value.trim() || "";
       const pOpt4 = editModalPollOpt4?.value.trim() || "";
-      const pollOpts = [pOpt1, pOpt2, pOpt3, pOpt4].filter(Boolean);
+      const extraOpts = Array.isArray(editModalExtraPollOptions) ? editModalExtraPollOptions : [];
+      const hasVisiblePollInput = Boolean(pTitle || pOpt1 || pOpt2 || pOpt3 || pOpt4);
+      const pollOpts = hasVisiblePollInput ? [pOpt1, pOpt2, pOpt3, pOpt4, ...extraOpts].filter(Boolean) : [];
+      if ((pTitle || pollOpts.length > 0) && pollOpts.length < 2) {
+        const msg = "附加投票至少需要 2 个有效选项（如需移除投票请清空投票标题和全部选项）！";
+        showToast(msg, "warn");
+        appendLog(msg, "warn");
+        return;
+      }
       if (pollOpts.length >= 2) {
         const checkedDayRadio = document.querySelector('input[name="editPollDays"]:checked');
-        const days = checkedDayRadio ? parseInt(checkedDayRadio.value, 10) : 30;
+        const days = checkedDayRadio ? parseInt(checkedDayRadio.value, 10) : (editModalCustomPollDays || 30);
         pollData = {
           title: pTitle || "投票",
           options: pollOpts,
@@ -2634,6 +3279,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const editDryVal = document.querySelector('input[name="editModalDryRun"]:checked')?.value;
       const editDryUpdates = editDryVal != null ? { dryRun: editDryVal === "true" } : {};
 
+      btnEditModalSave.disabled = true;
       try {
         const resp = await chrome.runtime.sendMessage({
           action: "UPDATE_SCHEDULE_TASK",
@@ -2644,6 +3290,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             fireAtTimestamp: fireTs || null,
             fireAtTime: fireStr || null,
             poll: pollData,
+            ...(editModalImagesEditable ? { imgUrls: sanitizeImgUrlsList(editModalImages) } : {}),
             ...editDryUpdates,
           },
         });
@@ -2652,10 +3299,12 @@ document.addEventListener("DOMContentLoaded", async () => {
           closeEditScheduleModal();
           refreshScheduleQueue();
         } else {
-          alert(`保存修改失败: ${resp?.error || "未知异常"}`);
+          appendLog(`保存修改失败: ${resp?.error || "未知异常"}`, "error");
         }
       } catch (err) {
-        alert(`保存修改通讯异常: ${err.message}`);
+        appendLog(`保存修改通讯异常: ${err.message}`, "error");
+      } finally {
+        btnEditModalSave.disabled = false;
       }
     });
   }
@@ -2663,16 +3312,17 @@ document.addEventListener("DOMContentLoaded", async () => {
   // 弹窗内立即发布
   if (btnEditModalFireNow) {
     btnEditModalFireNow.addEventListener("click", async () => {
+      if (btnEditModalFireNow.disabled) return;
       const taskId = editModalTaskId.value;
       const newAccount = editModalAccount.value.trim();
       const newContent = editModalContent.value.trim();
 
       if (!newContent) {
-        alert("博文内容不能为空！");
+        const msg = "博文内容不能为空！";
+        showToast(msg, "warn");
+        appendLog(msg, "warn");
         return;
       }
-
-      if (!confirm("确认对该任务执行【立即发布】吗？")) return;
 
       // 提取附加投票配置
       let pollData = null;
@@ -2681,10 +3331,18 @@ document.addEventListener("DOMContentLoaded", async () => {
       const pOpt2 = editModalPollOpt2?.value.trim() || "";
       const pOpt3 = editModalPollOpt3?.value.trim() || "";
       const pOpt4 = editModalPollOpt4?.value.trim() || "";
-      const pollOpts = [pOpt1, pOpt2, pOpt3, pOpt4].filter(Boolean);
+      const extraOpts = Array.isArray(editModalExtraPollOptions) ? editModalExtraPollOptions : [];
+      const hasVisiblePollInput = Boolean(pTitle || pOpt1 || pOpt2 || pOpt3 || pOpt4);
+      const pollOpts = hasVisiblePollInput ? [pOpt1, pOpt2, pOpt3, pOpt4, ...extraOpts].filter(Boolean) : [];
+      if ((pTitle || pollOpts.length > 0) && pollOpts.length < 2) {
+        const msg = "附加投票至少需要 2 个有效选项（如需移除投票请清空投票标题和全部选项）！";
+        showToast(msg, "warn");
+        appendLog(msg, "warn");
+        return;
+      }
       if (pollOpts.length >= 2) {
         const checkedDayRadio = document.querySelector('input[name="editPollDays"]:checked');
-        const days = checkedDayRadio ? parseInt(checkedDayRadio.value, 10) : 30;
+        const days = checkedDayRadio ? parseInt(checkedDayRadio.value, 10) : (editModalCustomPollDays || 30);
         pollData = {
           title: pTitle || "投票",
           options: pollOpts,
@@ -2692,14 +3350,23 @@ document.addEventListener("DOMContentLoaded", async () => {
         };
       }
 
+      if (!confirm("确认对该任务执行【立即发布】吗？")) return;
+
       const editDryVal = document.querySelector('input[name="editModalDryRun"]:checked')?.value;
       const editDryUpdates = editDryVal != null ? { dryRun: editDryVal === "true" } : {};
 
+      btnEditModalFireNow.disabled = true;
       try {
         const saved = await chrome.runtime.sendMessage({
           action: "UPDATE_SCHEDULE_TASK",
           taskId: taskId,
-          updates: { account: newAccount, content: newContent, poll: pollData, ...editDryUpdates },
+          updates: {
+            account: newAccount,
+            content: newContent,
+            poll: pollData,
+            ...(editModalImagesEditable ? { imgUrls: sanitizeImgUrlsList(editModalImages) } : {}),
+            ...editDryUpdates,
+          },
         });
         if (!saved?.ok) throw new Error(saved?.error || "保存任务失败，已取消立即发布");
 
@@ -2709,7 +3376,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         appendLog(`已触发任务: [${taskId}]`, "info");
         refreshScheduleQueue();
       } catch (err) {
-        alert(`触发立即发布异常: ${err.message}`);
+        appendLog(`触发立即发布异常: ${err.message}`, "error");
+      } finally {
+        btnEditModalFireNow.disabled = false;
       }
     });
   }
@@ -2726,12 +3395,97 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // ── 10. 日志与全局通信 ──
-  function renderLogItem(msg, type = "info", timeStr = null) {
-    const isNearTop = logWindow ? (logWindow.scrollTop < 32) : true;
+  function formatLogTime(ts = Date.now()) {
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function updateErrorLogBadge() {
+    if (!btnLogFilterError) return;
+    const count = persistedErrorLogs.length;
+    btnLogFilterError.textContent = `仅异常 (${count})`;
+    btnLogFilterError.classList?.toggle("has-errors", count > 0);
+  }
+
+  function buildLogItemElement(msg, type = "info", timeStr = null) {
+    const time = timeStr || formatLogTime();
     const item = document.createElement("div");
     item.className = `log-item ${type}`;
-    const time = timeStr || new Date().toLocaleTimeString("zh-CN", { hour12: false });
     item.textContent = `[${time}] ${msg}`;
+    return item;
+  }
+
+  function renderLogsByFilter() {
+    if (!logWindow) return;
+    const list = currentLogFilter === "error" ? persistedErrorLogs : allRunLogs;
+    if (logStatusPeek && list.length > 0) {
+      const latest = list[list.length - 1];
+      if (latest) logStatusPeek.textContent = String(latest.detail || "").substring(0, 30);
+    }
+    if (isBrowserPaint && logWindow.classList?.contains("collapsed")) {
+      logsRenderDirty = true;
+      return;
+    }
+    logsRenderDirty = false;
+    logWindow.innerHTML = "";
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "log-item info";
+      empty.textContent = currentLogFilter === "error" ? "最近 7 天暂无异常错误日志" : "暂无运行日志";
+      logWindow.appendChild(empty);
+      return;
+    }
+    const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const target = frag || logWindow;
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const entry = list[idx];
+      if (!entry) continue;
+      target.appendChild(buildLogItemElement(entry.detail, entry.level, entry.time));
+    }
+    if (frag) logWindow.appendChild(frag);
+    logWindow.scrollTop = 0;
+  }
+
+  function setLogFilter(mode) {
+    currentLogFilter = mode === "error" ? "error" : "all";
+    btnLogFilterAll?.classList?.toggle("active", currentLogFilter === "all");
+    btnLogFilterError?.classList?.toggle("active", currentLogFilter === "error");
+    if (currentLogFilter === "error" && logWindow?.classList?.contains("collapsed")) {
+      logWindow.classList.remove("collapsed");
+      logArrow?.classList?.remove("collapsed");
+    }
+    renderLogsByFilter();
+  }
+
+  btnLogFilterAll?.addEventListener("click", (e) => {
+    e?.stopPropagation?.();
+    setLogFilter("all");
+  });
+
+  btnLogFilterError?.addEventListener("click", (e) => {
+    e?.stopPropagation?.();
+    setLogFilter("error");
+  });
+
+  function renderLogItem(msg, type = "info", timeStr = null, options = {}) {
+    const time = timeStr || formatLogTime();
+    if (!options.skipBuffer) {
+      const entry = { time, detail: msg, level: type };
+      allRunLogs.push(entry);
+      if (allRunLogs.length > 400) allRunLogs.shift();
+      if (type === "error") {
+        persistedErrorLogs.push(entry);
+        if (persistedErrorLogs.length > 500) persistedErrorLogs.shift();
+        updateErrorLogBadge();
+      }
+    }
+    if (logStatusPeek) logStatusPeek.textContent = String(msg || "").substring(0, 30);
+    if (currentLogFilter === "error" && type !== "error") {
+      return;
+    }
+    const isNearTop = logWindow ? (logWindow.scrollTop < 32) : true;
+    const item = buildLogItemElement(msg, type, time);
     if (typeof logWindow.prepend === "function") {
       logWindow.prepend(item);
     } else {
@@ -2740,10 +3494,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (isNearTop) {
       logWindow.scrollTop = 0;
     }
-    if (logStatusPeek) logStatusPeek.textContent = msg.substring(0, 30);
     if (type === "error" && logWindow?.classList.contains("collapsed")) {
       logWindow.classList.remove("collapsed");
       logArrow?.classList.remove("collapsed");
+      if (logsRenderDirty) {
+        renderLogsByFilter();
+      }
     }
   }
 
@@ -2766,7 +3522,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function appendLog(msg, type = "info") {
-    renderLogItem(msg, type);
+    const timeStr = formatLogTime();
+    renderLogItem(msg, type, timeStr);
+    if (type === "error") {
+      chrome.runtime.sendMessage?.({ action: "RECORD_ERROR_LOG", detail: msg, level: "error", time: timeStr })?.catch?.(() => {});
+    }
     if (type === "success" || type === "error") {
       showToast(msg, type);
     }
@@ -2774,7 +3534,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   btnCopyLog?.addEventListener("click", async (e) => {
     e.stopPropagation();
-    const text = String(logWindow?.innerText || logWindow?.textContent || "").trim();
+    const fallbackLines = Array.from(logWindow?.children || []).map((node) => node.textContent || "").filter(Boolean).join("\n");
+    const text = String(logWindow?.innerText || logWindow?.textContent || fallbackLines || "").trim();
     if (!text) {
       appendLog("当前暂无日志可复制", "warn");
       return;
@@ -2790,37 +3551,67 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   btnClearLog.addEventListener("click", () => {
-    logWindow.innerHTML = "";
-    chrome.runtime.sendMessage({ action: "CLEAR_LOGS" });
+    if (currentLogFilter === "error") {
+      persistedErrorLogs = [];
+      updateErrorLogBadge();
+      renderLogsByFilter();
+      chrome.runtime.sendMessage({ action: "CLEAR_LOGS", scope: "error" }).catch(() => {});
+    } else {
+      allRunLogs = [];
+      logWindow.innerHTML = "";
+      chrome.runtime.sendMessage({ action: "CLEAR_LOGS", scope: "run" }).catch(() => {});
+    }
   });
 
   let onHotsearchBatchProgress = null;
+  const PENDING_BANNER_DISMISS_KEY = "__pendingActionCenterDismissed__";
+  let pendingCenterSeq = 0;
+  let pendingCenterTimer = null;
+  function scheduleRefreshPendingActionCenter(delayMs = 200) {
+    if (pendingCenterTimer) {
+      clearTimeout(pendingCenterTimer);
+      pendingCenterTimer = null;
+    }
+    if (delayMs > 0) {
+      pendingCenterTimer = setTimeout(() => {
+        pendingCenterTimer = null;
+        refreshPendingActionCenter();
+      }, delayMs);
+    } else {
+      refreshPendingActionCenter();
+    }
+  }
 
   chrome.runtime.onMessage.addListener((request) => {
     if (request.action === "HOTSEARCH_BATCH_PROGRESS" && typeof onHotsearchBatchProgress === "function") {
       onHotsearchBatchProgress(request);
     }
     if (request.action === "SCHEDULE_UPDATED") {
+      scheduleDirty = false;
+      preloadedScheduleData = null;
       refreshScheduleQueue().then(() => {
         if (scannedTasks.length > 0) renderTaskList(scannedTasks);
       });
+      scheduleRefreshPendingActionCenter(isBrowserPaint ? 200 : 0);
     }
 
     if (request.action === "LEDGER_UPDATED") {
       if (panelLedger && panelLedger.style.display !== "none") {
         renderLedgerList();
       }
+      scheduleRefreshPendingActionCenter(isBrowserPaint ? 200 : 0);
     }
 
     if (request.action === "TOPIC_PIN_UPDATED") {
-      refreshTopicPinState();
+      refreshTopicPinState({ tasksOnly: true });
+      scheduleRefreshPendingActionCenter(isBrowserPaint ? 200 : 0);
     }
 
     if (request.action === "TASK_ITEM_COMPLETED") {
       const result = request.payload || {};
+      const published = !result.dryRun && !result.preparedOnly;
       const card = document.getElementById(getTaskCardId(result));
       if (card) {
-        const published = !result.dryRun && !result.preparedOnly;
         card.classList.toggle("is-completed", published);
         const meta = card.querySelector(".sched-card-left-meta, .task-item-meta");
         if (meta) {
@@ -2838,15 +3629,11 @@ document.addEventListener("DOMContentLoaded", async () => {
             : "✅ 已发布，未写回";
           if (result.writeBackError) doneTag.title = result.writeBackError;
         }
-        if (published && result.writeBackOk) {
-          const doneKey = getTaskCardId(result);
-          scannedTasks = scannedTasks.filter((t) => getTaskCardId(t) !== doneKey);
-          chrome.storage.local.set({
-            cachedScannedTasks: scannedTasks,
-            cachedScannedAt: scannedTasks.length > 0 ? Date.now() : 0,
-          }).catch(() => {});
-          // 复选框的 data-task-index 指向渲染时的数组下标，数组缩短后必须重绘，
-          // 否则后续勾选会把索引错位到相邻行，发错账号。
+      }
+      if (published && result.writeBackOk) {
+        const doneKey = getTaskCardId(result);
+        const removed = removeScannedTasksByIds(new Set([doneKey]));
+        if (removed > 0 || card) {
           renderTaskList(scannedTasks);
         }
       }
@@ -2909,7 +3696,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (err) {
       appendLog(`通讯异常: ${err.message}`, "error");
     } finally {
-      if (btnParserRunNow) btnParserRunNow.disabled = false;
       await refreshPipelineControls();
     }
   });
@@ -2923,7 +3709,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (err) {
       appendLog(`停止失败: ${err.message}`, "error");
     } finally {
-      if (btnParserRunNow) btnParserRunNow.disabled = false;
       await refreshPipelineControls();
     }
   }
@@ -2932,8 +3717,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   btnGlobalStop?.addEventListener("click", handleStopPipelineClick);
 
   // ── 12. 定时队列全局一键暂停 / 恢复控制器 ──
-  async function updateSchedulePauseUI() {
-    const { schedulePaused = false } = await chrome.storage.local.get(["schedulePaused"]);
+  async function updateSchedulePauseUI(pausedOverride = null) {
+    const schedulePaused = typeof pausedOverride === "boolean"
+      ? pausedOverride
+      : Boolean((await chrome.storage.local.get(["schedulePaused"]))?.schedulePaused);
+    initialSchedulePausedFlag = schedulePaused;
     if (btnTogglePauseSched) {
       if (schedulePaused) {
         btnTogglePauseSched.textContent = "▶ 恢复定时";
@@ -3061,7 +3849,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (currentLedgerFilter === "doc" && !isLedgerDocSource(item)) return false;
       if (currentLedgerFilter === "parser" && isLedgerDocSource(item)) return false;
       if (currentLedgerFilter === "writeback_fail" && !isLedgerPendingIssue(item)) return false;
-      if (currentLedgerFilter === "dry_draft" && item.mode === "真实发布") return false;
+      if (currentLedgerFilter === "dry_draft" && (item.mode === "真实发布" || item.mode === "散列发布")) return false;
       if (docFilter !== "all" && (item.docName || "任务解析") !== docFilter) return false;
       if (acctFilter !== "all" && (item.account || "默认账号") !== acctFilter) return false;
       if (query) {
@@ -3074,8 +3862,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  let ledgerVisibleLimit = 60;
   ledgerFilterChips.forEach((chip) => {
     chip.addEventListener("click", () => {
+      ledgerVisibleLimit = 60;
       ledgerFilterChips.forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       currentLedgerFilter = chip.dataset.ledgerFilter || "all";
@@ -3095,41 +3885,66 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  let ledgerRenderSeq = 0;
   async function renderLedgerList() {
     if (!ledgerListContainer) return;
+    const seq = ++ledgerRenderSeq;
     const publishLedger = await getVisibleLedger();
+    if (seq !== ledgerRenderSeq) return;
+
+    // 保留用户正在输入的补录链接/单元格草稿，避免后台广播重绘冲掉输入内容
+    const savedManualUrls = new Map();
+    const savedRetryCells = new Map();
+    ledgerListContainer.querySelectorAll(".ledger-manual-url[data-ledger-id]").forEach((inp) => {
+      if (inp.value) savedManualUrls.set(inp.dataset.ledgerId, inp.value);
+    });
+    ledgerListContainer.querySelectorAll(".ledger-retry-cell[data-ledger-id]").forEach((inp) => {
+      if (inp.value) savedRetryCells.set(inp.dataset.ledgerId, inp.value);
+    });
 
     // 填充文档筛选下拉框
     if (ledgerDocFilter) {
-      const docNames = Array.from(new Set(publishLedger.map((i) => i.docName || "任务解析")));
-      const curVal = ledgerDocFilter.value;
-      ledgerDocFilter.innerHTML = `<option value="all">📑 全部来源文档 (${publishLedger.length})</option>`;
-      docNames.forEach((name) => {
-        const count = publishLedger.filter((i) => (i.docName || "任务解析") === name).length;
-        ledgerDocFilter.innerHTML += `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`;
+      const docCounts = new Map();
+      publishLedger.forEach((i) => {
+        const name = i.docName || "任务解析";
+        docCounts.set(name, (docCounts.get(name) || 0) + 1);
       });
-      ledgerDocFilter.value = (curVal && docNames.includes(curVal)) ? curVal : "all";
+      const curVal = ledgerDocFilter.value;
+      const docOpts = [`<option value="all">📑 全部来源文档 (${publishLedger.length})</option>`];
+      docCounts.forEach((count, name) => {
+        docOpts.push(`<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`);
+      });
+      ledgerDocFilter.innerHTML = docOpts.join("");
+      ledgerDocFilter.value = (curVal && docCounts.has(curVal)) ? curVal : "all";
     }
 
     // 填充账号筛选下拉框
     if (ledgerAccountFilter) {
-      const acctNames = Array.from(new Set(publishLedger.map((i) => i.account || "默认账号")));
-      const curAcct = ledgerAccountFilter.value;
-      ledgerAccountFilter.innerHTML = `<option value="all">👤 全部账号 (${acctNames.length})</option>`;
-      acctNames.forEach((name) => {
-        const count = publishLedger.filter((i) => (i.account || "默认账号") === name).length;
-        ledgerAccountFilter.innerHTML += `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`;
+      const acctCounts = new Map();
+      publishLedger.forEach((i) => {
+        const name = i.account || "默认账号";
+        acctCounts.set(name, (acctCounts.get(name) || 0) + 1);
       });
-      ledgerAccountFilter.value = (curAcct && acctNames.includes(curAcct)) ? curAcct : "all";
+      const curAcct = ledgerAccountFilter.value;
+      const acctOpts = [`<option value="all">👤 全部账号 (${acctCounts.size})</option>`];
+      acctCounts.forEach((count, name) => {
+        acctOpts.push(`<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`);
+      });
+      ledgerAccountFilter.innerHTML = acctOpts.join("");
+      ledgerAccountFilter.value = (curAcct && acctCounts.has(curAcct)) ? curAcct : "all";
     }
 
-    // 更新“待处理”芯片角标数量
+    // 更新“待处理”芯片角标数量与一键清空按钮
     const pendingIssueCount = publishLedger.filter(isLedgerPendingIssue).length;
     ledgerFilterChips.forEach((chip) => {
       if (chip.dataset?.ledgerFilter === "writeback_fail") {
         chip.textContent = pendingIssueCount > 0 ? `⚠️ 待处理 (${pendingIssueCount})` : "⚠️ 待处理";
       }
     });
+    if (btnClearPendingLedger) {
+      btnClearPendingLedger.style.display = pendingIssueCount > 0 ? "inline-flex" : "none";
+      btnClearPendingLedger.textContent = pendingIssueCount > 0 ? `🧹 清空待处理 (${pendingIssueCount})` : "🧹 清空待处理";
+    }
 
     const filtered = filterLedgerItems(publishLedger);
 
@@ -3155,11 +3970,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? `<button type="button" class="sched-btn-clean btn-copy-ledger-item" data-idx="${idx}" title="复制账号名和博文链接">📋 账号+链接</button>`
         : "";
       const canRetryWriteBack = item.mode === "真实发布" && item.postUrl && !item.writeBackOk && item.targetCell && item.targetCell !== "-" && item.docUrl;
+      const retryCellVal = (item.id && savedRetryCells.has(item.id)) ? savedRetryCells.get(item.id) : item.targetCell;
       const retryWriteBackBtnHtml = canRetryWriteBack
-        ? `<input type="text" class="doc-slot-col-input ledger-retry-cell" data-idx="${idx}" maxlength="8" value="${escapeHtml(item.targetCell)}" title="可修改补写单元格（如 H9）" style="width:40px;"><button type="button" class="sched-btn-clean primary btn-retry-ledger-writeback" data-idx="${idx}">📝 补写文档</button>`
+        ? `<input type="text" class="doc-slot-col-input ledger-retry-cell" data-idx="${idx}" data-ledger-id="${escapeHtml(item.id || "")}" maxlength="8" value="${escapeHtml(retryCellVal)}" title="可修改补写单元格（如 H9）" style="width:40px;"><button type="button" class="sched-btn-clean primary btn-retry-ledger-writeback" data-idx="${idx}">📝 补写文档</button>`
         : "";
+      const hasDocTargetForManual = Boolean(item.docUrl && item.targetCell && item.targetCell !== "-");
+      const savedManualVal = (item.id && savedManualUrls.has(item.id)) ? savedManualUrls.get(item.id) : "";
       const manualReceiptHtml = item.id && item.mode === "真实发布" && item.submittedWithoutReceipt && !item.postUrl
-        ? `<div style="display:flex;gap:6px;margin:8px 0;"><input class="ledger-manual-url" type="url" placeholder="粘贴已发布微博链接" aria-label="微博链接" style="flex:1;min-width:0;"><button type="button" class="sched-btn-clean primary btn-manual-receipt" data-idx="${idx}">保存并补写</button></div>`
+        ? `<div style="display:flex;gap:6px;margin:8px 0;"><input class="ledger-manual-url" data-ledger-id="${escapeHtml(item.id)}" type="url" value="${escapeHtml(savedManualVal)}" placeholder="粘贴已发布微博链接" aria-label="微博链接" style="flex:1;min-width:0;"><button type="button" class="sched-btn-clean primary btn-manual-receipt" data-idx="${idx}">${hasDocTargetForManual ? "保存并补写" : "保存链接"}</button></div>`
         : "";
       const resolvePendingHtml = item.id && item.mode === "真实发布" && item.submittedWithoutReceipt && !item.postUrl
         ? `<button type="button" class="sched-btn-clean btn-resolve-pending" data-idx="${idx}" title="仅在你已到中台确认该账号确实没有发布成功时使用">✅ 已核实未发布，解除阻断</button>`
@@ -3175,12 +3993,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             <div class="sched-card-left-meta">
               <span class="sched-acct-name">👤 ${escapeHtml(item.account || "默认账号")}</span>
               ${sourceBadgeHtml}
-              <span class="sched-sub-meta">${escapeHtml(item.docName || "任务解析")} · 行 ${item.row || "-"}</span>
+              <span class="sched-sub-meta">${escapeHtml(item.docName || "任务解析")} · 行 ${escapeHtml(item.row || "-")}</span>
               <span class="sched-sub-meta">[${escapeHtml(item.trigger || "即时")}]</span>
             </div>
             <div class="sched-card-right-status">
               <span class="sched-time-text">🕒 ${escapeHtml(item.time || "")}</span>
-              <span class="sched-status-pill ${item.mode === "真实发布" ? "done" : "pending"}">${escapeHtml(item.mode || "发布")}</span>
+              <span class="sched-status-pill ${(item.mode === "真实发布" || item.mode === "散列发布") ? "done" : "pending"}">${escapeHtml(item.mode || "发布")}</span>
             </div>
           </div>
           <div class="sched-card-content ledger-content-toggle" data-idx="${idx}" title="点击切换完整正文">${escapeHtml(item.contentSummary || item.fullContent || item.content || "")}</div>
@@ -3190,7 +4008,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           ${writeBackWarnHtml}
           <div class="sched-card-footer" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <div class="sched-card-tags">
-              ${sanitizeHttpUrl(item.postUrl) ? `<a href="${escapeHtml(sanitizeHttpUrl(item.postUrl))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.postUrl)}" style="color:var(--primary);text-decoration:none;font-weight:600;">🔗 查看微博 ↗</a>` : `<span style="color:var(--text-sub);font-size:11px;">${item.submittedWithoutReceipt ? "待人工核对链接" : "无链接（演练/草稿）"}</span>`}
+              ${sanitizeHttpUrl(item.postUrl) ? `<a href="${escapeHtml(sanitizeHttpUrl(item.postUrl))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.postUrl)}" style="color:var(--primary);text-decoration:none;font-weight:600;">🔗 查看微博 ↗</a>` : `<span style="color:var(--text-sub);font-size:11px;">${item.submittedWithoutReceipt ? "待人工核对链接" : item.mode === "散列发布" ? "散列发布（无需取链）" : "无链接（演练/草稿）"}</span>`}
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
               ${retryWriteBackBtnHtml}
@@ -3203,6 +4021,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       return card;
     };
 
+    const ledgerFrag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const ledgerTarget = ledgerFrag || ledgerListContainer;
     const groupMode = ledgerGroupMode?.value || "time";
     if (groupMode === "doc" || groupMode === "date") {
       const groups = new Map();
@@ -3265,13 +4085,29 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         wrap.appendChild(header);
         wrap.appendChild(body);
-        ledgerListContainer.appendChild(wrap);
+        ledgerTarget.appendChild(wrap);
       });
     } else {
-      filtered.forEach((item, idx) => {
-        ledgerListContainer.appendChild(buildLedgerCard(item, idx));
+      const visibleSlice = isBrowserPaint && filtered.length > ledgerVisibleLimit
+        ? filtered.slice(0, ledgerVisibleLimit)
+        : filtered;
+      visibleSlice.forEach((item, idx) => {
+        ledgerTarget.appendChild(buildLedgerCard(item, idx));
       });
+      if (visibleSlice.length < filtered.length) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "btn-sm btn-outline";
+        moreBtn.style.cssText = "width:100%;margin-top:6px;";
+        moreBtn.textContent = `🔽 显示更多记录（已显示 ${visibleSlice.length} / ${filtered.length} 条）`;
+        moreBtn.addEventListener("click", () => {
+          ledgerVisibleLimit += 120;
+          renderLedgerList();
+        });
+        ledgerTarget.appendChild(moreBtn);
+      }
     }
+    if (ledgerFrag) ledgerListContainer.appendChild(ledgerFrag);
 
     ledgerListContainer.querySelectorAll(".ledger-content-toggle").forEach((el) => {
       el.addEventListener("click", () => {
@@ -3322,6 +4158,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (!item) return;
         const cellInput = btn.parentElement?.querySelector?.(".ledger-retry-cell");
         const overrideTargetCell = String(cellInput?.value || "").trim().toUpperCase();
+        if (overrideTargetCell && !/^[A-Z]+[1-9]\d*$/.test(overrideTargetCell)) {
+          appendLog(`补写失败: 目标单元格坐标无效 (${overrideTargetCell})，示例格式为 H9`, "error");
+          return;
+        }
         btn.disabled = true;
         btn.textContent = "⏳ 补写中...";
         try {
@@ -3442,7 +4282,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     a.href = url;
     a.download = `weibo_publish_ledger_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     appendLog(`✅ 发博记录已成功导出为 CSV (共 ${publishLedger.length} 条记录)`, "success");
   });
 
@@ -3465,6 +4305,23 @@ document.addEventListener("DOMContentLoaded", async () => {
       appendLog(`已清空历史发博记录界面，保留 ${response.retained} 条待核对或未回写记录`, "info");
     } catch (error) {
       appendLog(`清空发博记录失败: ${error?.message || String(error)}`, "error");
+    }
+  });
+
+  btnClearPendingLedger?.addEventListener("click", async () => {
+    if (!confirm("确定要一键清空全部待处理记录（含待核对回执与未回写记录）吗？\n清空后将同时解除对应防重阻断且无法恢复，请确保已自行核对。")) return;
+    btnClearPendingLedger.disabled = true;
+    try {
+      const response = await chrome.runtime.sendMessage({ action: "CLEAR_PENDING_RECEIPTS" });
+      if (!response?.ok) throw new Error(response?.error || "清空待处理记录失败");
+      await renderLedgerList();
+      scheduleRefreshPendingActionCenter(0);
+      const skippedNote = response.skippedActive > 0 ? `（保留 ${response.skippedActive} 条正在发布中记录）` : "";
+      appendLog(`🧹 已一键清空 ${response.cleared || 0} 条待处理记录${skippedNote}`, "info");
+    } catch (error) {
+      appendLog(`清空待处理记录失败: ${error?.message || String(error)}`, "error");
+    } finally {
+      btnClearPendingLedger.disabled = false;
     }
   });
 
@@ -3845,20 +4702,17 @@ document.addEventListener("DOMContentLoaded", async () => {
       return val;
     };
     if (aliases && aliases[clean]) {
-      const hit = resolveIfEnabled(aliases[clean]);
-      if (hit) return hit;
+      return resolveIfEnabled(aliases[clean]);
     }
     const lower = clean.toLowerCase();
     for (const [k, v] of Object.entries(aliases || {})) {
       if (lower === k.toLowerCase()) {
-        const hit = resolveIfEnabled(v);
-        if (hit) return hit;
+        return resolveIfEnabled(v);
       }
     }
     for (const [k, v] of Object.entries(BUILTIN_OFFICIAL_ALIASES)) {
       if (lower === k.toLowerCase()) {
-        const hit = resolveIfEnabled(v);
-        if (hit) return hit;
+        return resolveIfEnabled(v);
       }
     }
     for (const official of getActiveOfficialAccounts()) {
@@ -3976,12 +4830,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     return 0;
   }
 
+  const SMALL_ALL_RE = /(?:其他所有|其余所有|其他全部|全部|所有|其余|剩下的?)\s*小号/;
+  const SMALL_COUNT_BEFORE_RE = /(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名)?\s*小号/;
+  const SMALL_COUNT_AFTER_RE = /小号(?:[^0-9一二两三四五六七八九十\n]{0,4})?(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名|条)?/;
+  const DISPATCH_DUTY_MENTION_RE = /@\s*[^\s、，,：:。！!~～)）；;]*值班(?:老师)?/;
+  const DISPATCH_ACTION_CUE_RE = /(?:辛苦|麻烦|劳驾|拜托|帮忙|帮我|谢谢|感谢|值班|老师|安排|散列|错峰|分批|分散|轮流|批量|原发|直发|主发|转评|评转|仅转发|仅原发|转发博文|转发微博|转发评论|转发并评论|发布投票|发投票|补发|加发|多发|同步发|带图发|配图发|图文发|视频发|定时发|直接发|切一下|换一下|切换|切|换|挑|选|抽|推一下|推一波|走一波|发一下|发下|发吧|发这条|发微博|发稿|发布|转发)/;
+  const DISPATCH_STRONG_CUE_RE = /(?:辛苦|麻烦|劳驾|拜托|帮忙|帮我|谢谢|感谢|老师|安排|散列|错峰|分批|原发|直发|转评|评转|仅转发|仅原发|发布投票|发投票|发一下|发下|发吧|发这条|发微博|发稿|转发博文|转发微博|转发评论|转发并评论|切换|带图|配图|补发|加发|推一下|推一波|走一波)/;
+
   function extractAccountsFromLine(line, aliases) {
     const text = normalizeUnicodeSpaces(line);
     const found = [];
     const numPat = "(?:\\d+|[一二两三四五六七八九十]+)";
+    const hasSmallAccountsIntent =
+      SMALL_COUNT_BEFORE_RE.test(text) ||
+      SMALL_COUNT_AFTER_RE.test(text) ||
+      SMALL_ALL_RE.test(text);
     const hasSmallAccountsOnly =
-      new RegExp(`(?:${numPat}\\s*(?:个)?\\s*小号|(?:其他所有|全部)\\s*小号)`).test(text) &&
+      hasSmallAccountsIntent &&
       !/大号/.test(text) &&
       !new RegExp(`[+＋]\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text) &&
       !new RegExp(`(?:和|与|跟|及|加上|带着|以及|还有|另外)\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text);
@@ -4031,14 +4896,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
-    // 4. 支持 "+其他所有小号" / "+全部小号" / "N个小号" / "N小号" 随机抽号（对齐 instant.html:6890-6908）
+    // 4. 支持 "+其他所有小号" / "+全部小号" / "N个小号" / "小号切N个" 随机抽号（对齐 instant.html:6890-6908）
     const pool = getActiveOfficialAccounts().filter((n) => n !== "新浪热点" && n !== "新浪军事" && !found.includes(n));
-    if (/[+＋]\s*(?:其他所有|全部)小号/.test(text)) {
+    if (new RegExp(`(?:[+＋]\\s*)?${SMALL_ALL_RE.source}`).test(text)) {
       for (const n of pool) {
         if (!found.includes(n)) found.push(n);
       }
     } else {
-      const smallMatch = text.match(/(\d+|[一二两三四五六七八九十]+)\s*(?:个)?\s*小号/);
+      const smallMatch = text.match(SMALL_COUNT_BEFORE_RE) || text.match(SMALL_COUNT_AFTER_RE);
       const smallCount = smallMatch ? parseSmallAccountCountToken(smallMatch[1]) : 0;
       if (smallCount > 0 && pool.length > 0) {
         const shuffled = [...pool];
@@ -4076,28 +4941,64 @@ document.addEventListener("DOMContentLoaded", async () => {
     const hasAccountHint = /(?:@|大号|小号|^(?:位置|账号|发稿账号|发博账号|微博账号|发布账号|账户)[：:])/i.test(text);
     const { keysSorted } = buildKnownAccountLookup(aliases);
     let residue = text;
+    let matchedKnownAccount = false;
     for (const k of keysSorted) {
-      residue = residue.replace(new RegExp(`@?\\s*${escapeRegExpStr(k)}`, "gi"), " ");
+      const keyRe = new RegExp(`@?\\s*${escapeRegExpStr(k)}`, "gi");
+      if (keyRe.test(residue)) {
+        matchedKnownAccount = true;
+        residue = residue.replace(new RegExp(`@?\\s*${escapeRegExpStr(k)}`, "gi"), " ");
+      }
     }
     residue = residue
-      .replace(/@\s*[^\s、，,：:]+/g, (m) => (hasAccountHint && /值班$/.test(m) ? " " : m))
-      .replace(/[+＋]?\s*(?:\d+|[一二两三四五六七八九十]+)\s*(?:个)?\s*小号/g, " ")
-      .replace(/[+＋]?\s*(?:其他所有|全部)?\s*小号/g, " ")
+      .replace(/@\s*[^\s、，,：:]+/g, (m) => (hasAccountHint && /值班(?:老师)?$/.test(m) ? " " : m))
+      .replace(new RegExp(`[+＋]?\\s*${SMALL_COUNT_BEFORE_RE.source}`, "g"), " ")
+      .replace(new RegExp(SMALL_COUNT_AFTER_RE.source, "g"), " ")
+      .replace(new RegExp(`[+＋]?\\s*${SMALL_ALL_RE.source}`, "g"), " ")
+      .replace(/[+＋]?\s*小号/g, " ")
       .replace(/[+＋]?\s*大号/g, " ")
+      .replace(/\d{1,2}\s*[点时:：]\s*\d{0,2}\s*分?|今天|明天|今晚|今早|上午|中午|下午|晚上|晚点|马上|尽快|抓紧|立即|现在|稍后|待会|一会/g, " ")
       .replace(/\b\d+\b/g, " ")
-      .replace(/值班老师|值班|辛苦了|辛苦|老师|以上|麻烦|请|谢谢|查收|劳驾|帮忙|一起|各自|分别|同步|随机|散列|分批|分散|错峰|轮流|批量|同时|全矩阵|矩阵|另外|以及|还有|加上|带着|发布投票|发投票|投票|原发|直发|主发|发布|发稿吧|发稿|发微博|发一下|发下|发吧|发这条|安排下|安排|账号|仅转发|仅原发|转发评论|转发并评论|转发博文|转发微博|转发|转评|评转|评论|博文|微博|和|与|跟|及|再|并|都|仅|发|下|一下|了|吧/g, " ")
+      .replace(/值班老师|值班|辛苦了|辛苦|老师|以上|麻烦|请|谢谢|感谢|劳驾|拜托|帮忙|帮我|查收|一起|各自|分别|同步|随机|散列|分批|分散|错峰|轮流|批量|同时|全矩阵|矩阵|另外|以及|还有|加上|带着|顺便|切一下|换一下|切换|切|换|挑|选|抽|用|上|来|带图|配图|图文|视频|推一下|推一波|走一波|补发|加发|多发|定时|直接|各位|两位|几位|这条|这个|一下|发布投票|发投票|投票|原发|直发|主发|发布|发稿吧|发稿|发微博|发一下|发下|发吧|发这条|安排下|安排|账号|仅转发|仅原发|转发评论|转发并评论|转发博文|转发微博|转发|转评|评转|评论|博文|微博|和|与|跟|及|再|并|都|仅|发|下|了|吧|个|家|条|哈|呀|哦|啦|呢|呗|亲|宝/g, " ")
       .replace(/[、，,\s:：;；。.!！？?~\-—_+＋()（）[\]【】]/g, "")
       .trim();
 
-    if (!residue && hasAccountHint) return true;
+    const hasAnyAccountSignal = hasAccountHint || matchedKnownAccount;
 
+    // 1. 精确零残留
+    if (!residue && hasAnyAccountSignal) return true;
+
+    // 2. 含 @值班 / @值班老师 的群内派单呼叫行（天然对口语表达免疫）
+    if (DISPATCH_DUTY_MENTION_RE.test(text) && text.length <= 80) return true;
+
+    // 3. 显式号池指令（如 “切换3小号发”、“挑3个小号推一波”、“大号+换2小号发”）
+    const hasExplicitSmallPool =
+      SMALL_COUNT_BEFORE_RE.test(text) ||
+      SMALL_COUNT_AFTER_RE.test(text) ||
+      SMALL_ALL_RE.test(text) ||
+      /[+＋]\s*小号/.test(text);
+    const hasBigWithDispatch = /大号/.test(text) && (DISPATCH_ACTION_CUE_RE.test(text) || /[+＋@]/.test(text));
+    if (
+      (hasExplicitSmallPool || hasBigWithDispatch) &&
+      text.length <= 65 &&
+      ((DISPATCH_ACTION_CUE_RE.test(text) && residue.length <= 10) || residue.length <= 4)
+    ) {
+      return true;
+    }
+
+    // 4. 显式 @账号 或已知账号 + 强派单动作词，允许少量未收录口语词残留
+    if (hasAnyAccountSignal && DISPATCH_STRONG_CUE_RE.test(text) && text.length <= 55 && residue.length <= 6) {
+      return true;
+    }
+
+    // 5. 纯账号前导且无剩余正文
     const leading = parseLeadingAccountDirective(text, aliases);
     if (leading && !leading.content) return true;
 
+    // 6. 无账号的客套/动作结尾行（如“辛苦老师帮忙切换发布~”）
     return (
       text.length <= 35 &&
-      /^(?:辛苦|麻烦|请|劳驾|谢谢|安排|发一下|发下|发这条|转发评论)/.test(text) &&
-      /(辛苦|老师|发布|发稿|发吧|发下|发一下|安排下|发微博|发这条|转发评论|谢谢|劳驾)[~！!：:]*$/.test(text)
+      /^(?:辛苦|麻烦|劳驾|拜托|帮忙|谢谢|感谢|请(?:老师|各位|帮忙|发|转|安排)|安排|发一下|发下|发这条|转发评论)/.test(text) &&
+      /(?:辛苦|老师|发布|发稿|发吧|发下|发一下|安排下|安排|发微博|发这条|转发评论|转发|切换|推一下|走一波|谢谢|感谢|劳驾|哈|呀|哦|啦|呢|呗|发)[~～！!：:。]*$/.test(text)
     );
   }
 
@@ -4302,10 +5203,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     // 对齐原系统 instant.html:7197-7228：优先识别转发链接及转发评论意图，剥离头部推广说明
     let repostUrl = "";
     let commentOriginal = false;
+    let leadingRepostAccounts = [];
     let effectiveText = cleanedRaw;
     let repostMatch = cleanedRaw.match(/(?:转发链接|微博链接|原博链接|原微博链接|转发)[：:]\s*(https?:\/\/\S+)/i);
     if (repostMatch) {
       repostUrl = repostMatch[1].trim();
+      const prefixBeforeRepost = cleanedRaw.slice(0, repostMatch.index).trim();
+      if (prefixBeforeRepost) {
+        for (const pLine of prefixBeforeRepost.split("\n").map((l) => l.trim()).filter(Boolean)) {
+          for (const a of extractAccountsFromLine(pLine, aliases)) {
+            if (!leadingRepostAccounts.includes(a)) leadingRepostAccounts.push(a);
+          }
+        }
+      }
       const markerMatch = cleanedRaw.match(/(?:转发文案|转发内容|转发理由|文案)[：:]/);
       effectiveText = markerMatch
         ? cleanedRaw.slice(markerMatch.index + markerMatch[0].length).trim()
@@ -4319,6 +5229,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           const isUrlAtStart = linesCheck[0].includes(urlMatch[0]) || (linesCheck.length > 1 && linesCheck[1].includes(urlMatch[0]));
           if (isUrlAtStart || (isRepostIntent && linesCheck.slice(0, 3).some((l) => l.includes(urlMatch[0])))) {
             repostUrl = urlMatch[0].trim();
+            const prefixBeforeUrl = cleanedRaw.slice(0, urlMatch.index).trim();
+            if (prefixBeforeUrl) {
+              for (const pLine of prefixBeforeUrl.split("\n").map((l) => l.trim()).filter(Boolean)) {
+                for (const a of extractAccountsFromLine(pLine, aliases)) {
+                  if (!leadingRepostAccounts.includes(a)) leadingRepostAccounts.push(a);
+                }
+              }
+            }
             effectiveText = cleanedRaw.slice(urlMatch.index + urlMatch[0].length).trim();
           }
         }
@@ -4450,13 +5368,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       const body = poll && poll.cleanContent ? poll.cleanContent : grp.contentLines.join("\n").trim();
       if (!body) return;
 
-      const acctList = grp.accounts.length > 0 ? grp.accounts : [""];
+      const acctList = grp.accounts.length > 0
+        ? grp.accounts
+        : (leadingRepostAccounts.length > 0 ? leadingRepostAccounts : [""]);
       acctList.forEach((acct) => {
         finalTasks.push({
           id: `parsed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           account: acct,
           content: body,
-          poll: poll ? { title: poll.title, options: poll.options, days: poll.days } : null,
+          poll: poll ? { title: poll.title, options: [...poll.options], days: poll.days } : null,
           repostUrl: repostUrl || "",
           commentOriginal: !!commentOriginal,
           scatterPublish: !!grp.scatterPublish,
@@ -4474,13 +5394,400 @@ document.addEventListener("DOMContentLoaded", async () => {
     return finalTasks;
   }
 
+  let parsedDraftSaveTimer = null;
+
+  function isSupportedUploadImageFile(file) {
+    if (!file) return false;
+    const mime = String(file.type || "").toLowerCase();
+    if (mime) {
+      if (mime === "image/svg+xml") return false;
+      if (/^image\/(?:png|jpeg|jpg|webp|gif|bmp|x-ms-bmp)$/i.test(mime)) return true;
+      return false;
+    }
+    return /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(String(file.name || ""));
+  }
+
+  function guessMimeFromFile(file) {
+    if (file && /^image\/[a-z0-9.+-]+$/i.test(file.type || "")) return file.type.toLowerCase();
+    const name = String(file?.name || "").toLowerCase();
+    if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+    if (name.endsWith(".webp")) return "image/webp";
+    if (name.endsWith(".gif")) return "image/gif";
+    if (name.endsWith(".bmp")) return "image/bmp";
+    return "image/png";
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve) => {
+      if (typeof FileReader !== "function") {
+        resolve("");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => resolve("");
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function normalizeUploadImageFile(file) {
+    const rawDataUrl = await readFileAsDataUrl(file);
+    if (!rawDataUrl || !/^data:image\//i.test(rawDataUrl)) return null;
+    const rawMime = rawDataUrl.match(/^data:(image\/[a-z0-9.+-]+);/i)?.[1]?.toLowerCase() || guessMimeFromFile(file);
+    if (rawMime === "image/svg+xml") return null;
+    const filename = String(file?.name || "").trim() || `image_${Date.now()}.png`;
+    const isBmp = rawMime === "image/bmp" || rawMime === "image/x-ms-bmp";
+    if (
+      rawMime === "image/gif" ||
+      (!isBmp && Number(file?.size || 0) <= 1.5 * 1024 * 1024) ||
+      typeof createImageBitmap !== "function" ||
+      typeof document?.createElement !== "function"
+    ) {
+      return { dataUrl: rawDataUrl, mime: rawMime, filename };
+    }
+    try {
+      const bitmap = await createImageBitmap(file);
+      const maxDim = 2048;
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width || 1, bitmap.height || 1));
+      if (!isBmp && scale >= 1 && Number(file?.size || 0) <= 3.5 * 1024 * 1024) {
+        bitmap.close?.();
+        return { dataUrl: rawDataUrl, mime: rawMime, filename };
+      }
+      const canvas = document.createElement("canvas");
+      const ctx = canvas?.getContext?.("2d");
+      if (!ctx) {
+        bitmap.close?.();
+        return { dataUrl: rawDataUrl, mime: rawMime, filename };
+      }
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close?.();
+      const outDataUrl = canvas.toDataURL("image/jpeg", 0.9);
+      if (outDataUrl && outDataUrl.startsWith("data:image/") && (isBmp || outDataUrl.length < rawDataUrl.length)) {
+        const nextName = filename.replace(/\.[^.]+$/, "") + ".jpg";
+        return { dataUrl: outDataUrl, mime: "image/jpeg", filename: nextName };
+      }
+    } catch (_) {}
+    return { dataUrl: rawDataUrl, mime: rawMime, filename };
+  }
+
+  async function saveLocalImageAssets(files) {
+    const validFiles = Array.from(files || []).filter(isSupportedUploadImageFile);
+    if (!validFiles.length) return [];
+    const savedItems = [];
+    const storagePayload = {};
+    const newIndexEntries = [];
+    const now = Date.now();
+    for (let i = 0; i < validFiles.length; i++) {
+      const file = validFiles[i];
+      const normalized = await normalizeUploadImageFile(file);
+      if (!normalized || !normalized.dataUrl) continue;
+      const id = `img_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+      const url = `${LOCAL_IMG_URI_PREFIX}${id}`;
+      const storageKey = `${LOCAL_IMG_STORAGE_PREFIX}${id}`;
+      storagePayload[storageKey] = {
+        id,
+        filename: normalized.filename,
+        mime: normalized.mime,
+        dataUrl: normalized.dataUrl,
+        createdAt: now,
+      };
+      newIndexEntries.push({ id, createdAt: now });
+      previewImageCache.set(url, normalized.dataUrl);
+      localImageMetaCache.set(url, { filename: normalized.filename, mime: normalized.mime });
+      savedItems.push({
+        url,
+        filename: normalized.filename,
+        mime: normalized.mime,
+        size: Number(file.size || 0),
+        lastModified: Number(file.lastModified || 0),
+      });
+    }
+    if (!savedItems.length) return [];
+    const commitPromise = localImageStorageQueue.then(async () => {
+      const existingRes = await chrome.storage.local.get([LOCAL_IMG_INDEX_KEY]).catch(() => ({}));
+      const existingIndex = Array.isArray(existingRes?.[LOCAL_IMG_INDEX_KEY]) ? existingRes[LOCAL_IMG_INDEX_KEY] : [];
+      const seenIds = new Set(existingIndex.map((it) => it?.id).filter(Boolean));
+      const mergedIndex = [...existingIndex, ...newIndexEntries.filter((it) => !seenIds.has(it.id))];
+      storagePayload[LOCAL_IMG_INDEX_KEY] = mergedIndex;
+      await chrome.storage.local.set(storagePayload);
+    });
+    localImageStorageQueue = commitPromise.catch(() => {});
+    await commitPromise;
+    return savedItems;
+  }
+
+  function sanitizeParsedSharedImagesForStorage(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      const url = String(typeof item === "string" ? item : item?.url || "").trim();
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push({
+        url,
+        filename: String(typeof item === "object" && item?.filename ? item.filename : "配图"),
+        mime: String(typeof item === "object" && item?.mime ? item.mime : "image/png"),
+      });
+      if (out.length >= MAX_WEIBO_IMAGES) break;
+    }
+    return out;
+  }
+
+  function sanitizeParsedTasksForStorage(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((t) => t && typeof t === "object")
+      .map((t, idx) => ({
+        id: String(t.id || `parsed_saved_${idx}`),
+        account: String(t.account || "").trim(),
+        content: String(t.content || ""),
+        poll: t.poll && typeof t.poll === "object"
+          ? {
+              title: String(t.poll.title || "").trim() || "参与投票",
+              options: Array.isArray(t.poll.options) ? t.poll.options.map((o) => String(o || "")) : [],
+              days: Number(t.poll.days) || 30,
+            }
+          : null,
+        repostUrl: String(t.repostUrl || ""),
+        commentOriginal: !!t.commentOriginal,
+        scatterPublish: !!t.scatterPublish,
+        imgUrls: sanitizeImgUrlsList(t.imgUrls),
+        docName: String(t.docName || "任务解析"),
+        row: String(t.row || `${idx + 1}`),
+        targetCell: String(t.targetCell || "-"),
+      }));
+  }
+
+  function clearParsedTasksDraftStorage() {
+    if (parsedDraftSaveTimer) {
+      clearTimeout(parsedDraftSaveTimer);
+      parsedDraftSaveTimer = null;
+    }
+    try {
+      Promise.resolve(
+        chrome.storage.local.set({
+          cachedParsedTasks: [],
+          cachedParsedSharedImages: [],
+          cachedParsedInput: "",
+          cachedParsedAt: 0,
+        })
+      ).catch(() => {});
+    } catch (_) {}
+  }
+
+  function saveParsedTasksDraft() {
+    if (parsedDraftSaveTimer) {
+      clearTimeout(parsedDraftSaveTimer);
+      parsedDraftSaveTimer = null;
+    }
+    const rawInput = String(taskParserInput?.value || "");
+    const safeTasks = sanitizeParsedTasksForStorage(parsedTaskGroups);
+    const safeShared = sanitizeParsedSharedImagesForStorage(parserSharedImages);
+    const hasContent = safeTasks.length > 0 || safeShared.length > 0 || rawInput.trim().length > 0;
+    try {
+      Promise.resolve(
+        chrome.storage.local.set({
+          cachedParsedTasks: safeTasks,
+          cachedParsedSharedImages: safeShared,
+          cachedParsedInput: rawInput,
+          cachedParsedAt: hasContent ? Date.now() : 0,
+        })
+      ).catch(() => {});
+    } catch (_) {}
+  }
+
+  function scheduleSaveParsedTasksDraft() {
+    if (parsedDraftSaveTimer) clearTimeout(parsedDraftSaveTimer);
+    parsedDraftSaveTimer = setTimeout(() => {
+      parsedDraftSaveTimer = null;
+      saveParsedTasksDraft();
+    }, 180);
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      if (parsedDraftSaveTimer) saveParsedTasksDraft();
+    });
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && parsedDraftSaveTimer) {
+        saveParsedTasksDraft();
+      }
+    });
+  }
+
+  function renderParserSharedImages() {
+    if (parserImagesHint) {
+      parserImagesHint.textContent = parserSharedImages.length > 0
+        ? `已上传 ${parserSharedImages.length}/${MAX_WEIBO_IMAGES} 张 · 自动同步到全部解析任务`
+        : "支持多选、拖拽或 Ctrl+V 粘贴（最多 9 张，自动同步到全部任务）";
+    }
+    if (btnParserApplySharedImages) {
+      btnParserApplySharedImages.style.display = parserSharedImages.length > 0 && parsedTaskGroups.length > 0 ? "inline-flex" : "none";
+    }
+    if (btnParserClearSharedImages) {
+      btnParserClearSharedImages.style.display = parserSharedImages.length > 0 ? "inline-flex" : "none";
+    }
+    if (!parserSharedThumbsList) return;
+    if (!parserSharedImages.length) {
+      parserSharedThumbsList.style.display = "none";
+      parserSharedThumbsList.innerHTML = "";
+      return;
+    }
+    parserSharedThumbsList.style.display = "flex";
+    parserSharedThumbsList.innerHTML = parserSharedImages.map((item, idx) => {
+      const needsFetch = isLocalImgUrl(item.url) && !previewImageCache.has(item.url);
+      const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(item.url))}" `;
+      return `
+        <div class="hs-thumb-card" title="${escapeHtml(item.filename || `配图 ${idx + 1}`)}（点击放大预览）">
+          <img ${srcAttr}class="task-thumb-img" data-img-index="${idx}" data-raw-url="${escapeHtml(item.url)}" data-needs-fetch="${needsFetch ? "1" : "0"}" alt="${escapeHtml(item.filename || `配图 ${idx + 1}`)}">
+          <span class="parsed-thumb-order">${idx + 1}</span>
+          <button type="button" class="hs-thumb-remove btn-del-shared-img" data-img-url="${escapeHtml(item.url)}" title="移除此通用配图">✕</button>
+        </div>
+      `;
+    }).join("");
+
+    const urls = parserSharedImages.map((it) => it.url).filter(Boolean);
+    bindThumbImages(parserSharedThumbsList, urls, "");
+    parserSharedThumbsList.querySelectorAll(".btn-del-shared-img").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const url = btn.dataset?.imgUrl || "";
+        if (url) removeParserSharedImage(url);
+      });
+    });
+  }
+
+  async function addParserSharedImages(files) {
+    const imageFiles = Array.from(files || []).filter(isSupportedUploadImageFile);
+    if (!imageFiles.length) return [];
+    const dedupFiles = imageFiles.filter((f) => !(
+      f.name && Number(f.size) > 0 && Number(f.lastModified) > 0 &&
+      parserSharedImages.some((it) => it.filename === f.name && it.size === f.size && it.lastModified === f.lastModified)
+    ));
+    if (!dedupFiles.length) return [];
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - parserSharedImages.length);
+    if (remain <= 0) {
+      appendLog("通用配图最多支持 9 张，已达上限", "warn");
+      return [];
+    }
+    const toProcess = dedupFiles.slice(0, remain);
+    if (dedupFiles.length > remain) {
+      appendLog(`单条微博最多 9 张配图，已截取前 ${remain} 张`, "warn");
+    }
+    const gen = parserImageGen;
+    if (parserImagesHint) parserImagesHint.textContent = "⏳ 正在处理配图...";
+    try {
+      const saved = await saveLocalImageAssets(toProcess);
+      if (gen !== parserImageGen) return [];
+      if (!saved.length) return [];
+      parserSharedImages.push(...saved);
+      const addedUrls = saved.map((it) => it.url);
+      if (parsedTaskGroups.length > 0) {
+        parsedTaskGroups.forEach((t) => {
+          t.imgUrls = sanitizeImgUrlsList([...(Array.isArray(t.imgUrls) ? t.imgUrls : []), ...addedUrls]);
+        });
+      }
+      renderParserSharedImages();
+      renderParsedTasksPreview();
+      saveParsedTasksDraft();
+      appendLog(`🖼️ 已上传 ${saved.length} 张配图${parsedTaskGroups.length > 0 ? `并自动同步至全部 ${parsedTaskGroups.length} 条任务` : ""}`, "success");
+      return saved;
+    } catch (err) {
+      appendLog(`配图上传失败: ${err?.message || err}`, "error");
+      return [];
+    } finally {
+      renderParserSharedImages();
+    }
+  }
+
+  function removeParserSharedImage(url) {
+    const targetUrl = String(url || "").trim();
+    if (!targetUrl) return;
+    parserSharedImages = parserSharedImages.filter((it) => it.url !== targetUrl);
+    parsedTaskGroups.forEach((t) => {
+      if (Array.isArray(t.imgUrls)) {
+        t.imgUrls = t.imgUrls.filter((u) => u !== targetUrl);
+      }
+    });
+    renderParserSharedImages();
+    renderParsedTasksPreview();
+    saveParsedTasksDraft();
+  }
+
+  function clearParserSharedImages() {
+    parserImageGen += 1;
+    const removedSet = new Set(parserSharedImages.map((it) => it.url));
+    parserSharedImages = [];
+    if (removedSet.size > 0) {
+      parsedTaskGroups.forEach((t) => {
+        if (Array.isArray(t.imgUrls)) {
+          t.imgUrls = t.imgUrls.filter((u) => !removedSet.has(u));
+        }
+      });
+    }
+    renderParserSharedImages();
+    renderParsedTasksPreview();
+    saveParsedTasksDraft();
+  }
+
+  function applySharedImagesToAllParsedTasks() {
+    if (!parserSharedImages.length || !parsedTaskGroups.length) return;
+    const sharedUrls = parserSharedImages.map((it) => it.url).filter(Boolean).slice(0, MAX_WEIBO_IMAGES);
+    parsedTaskGroups.forEach((t) => {
+      t.imgUrls = [...sharedUrls];
+    });
+    renderParsedTasksPreview();
+    saveParsedTasksDraft();
+    appendLog(`📌 已将 ${sharedUrls.length} 张通用配图同步覆盖到全部 ${parsedTaskGroups.length} 条任务`, "success");
+  }
+
+  async function addImagesToParsedTask(idx, files) {
+    const task = parsedTaskGroups[idx];
+    if (!task) return [];
+    const imageFiles = Array.from(files || []).filter(isSupportedUploadImageFile);
+    if (!imageFiles.length) return [];
+    const currentUrls = sanitizeImgUrlsList(task.imgUrls);
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - currentUrls.length);
+    if (remain <= 0) {
+      appendLog(`第 ${idx + 1} 组任务配图已达 9 张上限`, "warn");
+      return [];
+    }
+    const toProcess = imageFiles.slice(0, remain);
+    if (imageFiles.length > remain) {
+      appendLog(`第 ${idx + 1} 组最多还能添加 ${remain} 张配图，已自动截取`, "warn");
+    }
+    const gen = parserImageGen;
+    try {
+      const saved = await saveLocalImageAssets(toProcess);
+      if (gen !== parserImageGen || !parsedTaskGroups.includes(task)) return [];
+      if (!saved.length) return [];
+      task.imgUrls = sanitizeImgUrlsList([...currentUrls, ...saved.map((it) => it.url)]);
+      renderParsedTasksPreview();
+      saveParsedTasksDraft();
+      appendLog(`🖼️ 已为第 ${idx + 1} 组任务添加 ${saved.length} 张配图`, "success");
+      return saved;
+    } catch (err) {
+      appendLog(`为第 ${idx + 1} 组添加配图失败: ${err?.message || err}`, "error");
+      return [];
+    }
+  }
+
   function renderParsedTasksPreview() {
     if (!parsedTasksPreviewContainer) return;
     if (parserCountBadge) {
       parserCountBadge.textContent = parsedTaskGroups.length > 0 ? `已解析 ${parsedTaskGroups.length} 条任务` : "尚未解析";
+      if (parsedTaskGroups.length === 0) parserCountBadge.title = "";
     }
     if (btnParserToSchedule) btnParserToSchedule.disabled = pipelineRunning || parsedTaskGroups.length === 0;
     if (btnParserRunNow) btnParserRunNow.disabled = pipelineRunning || parsedTaskGroups.length === 0;
+    if (btnParserApplySharedImages) {
+      btnParserApplySharedImages.style.display = parserSharedImages.length > 0 && parsedTaskGroups.length > 0 ? "inline-flex" : "none";
+    }
 
     parsedTasksPreviewContainer.innerHTML = "";
     if (parsedTaskGroups.length === 0) {
@@ -4488,12 +5795,35 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    const parsedFrag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const parsedTarget = parsedFrag || parsedTasksPreviewContainer;
     parsedTaskGroups.forEach((t, idx) => {
       const card = document.createElement("div");
       card.className = "sched-item-card";
+      const imgList = sanitizeImgUrlsList(t.imgUrls);
       const pollTag = t.poll ? `<span class="sched-sub-meta" style="color:var(--primary);border-color:#C7D2FE;">📊 投票(${t.poll.options.length}项)</span>` : "";
       const repostTag = t.repostUrl ? `<span class="sched-sub-meta" style="color:#B45309;border-color:#FDE68A;background:#FEF3C7;">🔁 ${t.commentOriginal ? "转评原博" : "转发原博"}</span>` : "";
       const scatterTag = t.scatterPublish ? `<span class="sched-sub-meta" style="color:#0369A1;border-color:#BAE6FD;background:#E0F2FE;">🔀 散列发布</span>` : "";
+      const imgTag = imgList.length > 0 ? `<span class="sched-sub-meta is-img">🖼️ ${imgList.length}图</span>` : "";
+      const addImgBtnHtml = imgList.length < MAX_WEIBO_IMAGES
+        ? `<button type="button" class="sched-btn-clean btn-add-parsed-img" data-idx="${idx}" title="为该任务添加本地配图（最多9张）">🖼️${imgList.length > 0 ? "+" : "配图"}</button>`
+        : "";
+      const parsedImagesHtml = imgList.length > 0 ? `
+        <div class="parsed-task-images-row">
+          ${imgList.map((u, imgIdx) => {
+            const needsFetch = (u.includes("alidocs.dingtalk.com") || isLocalImgUrl(u)) && !previewImageCache.has(u);
+            const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(u))}" `;
+            return `
+              <div class="parsed-thumb-card" title="点击放大预览配图 ${imgIdx + 1}">
+                <img ${srcAttr}class="task-thumb-img" referrerpolicy="no-referrer" data-task-index="${idx}" data-img-index="${imgIdx}" data-raw-url="${escapeHtml(u)}" data-needs-fetch="${needsFetch ? "1" : "0"}">
+                <span class="parsed-thumb-order">${imgIdx + 1}</span>
+                <button type="button" class="hs-thumb-remove btn-del-parsed-img" data-idx="${idx}" data-img-idx="${imgIdx}" title="移除该配图">✕</button>
+              </div>
+            `;
+          }).join("")}
+          ${parsedTaskGroups.length > 1 ? `<button type="button" class="sched-btn-clean btn-sync-parsed-img-all" data-idx="${idx}" title="把这组任务的配图同步应用到全部任务">同步全部</button>` : ""}
+        </div>
+      ` : "";
 
       const pollDetailHtml = t.poll ? `
         <div class="collapsible-box" style="margin: 4px 0 0 0; padding: 6px 8px;">
@@ -4530,30 +5860,85 @@ document.addEventListener("DOMContentLoaded", async () => {
             <div class="sched-card-left-meta">
               <span class="sched-sub-meta">第 ${idx + 1} 组</span>
               <input type="text" class="ui-input parsed-acct-input" data-idx="${idx}" value="${escapeHtml(t.account || "")}" placeholder="填写账号 (留空默认)" style="width: 140px; height: 22px; font-size: 11px; padding: 0 6px;">
-              ${pollTag}${repostTag}${scatterTag}
+              ${pollTag}${repostTag}${scatterTag}${imgTag}
             </div>
             <div class="sched-card-right-status">
+              ${addImgBtnHtml}
               <span class="sched-time-text parsed-char-count" data-idx="${idx}">${t.content.length} 字</span>
               <button type="button" class="sched-btn-clean danger btn-del-parsed" data-idx="${idx}" title="移除此条">✕</button>
             </div>
           </div>
-          <textarea class="ui-input parsed-content-input" data-idx="${idx}" rows="3" style="width:100%; font-size:11.5px; line-height:1.45; padding:4px 6px; resize:vertical; margin-top:4px;">${escapeHtml(t.content)}</textarea>
+          <textarea class="ui-textarea parsed-content-input" data-idx="${idx}" rows="3" style="width:100%; font-size:11.5px; line-height:1.45; padding:4px 6px; resize:vertical; margin-top:4px;">${escapeHtml(t.content)}</textarea>
+          ${parsedImagesHtml}
           ${repostDetailHtml}
           ${pollDetailHtml}
         </div>
       `;
-      parsedTasksPreviewContainer.appendChild(card);
+      parsedTarget.appendChild(card);
+    });
+    if (parsedFrag) parsedTasksPreviewContainer.appendChild(parsedFrag);
+
+    bindThumbImages(
+      parsedTasksPreviewContainer,
+      (taskIdx) => sanitizeImgUrlsList(parsedTaskGroups[taskIdx]?.imgUrls),
+      ""
+    );
+
+    parsedTasksPreviewContainer.querySelectorAll(".btn-add-parsed-img").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = parseInt(btn.dataset.idx, 10);
+        if (!Number.isInteger(idx) || !parsedTaskGroups[idx]) return;
+        pendingParserTaskImageIdx = idx;
+        parserTaskFileInput?.click();
+      });
+    });
+
+    parsedTasksPreviewContainer.querySelectorAll(".btn-del-parsed-img").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = parseInt(btn.dataset.idx, 10);
+        const imgIdx = parseInt(btn.dataset.imgIdx, 10);
+        if (parsedTaskGroups[idx] && Array.isArray(parsedTaskGroups[idx].imgUrls) && Number.isInteger(imgIdx)) {
+          parsedTaskGroups[idx].imgUrls.splice(imgIdx, 1);
+          renderParsedTasksPreview();
+          saveParsedTasksDraft();
+        }
+      });
+    });
+
+    parsedTasksPreviewContainer.querySelectorAll(".btn-sync-parsed-img-all").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = parseInt(btn.dataset.idx, 10);
+        const srcImgs = sanitizeImgUrlsList(parsedTaskGroups[idx]?.imgUrls);
+        parsedTaskGroups.forEach((t) => {
+          t.imgUrls = [...srcImgs];
+        });
+        parserSharedImages = srcImgs.map((u, imgIdx) => {
+          const meta = localImageMetaCache.get(u);
+          return {
+            url: u,
+            filename: meta?.filename || `配图 ${imgIdx + 1}`,
+            mime: meta?.mime || "image/png",
+          };
+        });
+        renderParserSharedImages();
+        renderParsedTasksPreview();
+        saveParsedTasksDraft();
+        appendLog(`📌 已将第 ${idx + 1} 组的 ${srcImgs.length} 张配图同步到全部 ${parsedTaskGroups.length} 条任务`, "success");
+      });
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-acct-input").forEach((input) => {
-      const syncAcct = () => {
+      const syncAcct = (immediate = false) => {
         const idx = parseInt(input.dataset.idx, 10);
         if (parsedTaskGroups[idx]) {
           parsedTaskGroups[idx].account = input.value.trim();
+          if (immediate) saveParsedTasksDraft();
+          else scheduleSaveParsedTasksDraft();
         }
       };
-      input.addEventListener("input", syncAcct);
-      input.addEventListener("change", syncAcct);
+      input.addEventListener("input", () => syncAcct(false));
+      input.addEventListener("change", () => syncAcct(true));
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-content-input").forEach((textarea) => {
@@ -4563,25 +5948,29 @@ document.addEventListener("DOMContentLoaded", async () => {
           parsedTaskGroups[idx].content = textarea.value;
           const countEl = parsedTasksPreviewContainer.querySelector(`.parsed-char-count[data-idx="${idx}"]`);
           if (countEl) countEl.textContent = `${textarea.value.length} 字`;
+          scheduleSaveParsedTasksDraft();
         }
       });
       textarea.addEventListener("change", () => {
         const idx = parseInt(textarea.dataset.idx, 10);
         if (parsedTaskGroups[idx]) {
           parsedTaskGroups[idx].content = textarea.value.trim();
+          saveParsedTasksDraft();
         }
       });
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-repost-url-input").forEach((input) => {
-      const syncRepost = () => {
+      const syncRepost = (immediate = false) => {
         const idx = parseInt(input.dataset.idx, 10);
         if (parsedTaskGroups[idx]) {
           parsedTaskGroups[idx].repostUrl = input.value.trim();
+          if (immediate) saveParsedTasksDraft();
+          else scheduleSaveParsedTasksDraft();
         }
       };
-      input.addEventListener("input", syncRepost);
-      input.addEventListener("change", syncRepost);
+      input.addEventListener("input", () => syncRepost(false));
+      input.addEventListener("change", () => syncRepost(true));
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-comment-orig-input").forEach((cb) => {
@@ -4589,31 +5978,36 @@ document.addEventListener("DOMContentLoaded", async () => {
         const idx = parseInt(cb.dataset.idx, 10);
         if (parsedTaskGroups[idx]) {
           parsedTaskGroups[idx].commentOriginal = !!cb.checked;
+          saveParsedTasksDraft();
         }
       });
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-poll-title-input").forEach((input) => {
-      const syncTitle = () => {
+      const syncTitle = (immediate = false) => {
         const idx = parseInt(input.dataset.idx, 10);
         if (parsedTaskGroups[idx]?.poll) {
           parsedTaskGroups[idx].poll.title = input.value.trim() || "参与投票";
+          if (immediate) saveParsedTasksDraft();
+          else scheduleSaveParsedTasksDraft();
         }
       };
-      input.addEventListener("input", syncTitle);
-      input.addEventListener("change", syncTitle);
+      input.addEventListener("input", () => syncTitle(false));
+      input.addEventListener("change", () => syncTitle(true));
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".parsed-poll-opt-input").forEach((input) => {
-      const syncOpt = () => {
+      const syncOpt = (immediate = false) => {
         const idx = parseInt(input.dataset.idx, 10);
         const optIdx = parseInt(input.dataset.optIdx, 10);
         if (parsedTaskGroups[idx]?.poll && Number.isInteger(optIdx)) {
           parsedTaskGroups[idx].poll.options[optIdx] = input.value.trim();
+          if (immediate) saveParsedTasksDraft();
+          else scheduleSaveParsedTasksDraft();
         }
       };
-      input.addEventListener("input", syncOpt);
-      input.addEventListener("change", syncOpt);
+      input.addEventListener("input", () => syncOpt(false));
+      input.addEventListener("change", () => syncOpt(true));
     });
 
     parsedTasksPreviewContainer.querySelectorAll(".btn-add-parsed-opt").forEach((btn) => {
@@ -4626,6 +6020,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
           parsedTaskGroups[idx].poll.options.push("");
           renderParsedTasksPreview();
+          saveParsedTasksDraft();
         }
       });
     });
@@ -4637,6 +6032,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (parsedTaskGroups[idx]?.poll && parsedTaskGroups[idx].poll.options.length > 2) {
           parsedTaskGroups[idx].poll.options.splice(optIdx, 1);
           renderParsedTasksPreview();
+          saveParsedTasksDraft();
         }
       });
     });
@@ -4646,6 +6042,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         const idx = parseInt(btn.dataset.idx, 10);
         parsedTaskGroups.splice(idx, 1);
         renderParsedTasksPreview();
+        saveParsedTasksDraft();
       });
     });
   }
@@ -4678,6 +6075,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         if (resp && resp.ok && resp.data) {
           const d = resp.data;
+          const sharedImgUrls = parserSharedImages.map((it) => it.url).filter(Boolean).slice(0, MAX_WEIBO_IMAGES);
           parsedTaskGroups = [
             {
               id: `parsed_${Date.now()}_clone`,
@@ -4688,12 +6086,14 @@ document.addEventListener("DOMContentLoaded", async () => {
                 options: d.pollOptions || [],
                 days: 30,
               },
+              imgUrls: [...sharedImgUrls],
               docName: "投票克隆",
               row: "1",
               targetCell: "-",
             },
           ];
           renderParsedTasksPreview();
+          saveParsedTasksDraft();
           appendLog(
             `🎉 成功克隆原博投票活动！【${d.pollTitle}】(含 ${d.pollOptions.length} 个选项)，正文已就绪`,
             "success"
@@ -4714,12 +6114,21 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     if (btnParseTasks) btnParseTasks.disabled = true;
     try {
-      parsedTaskGroups = await parseBatchTaskText(raw);
+      const nextTasks = await parseBatchTaskText(raw);
+      const sharedImgUrls = parserSharedImages.map((it) => it.url).filter(Boolean).slice(0, MAX_WEIBO_IMAGES);
+      parsedTaskGroups = nextTasks.map((t) => ({
+        ...t,
+        imgUrls: sharedImgUrls.length > 0 ? [...sharedImgUrls] : sanitizeImgUrlsList(t.imgUrls),
+      }));
+      renderParserSharedImages();
       renderParsedTasksPreview();
-      appendLog(`✨ 任务智能解析完成，共拆分出 ${parsedTaskGroups.length} 条独立发博任务`, "success");
+      saveParsedTasksDraft();
+      const imgSuffix = sharedImgUrls.length > 0 ? `（已自动附带 ${sharedImgUrls.length} 张通用配图）` : "";
+      appendLog(`✨ 任务智能解析完成，共拆分出 ${parsedTaskGroups.length} 条独立发博任务${imgSuffix}`, "success");
     } catch (err) {
       parsedTaskGroups = [];
       renderParsedTasksPreview();
+      saveParsedTasksDraft();
       appendLog(`任务解析失败: ${err.message}`, "warn");
       alert(err.message);
     } finally {
@@ -4728,6 +6137,50 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   btnParseTasks?.addEventListener("click", runParseTasksPreview);
+  taskParserInput?.addEventListener("input", scheduleSaveParsedTasksDraft);
+  taskParserInput?.addEventListener("change", saveParsedTasksDraft);
+
+  btnParserPickImages?.addEventListener("click", () => {
+    parserSharedFileInput?.click();
+  });
+  parserSharedFileInput?.addEventListener("change", async (e) => {
+    const files = Array.from(e.target?.files || []);
+    if (e.target) e.target.value = "";
+    await addParserSharedImages(files);
+  });
+  parserTaskFileInput?.addEventListener("change", async (e) => {
+    const files = Array.from(e.target?.files || []);
+    const idx = pendingParserTaskImageIdx;
+    pendingParserTaskImageIdx = -1;
+    if (e.target) e.target.value = "";
+    if (Number.isInteger(idx) && idx >= 0) {
+      await addImagesToParsedTask(idx, files);
+    }
+  });
+  btnParserApplySharedImages?.addEventListener("click", applySharedImagesToAllParsedTasks);
+  btnParserClearSharedImages?.addEventListener("click", clearParserSharedImages);
+
+  const bindImageDropTarget = (el, onDropFiles) => {
+    if (!el) return;
+    el.addEventListener("dragover", (e) => {
+      const hasFiles = Array.from(e.dataTransfer?.types || []).includes("Files") || (e.dataTransfer?.files?.length || 0) > 0;
+      if (!hasFiles) return;
+      e.preventDefault?.();
+      el.classList?.add("is-dragover");
+    });
+    el.addEventListener("dragleave", () => {
+      el.classList?.remove("is-dragover");
+    });
+    el.addEventListener("drop", (e) => {
+      el.classList?.remove("is-dragover");
+      const files = Array.from(e.dataTransfer?.files || []).filter(isSupportedUploadImageFile);
+      if (!files.length) return;
+      e.preventDefault?.();
+      onDropFiles(files);
+    });
+  };
+  bindImageDropTarget(parserImagesDropzone, addParserSharedImages);
+  bindImageDropTarget(taskParserInput, addParserSharedImages);
 
   btnPasteParser?.addEventListener("click", async () => {
     if (!taskParserInput) return;
@@ -4779,8 +6232,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   btnClearParser?.addEventListener("click", () => {
+    parserImageGen += 1;
     if (taskParserInput) taskParserInput.value = "";
     parsedTaskGroups = [];
+    parserSharedImages = [];
+    clearParsedTasksDraftStorage();
+    renderParserSharedImages();
     renderParsedTasksPreview();
   });
 
@@ -4831,7 +6288,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       repostUrl: t.repostUrl || "",
       commentOriginal: !!t.commentOriginal,
       scatterPublish: !!t.scatterPublish,
-      imgUrls: [],
+      imgUrls: sanitizeImgUrlsList(t.imgUrls),
     }));
 
     btnParserRunNow.disabled = true;
@@ -4847,32 +6304,45 @@ document.addEventListener("DOMContentLoaded", async () => {
           dryRun: isDryRun,
           silentMode: silentModeToggle ? silentModeToggle.checked : true,
           allowDuplicateBypass,
+          clearParserCacheOnSuccess: !isDryRun,
           selectedTasks: buildSelectedTasksPayload(parsedTaskGroups),
         },
       });
 
       if (resp && resp.ok) {
+        if (!isDryRun) {
+          clearParsedTasksDraftStorage();
+          parserSharedImages = [];
+          renderParserSharedImages();
+          parsedTaskGroups = [];
+          if (taskParserInput) taskParserInput.value = "";
+          renderParsedTasksPreview();
+        }
         appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
       } else {
         const errMsg = String(resp?.error || "未知异常");
         const dupMatch = errMsg.match(/账号 \[([^\]]+)\] 12小时内已发布过相同文案/);
         if (dupMatch && typeof confirm === "function") {
           const { publishLedger = [] } = await chrome.storage.local.get(["publishLedger"]);
+          const aliases = await getAccountAliases().catch(() => ({}));
           const nowTs = Date.now();
           const isRecentDupTask = (t) => {
-            const acct = String(t?.account || "").trim();
+            const acctRaw = String(t?.account || "").trim();
+            const acctResolved = acctRaw ? resolveSingleAccountName(acctRaw, aliases) : "";
             const body = String(t?.content || "").trim();
-            if (acct === dupMatch[1]) return true;
-            return publishLedger.some((item) =>
-              item && item.mode === "真实发布" && item.postUrl &&
-              item.resolvedAccount === acct &&
-              String(item.fullContent || "").trim() === body &&
-              (!item.timestamp || (nowTs - item.timestamp < 12 * 60 * 60 * 1000))
-            );
+            return publishLedger.some((item) => {
+              if (!item || item.mode !== "真实发布" || !item.postUrl) return false;
+              const itemAcct = String(item.resolvedAccount || item.account || "").trim();
+              const acctMatch = item.resolvedAccount === acctRaw || item.account === acctRaw ||
+                (acctResolved && (itemAcct === acctResolved || resolveSingleAccountName(itemAcct, aliases) === acctResolved));
+              return acctMatch &&
+                String(item.fullContent || "").trim() === body &&
+                (!item.timestamp || (nowTs - item.timestamp < 12 * 60 * 60 * 1000));
+            });
           };
           const remaining = parsedTaskGroups.filter((t) => !isRecentDupTask(t));
           const skippedCount = parsedTaskGroups.length - remaining.length;
-          if (remaining.length > 0 && confirm(`账号 [${dupMatch[1]}] 12小时内已发布过相同文案。\n\n点击【确定】自动跳过 12 小时内已发过的 ${skippedCount} 条任务并继续发送其余 ${remaining.length} 条；\n点击【取消】停止（如需强制重发，请勾选【🔓 本次放行重发】后再点执行）。`)) {
+          if (skippedCount > 0 && remaining.length > 0 && confirm(`账号 [${dupMatch[1]}] 12小时内已发布过相同文案。\n\n点击【确定】自动跳过 12 小时内已发过的 ${skippedCount} 条任务并继续发送其余 ${remaining.length} 条；\n点击【取消】停止（如需强制重发，请勾选【🔓 本次放行重发】后再点执行）。`)) {
             appendLog(`已自动跳过 ${skippedCount} 条 12 小时内已发布任务，继续执行其余 ${remaining.length} 条...`, "warn");
             resp = await chrome.runtime.sendMessage({
               action: "START_PIPELINE",
@@ -4881,10 +6351,19 @@ document.addEventListener("DOMContentLoaded", async () => {
                 dryRun: isDryRun,
                 silentMode: silentModeToggle ? silentModeToggle.checked : true,
                 allowDuplicateBypass,
+                clearParserCacheOnSuccess: !isDryRun,
                 selectedTasks: buildSelectedTasksPayload(remaining),
               },
             });
             if (resp && resp.ok) {
+              if (!isDryRun) {
+                clearParsedTasksDraftStorage();
+                parserSharedImages = [];
+                renderParserSharedImages();
+                parsedTaskGroups = [];
+                if (taskParserInput) taskParserInput.value = "";
+                renderParsedTasksPreview();
+              }
               appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
             } else {
               appendLog(`批量执行报错: ${resp?.error || "未知异常"}`, "error");
@@ -4900,7 +6379,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       appendLog(`通讯异常: ${err.message}`, "error");
     } finally {
       if (parserAllowDuplicateOnceToggle) parserAllowDuplicateOnceToggle.checked = false;
-      if (btnParserRunNow) btnParserRunNow.disabled = false;
       await refreshPipelineControls();
     }
   });
@@ -4914,7 +6392,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function sanitizeHttpUrl(url) {
@@ -4927,19 +6406,61 @@ document.addEventListener("DOMContentLoaded", async () => {
   let cachedTopicPinTasks = [];
   let currentTopicPinFilter = "all";
 
-  async function refreshTopicPinState() {
-    try {
-      const resp = await chrome.runtime.sendMessage({ action: "GET_TOPIC_PIN_STATE" });
-      if (!resp?.ok) return;
-      cachedTopicPinConfig = resp.config || {};
-      const tasks = Array.isArray(resp.tasks) ? resp.tasks : [];
-      cachedTopicPinTasks = tasks;
-      const monitorStatus = resp.monitorStatus || null;
+  function updateTopicMonitorStatusDisplay(monitorStatus) {
+    const monStatusEl = document.getElementById("topicMonitorStatusText");
+    if (!monStatusEl) return;
+    const parts = [];
+    const fmtTime = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+    if (cachedTopicPinConfig.autoMonitorEnabled) {
+      parts.push(monitorStatus?.alarmActive ? "🟢 巡检运行中" : "🟡 巡检已开启(待恢复闹钟)");
+    } else if (cachedTopicPinConfig.schedule?.enabled && cachedTopicPinConfig.schedule?.mode === "window") {
+      parts.push("⏸️ 按时间窗口计划待机中");
+    } else {
+      parts.push("⚪ 定时巡检未开启");
+    }
+    if (monitorStatus?.nextRunAt && monitorStatus.nextRunAt > Date.now() - 60000) {
+      parts.push(`下次: ${fmtTime(monitorStatus.nextRunAt)}`);
+    }
+    if (monitorStatus?.lastRunAt) {
+      const outcomeTxt = monitorStatus.ok === false
+        ? `异常: ${monitorStatus.reason || "未知"}`
+        : monitorStatus.skippedBySchedule
+          ? (monitorStatus.reason || "窗口外跳过")
+          : monitorStatus.newPost
+            ? "发现新微博"
+            : "无新微博";
+      parts.push(`上次: ${fmtTime(monitorStatus.lastRunAt)} (${outcomeTxt})`);
+    }
+    monStatusEl.textContent = parts.join(" · ");
+    monStatusEl.classList.remove("is-running", "is-error");
+    if (monitorStatus?.ok === false) {
+      monStatusEl.classList.add("is-error");
+    } else if (cachedTopicPinConfig.autoMonitorEnabled && monitorStatus?.alarmActive) {
+      monStatusEl.classList.add("is-running");
+    }
+  }
 
-      const activeCount = tasks.filter((t) => ["pending", "running", "waiting_review"].includes(t.status)).length;
+  function applyTopicPinStateToUI(config, tasks, monitorStatus, { tasksOnly = false } = {}) {
+      cachedTopicPinConfig = config || {};
+      const list = Array.isArray(tasks) ? tasks : [];
+      cachedTopicPinTasks = list;
+
+      const activeCount = list.filter((t) => ["pending", "running", "waiting_review"].includes(t.status)).length;
       if (topicPinBadge) {
         topicPinBadge.textContent = String(activeCount);
         topicPinBadge.style.display = activeCount > 0 ? "inline-block" : "none";
+      }
+
+      if (tasksOnly) {
+        const autoPub = document.getElementById("topicAutoPublishToggle");
+        const autoMon = document.getElementById("topicAutoMonitorToggle");
+        const schedPill = document.getElementById("topicScheduleStatusPill");
+        if (autoPub) autoPub.checked = Boolean(cachedTopicPinConfig.autoPinOnPublish);
+        if (autoMon) autoMon.checked = Boolean(cachedTopicPinConfig.autoMonitorEnabled);
+        if (schedPill) schedPill.textContent = cachedTopicPinConfig.schedule?.enabled ? "已启用" : "未启用";
+        renderTopicPinList(list);
+        updateTopicMonitorStatusDisplay(monitorStatus);
+        return;
       }
 
       const autoPub = document.getElementById("topicAutoPublishToggle");
@@ -4999,40 +6520,25 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (pollInt && document.activeElement !== pollInt) pollInt.value = String(cachedTopicPinConfig.pollIntervalSec || 60);
       if (maxWait && document.activeElement !== maxWait) maxWait.value = String(cachedTopicPinConfig.maxWaitSec || 600);
 
-      renderTopicPinList(tasks);
+      renderTopicPinList(list);
+      updateTopicMonitorStatusDisplay(monitorStatus);
+  }
 
-      const monStatusEl = document.getElementById("topicMonitorStatusText");
-      if (monStatusEl) {
-        const parts = [];
-        const fmtTime = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
-        if (cachedTopicPinConfig.autoMonitorEnabled) {
-          parts.push(monitorStatus?.alarmActive ? "🟢 巡检运行中" : "🟡 巡检已开启(待恢复闹钟)");
-        } else if (cachedTopicPinConfig.schedule?.enabled && cachedTopicPinConfig.schedule?.mode === "window") {
-          parts.push("⏸️ 按时间窗口计划待机中");
-        } else {
-          parts.push("⚪ 定时巡检未开启");
-        }
-        if (monitorStatus?.nextRunAt && monitorStatus.nextRunAt > Date.now() - 60000) {
-          parts.push(`下次: ${fmtTime(monitorStatus.nextRunAt)}`);
-        }
-        if (monitorStatus?.lastRunAt) {
-          const outcomeTxt = monitorStatus.ok === false
-            ? `异常: ${monitorStatus.reason || "未知"}`
-            : monitorStatus.skippedBySchedule
-              ? (monitorStatus.reason || "窗口外跳过")
-              : monitorStatus.newPost
-                ? "发现新微博"
-                : "无新微博";
-          parts.push(`上次: ${fmtTime(monitorStatus.lastRunAt)} (${outcomeTxt})`);
-        }
-        monStatusEl.textContent = parts.join(" · ");
-        monStatusEl.classList.remove("is-running", "is-error");
-        if (monitorStatus?.ok === false) {
-          monStatusEl.classList.add("is-error");
-        } else if (cachedTopicPinConfig.autoMonitorEnabled && monitorStatus?.alarmActive) {
-          monStatusEl.classList.add("is-running");
+  let topicPinRenderSeq = 0;
+  async function refreshTopicPinState({ tasksOnly = false } = {}) {
+    const seq = ++topicPinRenderSeq;
+    try {
+      // 浏览器模式下先直读本地 storage 秒渲染，避免傻等冷启动的 SW
+      if (isBrowserPaint && !cachedTopicPinConfig) {
+        const localData = await chrome.storage.local.get(["topicPinConfig", "topicPinTasks", "topicMonitorStatus"]).catch(() => null);
+        if (seq !== topicPinRenderSeq) return;
+        if (localData && (localData.topicPinConfig || Array.isArray(localData.topicPinTasks))) {
+          applyTopicPinStateToUI(localData.topicPinConfig || {}, localData.topicPinTasks || [], localData.topicMonitorStatus || null, { tasksOnly: false });
         }
       }
+      const resp = await chrome.runtime.sendMessage({ action: "GET_TOPIC_PIN_STATE" });
+      if (seq !== topicPinRenderSeq || !resp?.ok) return;
+      applyTopicPinStateToUI(resp.config || {}, resp.tasks || [], resp.monitorStatus || null, { tasksOnly });
     } catch {
       // ignore in test environments without background
     }
@@ -5047,11 +6553,12 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const isActiveStatus = (s) => ["pending", "running", "waiting_review"].includes(s);
     const isDoneStatus = (s) => ["done", "skipped"].includes(s);
+    const isErrorStatus = (s) => s === "error" || s === "timeout";
     const counts = {
       all: tasks.length,
       active: tasks.filter((t) => isActiveStatus(t.status)).length,
       done: tasks.filter((t) => isDoneStatus(t.status)).length,
-      error: tasks.filter((t) => t.status === "error").length,
+      error: tasks.filter((t) => isErrorStatus(t.status)).length,
     };
 
     if (countPill) countPill.textContent = `${tasks.length} 条`;
@@ -5089,7 +6596,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const filtered = tasks.filter((t) => {
       if (currentTopicPinFilter === "active" && !isActiveStatus(t.status)) return false;
       if (currentTopicPinFilter === "done" && !isDoneStatus(t.status)) return false;
-      if (currentTopicPinFilter === "error" && t.status !== "error") return false;
+      if (currentTopicPinFilter === "error" && !isErrorStatus(t.status)) return false;
       if (query) {
         const topicsText = (t.topics || []).map((tp) => `#${tp.hashtag}# ${tp.note || ""}`).join(" ").toLowerCase();
         const hay = `${t.postUrl || ""} ${t.text || ""} ${t.error || ""} ${topicsText}`.toLowerCase();
@@ -5113,6 +6620,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       waiting_review: ["pending", "审核等待中"],
       done: ["done", "已完成"],
       error: ["error", "异常"],
+      timeout: ["error", "超时"],
       skipped: ["done", "已跳过"],
     };
     const modeLabelMap = {
@@ -5151,13 +6659,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       const errHint = task.error
         ? `<div style="font-size:11px;color:#DC2626;margin-top:2px;">${escapeHtml(task.error)}</div>`
         : "";
-      const actionBtnHtml = task.status === "error"
+      const actionBtnHtml = (task.status === "error" || task.status === "timeout")
         ? `<button type="button" class="btn-xs btn-outline btn-topic-retry" data-task-id="${escapeHtml(task.id)}">重试</button>`
         : task.status === "waiting_review"
           ? `<button type="button" class="btn-xs btn-outline btn-topic-retry" data-task-id="${escapeHtml(task.id)}" title="立即触发一次复检">立即复检</button>`
           : "";
 
-      const cardStateCls = task.status === "error"
+      const cardStateCls = (task.status === "error" || task.status === "timeout")
         ? "is-error"
         : task.status === "waiting_review"
           ? "is-waiting"
@@ -5169,8 +6677,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         <div class="task-item topic-task-card ${cardStateCls}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-              <span class="sched-status-pill ${cls}">${label}</span>
-              <span class="count-pill">${modeLabel}</span>
+              <span class="sched-status-pill ${escapeHtml(cls)}">${escapeHtml(label)}</span>
+              <span class="count-pill">${escapeHtml(modeLabel)}</span>
               ${timeMeta}
               ${postTitleHtml}
             </div>
@@ -5188,14 +6696,36 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     container.querySelectorAll(".btn-topic-retry").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ action: "RETRY_TOPIC_PIN_TASK", taskId: btn.dataset.taskId });
-        refreshTopicPinState();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const resp = await chrome.runtime.sendMessage({ action: "RETRY_TOPIC_PIN_TASK", taskId: btn.dataset.taskId });
+          if (resp && resp.ok === false) {
+            appendLog(`[话题置顶] 重试失败: ${resp.error || "未知错误"}`, "error");
+          }
+          refreshTopicPinState();
+        } catch (err) {
+          appendLog(`[话题置顶] 重试异常: ${err?.message || err}`, "error");
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
     container.querySelectorAll(".btn-topic-remove").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ action: "REMOVE_TOPIC_PIN_TASK", taskId: btn.dataset.taskId });
-        refreshTopicPinState();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const resp = await chrome.runtime.sendMessage({ action: "REMOVE_TOPIC_PIN_TASK", taskId: btn.dataset.taskId });
+          if (resp && resp.ok === false) {
+            appendLog(`[话题置顶] 删除失败: ${resp.error || "未知错误"}`, "error");
+          }
+          refreshTopicPinState();
+        } catch (err) {
+          appendLog(`[话题置顶] 删除异常: ${err?.message || err}`, "error");
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
   }
@@ -5210,11 +6740,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function collectTopicPinConfigFromUI(extra = {}) {
     const base = cachedTopicPinConfig || {};
+    const { hostApply: extraHostApply, schedule: extraSchedule, ...restExtra } = extra || {};
     const weekdays = Array.from(document.querySelectorAll(".topic-wd-cb"))
       .filter((cb) => cb.checked)
       .map((cb) => Number(cb.dataset.day));
     return {
       ...base,
+      ...restExtra,
       autoPinOnPublish: document.getElementById("topicAutoPublishToggle")?.checked ?? base.autoPinOnPublish,
       autoMonitorEnabled: document.getElementById("topicAutoMonitorToggle")?.checked ?? base.autoMonitorEnabled,
       monitorUid: document.getElementById("topicMonitorUidInput")?.value.trim() ?? base.monitorUid,
@@ -5231,7 +6763,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         ...(base.hostApply || {}),
         category: document.getElementById("topicHostCategory")?.value.trim() || "社会",
         region: document.getElementById("topicHostRegion")?.value.trim() || "全国",
-        ...(extra.hostApply || {}),
+        ...(extraHostApply || {}),
       },
       schedule: {
         ...(base.schedule || {}),
@@ -5241,20 +6773,28 @@ document.addEventListener("DOMContentLoaded", async () => {
         end: document.getElementById("topicSchedEnd")?.value || "22:59",
         durationHours: Number(document.getElementById("topicSchedDuration")?.value || 8),
         weekdays: document.querySelectorAll(".topic-wd-cb").length > 0 ? weekdays : (base.schedule?.weekdays || [0, 1, 2, 3, 4, 5, 6]),
+        ...(extraSchedule || {}),
       },
-      ...extra,
     };
   }
 
   async function saveTopicPinConfigFromUI(extra = {}) {
+    if (!cachedTopicPinConfig) {
+      const stored = await chrome.storage.local.get(["topicPinConfig"]).catch(() => ({}));
+      if (stored?.topicPinConfig) cachedTopicPinConfig = stored.topicPinConfig;
+    }
     const cfg = collectTopicPinConfigFromUI(extra);
-    const resp = await chrome.runtime.sendMessage({ action: "SAVE_TOPIC_PIN_CONFIG", config: cfg });
-    if (resp?.ok) {
-      cachedTopicPinConfig = resp.config;
-      appendLog("[话题置顶] 配置已保存", "success");
-      refreshTopicPinState();
-    } else {
-      appendLog(`[话题置顶] 保存失败: ${resp?.error || "未知错误"}`, "error");
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "SAVE_TOPIC_PIN_CONFIG", config: cfg });
+      if (resp?.ok) {
+        cachedTopicPinConfig = resp.config;
+        appendLog("[话题置顶] 配置已保存", "success");
+        refreshTopicPinState();
+      } else {
+        appendLog(`[话题置顶] 保存失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[话题置顶] 保存失败: ${err?.message || err}`, "error");
     }
   }
 
@@ -5307,16 +6847,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       let okCount = 0;
       const errors = [];
+      const failedUrls = [];
       for (const url of urls) {
         const resp = await chrome.runtime.sendMessage({ action: "MANUAL_TOPIC_PIN", url });
         if (resp?.ok) {
           okCount += 1;
         } else {
           errors.push(resp?.error || "未知错误");
+          failedUrls.push(url);
         }
       }
       if (okCount > 0) {
-        if (inp) inp.value = "";
+        if (inp) inp.value = failedUrls.join(" ");
         appendLog(`[话题置顶] 已加入 ${okCount} 条手动置顶任务`, "success");
         refreshTopicPinState();
       }
@@ -5356,7 +6898,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  let manualApplyHostInFlight = false;
   async function submitManualApplyHost() {
+    if (manualApplyHostInFlight) return;
     const inp = document.getElementById("manualApplyInput");
     const input = inp?.value.trim() || "";
     const fastMode = Boolean(document.getElementById("manualApplyFastMode")?.checked);
@@ -5366,6 +6910,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
     const btn = document.getElementById("btnManualApplySubmit");
+    manualApplyHostInFlight = true;
     if (btn) btn.disabled = true;
     try {
       const resp = await chrome.runtime.sendMessage({
@@ -5379,7 +6924,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else {
         appendLog(`[话题置顶] 手动申请失败: ${resp?.error || "未知错误"}`, "error");
       }
+    } catch (err) {
+      appendLog(`[话题置顶] 手动申请通信失败: ${err?.message || err}`, "error");
     } finally {
+      manualApplyHostInFlight = false;
       if (btn) btn.disabled = false;
     }
   }
@@ -5415,18 +6963,30 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("btnRetryAllErrorTopicPins")?.addEventListener("click", async () => {
-    const resp = await chrome.runtime.sendMessage({ action: "RETRY_ALL_ERROR_TOPIC_PIN_TASKS" });
-    if (resp?.ok) {
-      appendLog(`[话题置顶] 已将 ${resp.retriedCount || 0} 条异常任务重新加入队列`, "success");
-      refreshTopicPinState();
-    } else {
-      appendLog(`[话题置顶] 批量重试失败: ${resp?.error || "未知错误"}`, "error");
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "RETRY_ALL_ERROR_TOPIC_PIN_TASKS" });
+      if (resp?.ok) {
+        appendLog(`[话题置顶] 已将 ${resp.retriedCount || 0} 条异常任务重新加入队列`, "success");
+        refreshTopicPinState();
+      } else {
+        appendLog(`[话题置顶] 批量重试失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[话题置顶] 批量重试异常: ${err?.message || err}`, "error");
     }
   });
 
   document.getElementById("btnClearDoneTopicPins")?.addEventListener("click", async () => {
-    await chrome.runtime.sendMessage({ action: "CLEAR_DONE_TOPIC_PIN_TASKS" });
-    refreshTopicPinState();
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "CLEAR_DONE_TOPIC_PIN_TASKS" });
+      if (resp?.ok === false) {
+        appendLog(`[话题置顶] 清理失败: ${resp.error || "未知错误"}`, "error");
+        return;
+      }
+      refreshTopicPinState();
+    } catch (err) {
+      appendLog(`[话题置顶] 清理异常: ${err?.message || err}`, "error");
+    }
   });
 
   document.getElementById("topicHostAvatarInput")?.addEventListener("change", (e) => {
@@ -5436,7 +6996,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     reader.onload = async () => {
       await saveTopicPinConfigFromUI({
         hostApply: {
-          ...(cachedTopicPinConfig?.hostApply || {}),
           imageDataUrl: String(reader.result || ""),
           imageName: file.name,
         },
@@ -5445,7 +7004,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     reader.readAsDataURL(file);
   });
 
-  refreshTopicPinState();
+  if (isBrowserPaint) {
+    // 浏览器模式下仅在空闲时轻量读取 topicPinTasks 更新导航角标，不再无条件唤醒 SW 或传输含 Base64 头像的完整配置
+    setTimeout(() => {
+      if (topicPinLoaded || !topicPinBadge) return;
+      chrome.storage.local.get(["topicPinTasks"]).then((res) => {
+        if (topicPinLoaded) return;
+        const tasks = Array.isArray(res?.topicPinTasks) ? res.topicPinTasks : [];
+        const activeCount = tasks.filter((t) => t && ["pending", "running", "waiting_review"].includes(t.status)).length;
+        topicPinBadge.textContent = String(activeCount);
+        topicPinBadge.style.display = activeCount > 0 ? "inline-block" : "none";
+      }).catch(() => {});
+    }, 220);
+  } else {
+    refreshTopicPinState();
+  }
 
   // ── 热搜截图识别写入视图 ──
   let cachedHotsearchConfig = null;
@@ -5453,6 +7026,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   let hsHistoryFilter = "all";
   const pendingHotsearchItems = [];
   const hotsearchRetryPayloads = new Map();
+  const hotsearchFullPreviews = new Map();
+  function rememberHotsearchFullPreview(id, imageDataUrl) {
+    if (!id || !imageDataUrl) return;
+    if (hotsearchFullPreviews.has(id)) hotsearchFullPreviews.delete(id);
+    hotsearchFullPreviews.set(id, imageDataUrl);
+    while (hotsearchFullPreviews.size > 20) {
+      const oldestKey = hotsearchFullPreviews.keys().next().value;
+      hotsearchFullPreviews.delete(oldestKey);
+    }
+  }
 
   function syncHotsearchBusinessPill() {
     const toggle = document.getElementById("hsBusinessToggle");
@@ -5541,6 +7124,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     const countEl = document.getElementById("hsHistoryCount");
     if (!container) return;
 
+    const savedReviewDrafts = new Map();
+    container.querySelectorAll(".hs-review-editor[data-review-id]").forEach((editor) => {
+      const rid = editor.getAttribute("data-review-id");
+      if (!rid) return;
+      savedReviewDrafts.set(rid, {
+        topic: editor.querySelector(".hs-rev-topic")?.value ?? "",
+        host: editor.querySelector(".hs-rev-host")?.value ?? "",
+        board: editor.querySelector(".hs-rev-board")?.value ?? "",
+        topicType: editor.querySelector(".hs-rev-topictype")?.value ?? "",
+        listType: editor.querySelector(".hs-rev-listtype")?.value ?? "",
+      });
+    });
+
     const merged = [
       ...pendingHotsearchItems,
       ...cachedHotsearchHistory.filter((h) => h && !pendingHotsearchItems.some((p) => p.id === h.id)),
@@ -5562,11 +7158,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
 
     const filtered = merged.filter((item) => {
-      if (hsHistoryFilter === "success") return isSuccessStatus(item.status) || item.status === "pending";
+      if (hsHistoryFilter === "success") return isSuccessStatus(item.status);
       if (hsHistoryFilter === "skipped") return item.status === "skipped";
       if (hsHistoryFilter === "error") return item.status === "error";
       return true;
     });
+
+    const retryableErrors = merged.filter(
+      (item) => item.status === "error" && (item.kind === "text" ? item.sourceText : hotsearchRetryPayloads.has(item.id))
+    );
+    const retryAllBtn = document.getElementById("btnHsRetryAllFailed");
+    if (retryAllBtn) {
+      retryAllBtn.style.display = retryableErrors.length > 0 ? "inline-flex" : "none";
+      retryAllBtn.textContent = `🔁 重试失败 (${retryableErrors.length})`;
+    }
 
     if (!filtered.length) {
       container.innerHTML = `<div class="empty-placeholder">${merged.length ? "当前筛选条件下暂无记录" : "暂无热搜写入记录，上传、多选或粘贴截图即可自动识别写入"}</div>`;
@@ -5583,12 +7188,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
 
     const prevScrollTop = container.scrollTop || 0;
-    container.innerHTML = filtered.map((item) => {
+    const hsLimit = 20;
+    const visibleHs = (isBrowserPaint && filtered.length > hsLimit) ? filtered.slice(0, hsLimit) : filtered;
+    const renderHsCardHtml = (item) => {
       const st = statusMap[item.status] || statusMap.error;
       const rowBadge = item.rowNum ? `第 ${item.rowNum} 行` : "";
       const title = item.topic || item.fileName || "未命名任务";
       const thumbHtml = item.previewDataUrl
-        ? `<img class="hs-history-thumb is-clickable" data-hs-preview-id="${escapeHtml(item.id)}" src="${escapeHtml(item.previewDataUrl)}" alt="截图" title="点击放大查看">`
+        ? `<img class="hs-history-thumb is-clickable" loading="lazy" decoding="async" data-hs-preview-id="${escapeHtml(item.id)}" src="${escapeHtml(item.previewDataUrl)}" alt="截图" title="点击放大查看">`
         : `<div class="hs-history-thumb">${item.kind === "text" ? "📝" : "🖼️"}</div>`;
 
       const metaParts = [];
@@ -5651,83 +7258,130 @@ document.addEventListener("DOMContentLoaded", async () => {
           </div>
         </div>
       `;
-    }).join("");
-
-    const retryableErrors = merged.filter(
-      (item) => item.status === "error" && (item.kind === "text" ? item.sourceText : hotsearchRetryPayloads.has(item.id))
+    };
+    container.innerHTML = visibleHs.map(renderHsCardHtml).join("") + (
+      visibleHs.length < filtered.length
+        ? `<button type="button" class="btn-sm btn-outline" id="btnHsShowMoreHistory" style="width:100%;margin-top:6px;">🔽 显示其余 ${filtered.length - visibleHs.length} 条识别记录</button>`
+        : ""
     );
-    const retryAllBtn = document.getElementById("btnHsRetryAllFailed");
-    if (retryAllBtn) {
-      retryAllBtn.style.display = retryableErrors.length > 0 ? "inline-flex" : "none";
-      retryAllBtn.textContent = `🔁 重试失败 (${retryableErrors.length})`;
+    if (savedReviewDrafts.size > 0) {
+      container.querySelectorAll(".hs-review-editor[data-review-id]").forEach((editor) => {
+        const rid = editor.getAttribute("data-review-id");
+        const draft = rid ? savedReviewDrafts.get(rid) : null;
+        if (!draft) return;
+        const topicEl = editor.querySelector(".hs-rev-topic");
+        const hostEl = editor.querySelector(".hs-rev-host");
+        const boardEl = editor.querySelector(".hs-rev-board");
+        const topicTypeEl = editor.querySelector(".hs-rev-topictype");
+        const listTypeEl = editor.querySelector(".hs-rev-listtype");
+        if (topicEl) topicEl.value = draft.topic;
+        if (hostEl) hostEl.value = draft.host;
+        if (boardEl) boardEl.value = draft.board;
+        if (topicTypeEl && draft.topicType) topicTypeEl.value = draft.topicType;
+        if (listTypeEl && draft.listType) listTypeEl.value = draft.listType;
+      });
     }
-
-    container.querySelectorAll(".hs-history-thumb.is-clickable").forEach((img) => {
-      img.addEventListener("click", () => {
-        const id = img.getAttribute("data-hs-preview-id");
-        const full = id && hotsearchRetryPayloads.get(id)?.imageDataUrl;
-        const src = full || img.getAttribute("src");
-        if (src && typeof openImagePreview === "function") {
-          openImagePreview([src], 0);
-        }
-      });
-    });
-
-    container.querySelectorAll(".hs-confirm-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-hs-id");
-        const item = cachedHotsearchHistory.find((h) => h.id === id);
-        const editor = container.querySelector(`.hs-review-editor[data-review-id="${id}"]`);
-        if (!item || !Array.isArray(item.row)) return;
-        const nextRow = [...item.row];
-        if (editor) {
-          nextRow[1] = String(editor.querySelector(".hs-rev-topic")?.value || nextRow[1]).trim();
-          nextRow[2] = String(editor.querySelector(".hs-rev-host")?.value || "").trim();
-          nextRow[3] = String(editor.querySelector(".hs-rev-board")?.value || "").trim();
-          nextRow[7] = String(editor.querySelector(".hs-rev-topictype")?.value || "热点").trim();
-          nextRow[8] = String(editor.querySelector(".hs-rev-listtype")?.value || "热搜").trim();
-        }
-        btn.disabled = true;
-        btn.textContent = "⏳ 写入中...";
-        try {
-          const resp = await chrome.runtime.sendMessage({
-            action: "WRITE_HOTSEARCH_PREPARED_ROW",
-            payload: {
-              id,
-              row: nextRow,
-              fileName: item.fileName,
-              previewDataUrl: item.previewDataUrl || "",
-              model: item.model || "",
-              providerName: item.providerName || "",
-              usedFallback: Boolean(item.usedFallback),
-            },
-          });
-          if (resp?.record) {
-            cachedHotsearchHistory = [
-              resp.record,
-              ...cachedHotsearchHistory.filter((h) => h && h.id !== resp.record.id),
-            ].slice(0, 50);
-            renderHotsearchHistory();
+    const bindHsHistoryHandlers = () => {
+      container.querySelectorAll(".hs-history-thumb.is-clickable").forEach((img) => {
+        if (img.dataset.boundPreview) return;
+        img.dataset.boundPreview = "1";
+        img.addEventListener("click", () => {
+          const id = img.getAttribute("data-hs-preview-id");
+          const full = id && (hotsearchFullPreviews.get(id) || hotsearchRetryPayloads.get(id)?.imageDataUrl);
+          const src = full || img.getAttribute("src");
+          if (src && typeof openImagePreview === "function") {
+            openImagePreview([src], 0);
           }
-        } finally {
-          btn.disabled = false;
-        }
+        });
       });
+
+      container.querySelectorAll(".hs-confirm-btn").forEach((btn) => {
+        if (btn.dataset.boundConfirm) return;
+        btn.dataset.boundConfirm = "1";
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hs-id");
+          const item = cachedHotsearchHistory.find((h) => h.id === id);
+          const escapedId = (typeof CSS !== "undefined" && typeof CSS.escape === "function") ? CSS.escape(String(id || "")) : String(id || "").replace(/"/g, '\\"');
+          const editor = container.querySelector(`.hs-review-editor[data-review-id="${escapedId}"]`);
+          if (!item || !Array.isArray(item.row)) return;
+          const nextRow = [...item.row];
+          if (editor) {
+            nextRow[1] = String(editor.querySelector(".hs-rev-topic")?.value || nextRow[1]).trim();
+            nextRow[2] = String(editor.querySelector(".hs-rev-host")?.value || "").trim();
+            nextRow[3] = String(editor.querySelector(".hs-rev-board")?.value || "").trim();
+            nextRow[7] = String(editor.querySelector(".hs-rev-topictype")?.value || "热点").trim();
+            nextRow[8] = String(editor.querySelector(".hs-rev-listtype")?.value || "热搜").trim();
+          }
+          btn.disabled = true;
+          btn.textContent = "⏳ 写入中...";
+          let confirmed = false;
+          let errMsg = "";
+          try {
+            const resp = await chrome.runtime.sendMessage({
+              action: "WRITE_HOTSEARCH_PREPARED_ROW",
+              payload: {
+                id,
+                kind: item.kind || "image",
+                sourceText: item.sourceText || "",
+                row: nextRow,
+                fileName: item.fileName,
+                previewDataUrl: item.previewDataUrl || "",
+                model: item.model || "",
+                providerName: item.providerName || "",
+                usedFallback: Boolean(item.usedFallback),
+              },
+            });
+            if (resp?.record) {
+              confirmed = resp.ok !== false && resp.record.status !== "error";
+              cachedHotsearchHistory = [
+                resp.record,
+                ...cachedHotsearchHistory.filter((h) => h && h.id !== resp.record.id),
+              ].slice(0, 50);
+              renderHotsearchHistory();
+            } else if (!resp?.ok) {
+              errMsg = resp?.error || "写表失败";
+            }
+          } catch (err) {
+            errMsg = err?.message || String(err);
+          } finally {
+            if (!confirmed) {
+              if (errMsg) {
+                item.row = nextRow;
+                item.error = errMsg;
+                appendLog(`[热搜写入] 确认写表失败: ${errMsg}`, "error");
+                renderHotsearchHistory();
+              } else {
+                btn.disabled = false;
+                btn.textContent = "✅ 确认写表";
+              }
+            }
+          }
+        });
+      });
+
+      container.querySelectorAll(".hs-retry-btn").forEach((btn) => {
+        if (btn.dataset.boundRetry) return;
+        btn.dataset.boundRetry = "1";
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hs-id");
+          const item = cachedHotsearchHistory.find((h) => h.id === id);
+          if (!item) return;
+          if (item.kind === "text" && item.sourceText) {
+            await submitHotsearchText(item.sourceText, id);
+          } else if (hotsearchRetryPayloads.has(id)) {
+            const savedPayload = hotsearchRetryPayloads.get(id);
+            await submitHotsearchImagePayload({ ...savedPayload, id });
+          }
+        });
+      });
+    };
+
+    container.querySelector("#btnHsShowMoreHistory")?.addEventListener("click", (e) => {
+      e.target.outerHTML = filtered.slice(visibleHs.length).map(renderHsCardHtml).join("");
+      bindHsHistoryHandlers();
     });
 
-    container.querySelectorAll(".hs-retry-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-hs-id");
-        const item = cachedHotsearchHistory.find((h) => h.id === id);
-        if (!item) return;
-        if (item.kind === "text" && item.sourceText) {
-          await submitHotsearchText(item.sourceText, id);
-        } else if (hotsearchRetryPayloads.has(id)) {
-          const savedPayload = hotsearchRetryPayloads.get(id);
-          await submitHotsearchImagePayload({ ...savedPayload, id });
-        }
-      });
-    });
+    bindHsHistoryHandlers();
 
     if (prevScrollTop > 0) {
       container.scrollTop = prevScrollTop;
@@ -5756,9 +7410,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  let hotsearchRenderSeq = 0;
   async function refreshHotsearchState() {
+    const seq = ++hotsearchRenderSeq;
     try {
+      // 浏览器模式下先直读本地 storage 秒渲染，避免傻等冷启动的 SW
+      if (isBrowserPaint && !cachedHotsearchConfig) {
+        const localData = await chrome.storage.local.get(["hotsearchConfig", "hotsearchHistory"]).catch(() => null);
+        if (seq !== hotsearchRenderSeq) return;
+        if (localData && (localData.hotsearchConfig || Array.isArray(localData.hotsearchHistory))) {
+          if (localData.hotsearchConfig) cachedHotsearchConfig = localData.hotsearchConfig;
+          if (Array.isArray(localData.hotsearchHistory)) cachedHotsearchHistory = localData.hotsearchHistory;
+          applyHotsearchConfigToForm(cachedHotsearchConfig);
+          renderHotsearchHistory();
+        }
+      }
       const resp = await chrome.runtime.sendMessage({ action: "GET_HOTSEARCH_STATE" });
+      if (seq !== hotsearchRenderSeq) return;
       if (resp?.ok) {
         cachedHotsearchConfig = resp.config || null;
         cachedHotsearchHistory = Array.isArray(resp.history) ? resp.history : [];
@@ -5766,8 +7434,19 @@ document.addEventListener("DOMContentLoaded", async () => {
           pendingHotsearchItems.length = 0;
           pendingHotsearchItems.push(...(resp.batchState.pendingItems || []));
           renderHotsearchBatchProgress(resp.batchState);
+        } else {
+          pendingHotsearchItems.length = 0;
+          if (resp.batchState && resp.batchState.total > 0) {
+            renderHotsearchBatchProgress(resp.batchState);
+          }
         }
-        applyHotsearchConfigToForm(cachedHotsearchConfig);
+        const drawer = document.getElementById("hsConfigDrawer");
+        const isEditingConfigDrawer = Boolean(
+          drawer && drawer.style.display !== "none" && document.activeElement && drawer.contains(document.activeElement)
+        );
+        if (!isEditingConfigDrawer) {
+          applyHotsearchConfigToForm(cachedHotsearchConfig);
+        }
         renderHotsearchHistory();
       }
     } catch (err) {
@@ -5802,9 +7481,9 @@ document.addEventListener("DOMContentLoaded", async () => {
           ctx.fillStyle = "#FFFFFF";
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          const imageDataUrl = canvas.toDataURL("image/jpeg", 0.8);
+          const imageDataUrl = canvas.toDataURL("image/jpeg", 0.85);
 
-          const thumbMax = 96;
+          const thumbMax = 600;
           const tScale = Math.min(1, thumbMax / Math.max(img.width, img.height));
           const tw = Math.max(1, Math.round(img.width * tScale));
           const th = Math.max(1, Math.round(img.height * tScale));
@@ -5815,7 +7494,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           tCtx.fillStyle = "#FFFFFF";
           tCtx.fillRect(0, 0, tw, th);
           tCtx.drawImage(img, 0, 0, tw, th);
-          const previewDataUrl = tCanvas.toDataURL("image/jpeg", 0.65);
+          const previewDataUrl = tCanvas.toDataURL("image/jpeg", 0.72);
 
           resolve({ imageDataUrl, previewDataUrl });
         } catch (_) {
@@ -5829,14 +7508,20 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function submitHotsearchImagePayload(payload) {
     const id = payload.id || `hs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    hotsearchRetryPayloads.set(id, { ...payload, id });
+    const autoWriteEl = document.getElementById("hsAutoWriteToggle");
+    const autoWrite = autoWriteEl ? Boolean(autoWriteEl.checked) : (payload.autoWrite !== false);
+    const businessToggle = document.getElementById("hsBusinessToggle");
+    const business = businessToggle ? Boolean(businessToggle.checked) : Boolean(payload.business);
+    const effectivePayload = { ...payload, id, autoWrite, business };
+    hotsearchRetryPayloads.set(id, effectivePayload);
+    rememberHotsearchFullPreview(id, effectivePayload.imageDataUrl);
     const pendingItem = {
       id,
       kind: "image",
-      fileName: payload.fileName || "截图.png",
-      previewDataUrl: payload.previewDataUrl || "",
+      fileName: effectivePayload.fileName || "截图.png",
+      previewDataUrl: effectivePayload.previewDataUrl || "",
       status: "pending",
-      topic: payload.fileName || "正在识图...",
+      topic: effectivePayload.fileName || "正在识图...",
       createdAt: Date.now(),
     };
     const existingIdx = pendingHotsearchItems.findIndex((p) => p.id === id);
@@ -5847,7 +7532,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const resp = await chrome.runtime.sendMessage({
         action: "PROCESS_HOTSEARCH_IMAGE",
-        payload: { ...payload, id },
+        payload: effectivePayload,
       });
       const doneIdx = pendingHotsearchItems.findIndex((p) => p.id === id);
       if (doneIdx >= 0) pendingHotsearchItems.splice(doneIdx, 1);
@@ -5860,19 +7545,36 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (resp.record.status !== "error") {
           hotsearchRetryPayloads.delete(id);
         }
+      } else if (resp && resp.ok === false) {
+        const errMsg = resp.error || "识别写入失败";
+        appendLog(`[热搜写入] 截图处理失败: ${errMsg}`, "error");
+        cachedHotsearchHistory = [
+          {
+            id,
+            kind: "image",
+            fileName: effectivePayload.fileName,
+            previewDataUrl: effectivePayload.previewDataUrl || "",
+            status: "error",
+            error: errMsg,
+            createdAt: Date.now(),
+          },
+          ...cachedHotsearchHistory.filter((h) => h && h.id !== id),
+        ].slice(0, 50);
       }
       renderHotsearchHistory();
     } catch (err) {
       const doneIdx = pendingHotsearchItems.findIndex((p) => p.id === id);
       if (doneIdx >= 0) pendingHotsearchItems.splice(doneIdx, 1);
+      const errMsg = err?.message || String(err);
+      appendLog(`[热搜写入] 截图处理异常: ${errMsg}`, "error");
       cachedHotsearchHistory = [
         {
           id,
           kind: "image",
-          fileName: payload.fileName,
-          previewDataUrl: payload.previewDataUrl || "",
+          fileName: effectivePayload.fileName,
+          previewDataUrl: effectivePayload.previewDataUrl || "",
           status: "error",
-          error: err?.message || String(err),
+          error: errMsg,
           createdAt: Date.now(),
         },
         ...cachedHotsearchHistory.filter((h) => h && h.id !== id),
@@ -5936,6 +7638,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         const sid = btn.getAttribute("data-stage-id");
         const idx = hsStagedImages.findIndex((it) => it.id === sid);
         if (idx >= 0) {
+          const removed = hsStagedImages[idx];
+          if (removed?.isObjectUrl && removed.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+            try { URL.revokeObjectURL(removed.previewUrl); } catch (_) {}
+          }
           hsStagedImages.splice(idx, 1);
           renderHotsearchStaged();
         }
@@ -5956,12 +7662,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       );
       if (isFileDup) continue;
 
-      const previewUrl = await new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => resolve("");
-        reader.readAsDataURL(f);
-      });
+      let previewUrl = "";
+      let isObjectUrl = false;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        try {
+          previewUrl = URL.createObjectURL(f);
+          isObjectUrl = Boolean(previewUrl);
+        } catch (_) {}
+      }
+      if (!previewUrl) {
+        previewUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(f);
+        });
+      }
       if (!previewUrl) continue;
 
       hsStagedImages.push({
@@ -5969,6 +7685,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         file: f,
         fileName: f.name || `截图_${hsStagedImages.length + 1}.png`,
         previewUrl,
+        isObjectUrl,
       });
     }
     renderHotsearchStaged();
@@ -6097,19 +7814,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     const clean = String(text || "").trim();
     if (!clean) return;
     const business = Boolean(document.getElementById("hsBusinessToggle")?.checked);
+    const autoWrite = document.getElementById("hsAutoWriteToggle")
+      ? Boolean(document.getElementById("hsAutoWriteToggle").checked)
+      : true;
     const id = customId || `hs_txt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const resp = await chrome.runtime.sendMessage({
-      action: "PROCESS_HOTSEARCH_TEXT",
-      payload: { id, text: clean, business },
-    });
-    if (resp?.record) {
-      cachedHotsearchHistory = [
-        resp.record,
-        ...cachedHotsearchHistory.filter((h) => h && h.id !== resp.record.id),
-      ].slice(0, 50);
-      renderHotsearchHistory();
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "PROCESS_HOTSEARCH_TEXT",
+        payload: { id, text: clean, business, autoWrite },
+      });
+      if (resp?.record) {
+        cachedHotsearchHistory = [
+          resp.record,
+          ...cachedHotsearchHistory.filter((h) => h && h.id !== resp.record.id),
+        ].slice(0, 50);
+        renderHotsearchHistory();
+      } else if (resp && resp.ok === false) {
+        appendLog(`[热搜写入] 文字提交失败: ${resp.error || "未知错误"}`, "error");
+      }
+      return resp;
+    } catch (err) {
+      appendLog(`[热搜写入] 文字提交异常: ${err?.message || err}`, "error");
+      return { ok: false, error: err?.message || String(err) };
     }
-    return resp;
   }
 
   document.getElementById("btnHsToggleConfig")?.addEventListener("click", () => {
@@ -6135,23 +7862,46 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("btnHsSaveConfig")?.addEventListener("click", async () => {
+    if (!cachedHotsearchConfig) {
+      appendLog("[热搜写入] 配置尚未加载完成，请稍候再保存", "warn");
+      return;
+    }
     const nextCfg = readHotsearchConfigFromForm();
-    const resp = await chrome.runtime.sendMessage({ action: "SAVE_HOTSEARCH_CONFIG", config: nextCfg });
-    if (resp?.ok) {
-      cachedHotsearchConfig = resp.config;
-      applyHotsearchConfigToForm(resp.config);
-      appendLog("[热搜写入] 模型与表格配置已保存", "success");
-    } else {
-      appendLog(`[热搜写入] 保存配置失败: ${resp?.error || "未知错误"}`, "error");
+    if (nextCfg.docUrl && !/^https?:\/\//i.test(nextCfg.docUrl)) {
+      appendLog("[热搜写入] 表格链接必须以 http:// 或 https:// 开头", "warn");
+      return;
+    }
+    if (nextCfg.ocrMode === "cloud_only" && (!nextCfg.primary?.apiBase || !nextCfg.primary?.apiKey || !nextCfg.primary?.model)) {
+      appendLog("[热搜写入] 仅云端视觉模式下，请填写主模型的 API 地址、API Key 和模型名", "warn");
+      return;
+    }
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "SAVE_HOTSEARCH_CONFIG", config: nextCfg });
+      if (resp?.ok) {
+        cachedHotsearchConfig = resp.config;
+        applyHotsearchConfigToForm(resp.config);
+        appendLog("[热搜写入] 模型与表格配置已保存", "success");
+      } else {
+        appendLog(`[热搜写入] 保存配置失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[热搜写入] 保存配置异常: ${err?.message || err}`, "error");
     }
   });
 
   document.getElementById("btnHsResetConfig")?.addEventListener("click", async () => {
-    const resp = await chrome.runtime.sendMessage({ action: "RESET_HOTSEARCH_CONFIG" });
-    if (resp?.ok) {
-      cachedHotsearchConfig = resp.config;
-      applyHotsearchConfigToForm(resp.config);
-      appendLog("[热搜写入] 已恢复默认大模型与表格配置", "info");
+    if (typeof confirm === "function" && !confirm("确认恢复默认热搜写入配置吗？当前自定义的模型地址、API Key 和表格链接将被重置。")) {
+      return;
+    }
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "RESET_HOTSEARCH_CONFIG" });
+      if (resp?.ok) {
+        cachedHotsearchConfig = resp.config;
+        applyHotsearchConfigToForm(resp.config);
+        appendLog("[热搜写入] 已恢复默认大模型与表格配置", "info");
+      }
+    } catch (err) {
+      appendLog(`[热搜写入] 恢复默认配置异常: ${err?.message || err}`, "error");
     }
   });
 
@@ -6205,19 +7955,37 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.addEventListener("paste", (e) => {
-    if (activeTabName !== "hotsearch") return;
+    if (activeTabName !== "hotsearch" && activeTabName !== "parser") return;
     const items = Array.from(e.clipboardData?.items || []);
     const imgFiles = items
       .filter((it) => it.kind === "file" && /^image\//i.test(it.type))
       .map((it) => it.getAsFile())
       .filter(Boolean);
-    if (imgFiles.length) {
-      e.preventDefault();
-      stageHotsearchFiles(imgFiles);
+    if (!imgFiles.length) return;
+    if (activeTabName === "parser") {
+      const plainText = String(e.clipboardData?.getData?.("text/plain") || "").trim();
+      const inDropzone = Boolean(
+        parserImagesDropzone &&
+        typeof parserImagesDropzone.contains === "function" &&
+        e.target &&
+        parserImagesDropzone.contains(e.target)
+      );
+      if (!plainText || inDropzone) {
+        e.preventDefault?.();
+        addParserSharedImages(imgFiles);
+      }
+      return;
     }
+    e.preventDefault?.();
+    stageHotsearchFiles(imgFiles);
   });
 
   document.getElementById("btnHsClearStaged")?.addEventListener("click", () => {
+    for (const item of hsStagedImages) {
+      if (item?.isObjectUrl && item.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+      }
+    }
     hsStagedImages.length = 0;
     renderHotsearchStaged();
   });
@@ -6305,7 +8073,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     const input = document.getElementById("hsTextInput");
     const btn = document.getElementById("btnHsProcessText");
     const text = String(input?.value || "").trim();
-    const stagedFiles = hsStagedImages.map((s) => s.file);
+    const stagedSnapshot = hsStagedImages.slice();
+    const stagedFiles = stagedSnapshot.map((s) => s.file);
     if (!text && !stagedFiles.length) return;
 
     const business = Boolean(document.getElementById("hsBusinessToggle")?.checked);
@@ -6320,10 +8089,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       btn.disabled = true;
       btn.textContent = "⏳ 提交中...";
     }
+    let dispatched = false;
     try {
       if (stagedFiles.length > 0) {
-        const prepared = await Promise.all(
-          stagedFiles.map(async (file, idx) => {
+        const prepared = new Array(stagedFiles.length);
+        let prepCursor = 0;
+        const prepConcurrency = Math.min(3, stagedFiles.length);
+        const prepWorker = async () => {
+          while (prepCursor < stagedFiles.length) {
+            const idx = prepCursor++;
+            const file = stagedFiles[idx];
             const { imageDataUrl, previewDataUrl } = await compressHotsearchImageFile(file);
             const id = `hs_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
             const payload = {
@@ -6334,20 +8109,41 @@ document.addEventListener("DOMContentLoaded", async () => {
               business,
             };
             hotsearchRetryPayloads.set(id, payload);
-            return payload;
-          })
-        );
+            rememberHotsearchFullPreview(id, imageDataUrl);
+            prepared[idx] = payload;
+          }
+        };
+        await Promise.all(Array.from({ length: prepConcurrency }, () => prepWorker()));
         const resp = await chrome.runtime.sendMessage({
           action: "PROCESS_HOTSEARCH_BATCH",
           payload: { items: prepared, text, business, autoWrite },
         });
         if (!resp?.ok) {
           appendLog(`[热搜写入] 批量提交失败: ${resp?.error || "未知错误"}`, "error");
+        } else {
+          dispatched = true;
         }
       } else if (text) {
-        await submitHotsearchText(text);
+        const resp = await submitHotsearchText(text);
+        if (resp?.ok !== false) dispatched = true;
       }
+    } catch (err) {
+      appendLog(`[热搜写入] 提交异常: ${err?.message || err}`, "error");
     } finally {
+      if (dispatched && stagedSnapshot.length > 0 && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        for (const item of stagedSnapshot) {
+          if (item?.isObjectUrl && item.previewUrl) {
+            try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+          }
+        }
+      }
+      if (!dispatched) {
+        if (stagedSnapshot.length > 0 && hsStagedImages.length === 0) {
+          hsStagedImages.push(...stagedSnapshot);
+          renderHotsearchStaged();
+        }
+        if (input && text && !input.value) input.value = text;
+      }
       if (btn) {
         btn.disabled = false;
       }
@@ -6360,41 +8156,72 @@ document.addEventListener("DOMContentLoaded", async () => {
       (item) => item && item.status === "error" && (item.kind === "text" ? item.sourceText : hotsearchRetryPayloads.has(item.id))
     );
     if (!retryable.length) return;
-    await Promise.all(
-      retryable.map((item) => {
-        if (item.kind === "text" && item.sourceText) {
-          return submitHotsearchText(item.sourceText, item.id);
-        }
+    const retryImages = [];
+    const retryTexts = [];
+    for (const item of retryable) {
+      if (item.kind === "text" && item.sourceText) {
+        retryTexts.push(item);
+      } else {
         const savedPayload = hotsearchRetryPayloads.get(item.id);
-        return savedPayload ? submitHotsearchImagePayload({ ...savedPayload, id: item.id }) : Promise.resolve();
-      })
-    );
+        if (savedPayload) retryImages.push({ ...savedPayload, id: item.id });
+      }
+    }
+    if (retryImages.length >= 2) {
+      const autoWriteEl = document.getElementById("hsAutoWriteToggle");
+      const autoWrite = autoWriteEl ? Boolean(autoWriteEl.checked) : true;
+      const business = Boolean(document.getElementById("hsBusinessToggle")?.checked);
+      const resp = await chrome.runtime.sendMessage({
+        action: "PROCESS_HOTSEARCH_BATCH",
+        payload: { items: retryImages, text: "", business, autoWrite },
+      }).catch((err) => ({ ok: false, error: err?.message || String(err) }));
+      if (!resp?.ok) {
+        appendLog(`[热搜写入] 批量重试失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } else if (retryImages.length === 1) {
+      await submitHotsearchImagePayload(retryImages[0]);
+    }
+    for (const txtItem of retryTexts) {
+      await submitHotsearchText(txtItem.sourceText, txtItem.id);
+    }
   });
 
   document.getElementById("btnHsClearHistory")?.addEventListener("click", async () => {
-    const resp = await chrome.runtime.sendMessage({ action: "CLEAR_HOTSEARCH_HISTORY" });
-    if (resp?.ok) {
-      cachedHotsearchHistory = [];
-      pendingHotsearchItems.length = 0;
-      hotsearchRetryPayloads.clear();
-      renderHotsearchHistory();
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "CLEAR_HOTSEARCH_HISTORY" });
+      if (resp?.ok) {
+        hotsearchRenderSeq += 1;
+        cachedHotsearchHistory = [];
+        pendingHotsearchItems.length = 0;
+        hotsearchRetryPayloads.clear();
+        hotsearchFullPreviews.clear();
+        renderHotsearchHistory();
+      } else {
+        appendLog(`[热搜写入] 清空历史失败: ${resp?.error || "未知错误"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`[热搜写入] 清空历史异常: ${err?.message || err}`, "error");
     }
   });
 
   // ── 全套配置导出与导入 ──
   const EXPORT_CONFIG_KEYS = [
-    "docSlots",
+    "docPresets",
     "docUrl",
     "linkCol",
     "dryRun",
     "silentMode",
-    "supportedAccounts",
+    "customAccounts",
     "disabledAccounts",
     "accountAliases",
-    "taskParserStripKeywords",
+    "stripKeywords",
     "topicPinConfig",
     "hotsearchConfig",
   ];
+  const LEGACY_EXPORT_KEY_MAP = {
+    docSlots: "docPresets",
+    supportedAccounts: "customAccounts",
+    taskParserStripKeywords: "stripKeywords",
+  };
 
   async function buildAllConfigPayload() {
     const data = await chrome.storage.local.get(EXPORT_CONFIG_KEYS);
@@ -6418,6 +8245,69 @@ document.addEventListener("DOMContentLoaded", async () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     appendLog("已导出全套配置 JSON", "success");
   });
+
+  // ── 脱敏诊断包一键导出 ──
+  document.getElementById("btnExportDiagnosticBundle")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnExportDiagnosticBundle");
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "EXPORT_DIAGNOSTIC_BUNDLE" });
+      if (!resp?.ok || !resp.bundle) {
+        appendLog(`导出诊断包失败: ${resp?.error || "未知异常"}`, "error");
+        return;
+      }
+      const blob = new Blob([JSON.stringify(resp.bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}-${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}${String(d.getSeconds()).padStart(2, "0")}`;
+      a.href = url;
+      a.download = `weibo-sync-diag-${stamp}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      appendLog("已导出脱敏诊断包 JSON（已自动掩码所有 API Key 与敏感凭据）", "success");
+    } catch (err) {
+      appendLog(`导出诊断包异常: ${err?.message || err}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // ── 全局待处理中心聚合横幅 ──
+  function readDismissedPendingCounts() {
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem(PENDING_BANNER_DISMISS_KEY) : "";
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function saveDismissedPendingCounts(summary) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      if (!summary) {
+        localStorage.removeItem(PENDING_BANNER_DISMISS_KEY);
+      } else {
+        localStorage.setItem(PENDING_BANNER_DISMISS_KEY, JSON.stringify({
+          missingReceiptCount: Number(summary.missingReceiptCount || 0),
+          writeBackFailCount: Number(summary.writeBackFailCount || 0),
+          scheduleErrorCount: Number(summary.scheduleErrorCount || 0),
+          topicPinErrorCount: Number(summary.topicPinErrorCount || 0),
+        }));
+      }
+    } catch (_) {}
+  }
+
+  async function refreshPendingActionCenter() {
+    const banner = document.getElementById("pendingActionCenterBanner");
+    if (banner) {
+      banner.style.display = "none";
+      banner.innerHTML = "";
+    }
+  }
 
   document.getElementById("btnCopyAllConfig")?.addEventListener("click", async () => {
     const payload = await buildAllConfigPayload();
@@ -6445,6 +8335,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       for (const key of EXPORT_CONFIG_KEYS) {
         if (src[key] !== undefined) next[key] = src[key];
       }
+      for (const [legacyKey, targetKey] of Object.entries(LEGACY_EXPORT_KEY_MAP)) {
+        if (next[targetKey] === undefined && src[legacyKey] !== undefined) {
+          next[targetKey] = src[legacyKey];
+        }
+      }
       if (!Object.keys(next).length) {
         throw new Error("未在文件中找到可导入的配置项");
       }
@@ -6464,10 +8359,4 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  chrome?.storage?.local?.get?.(["lastActivePopupTab"]).then((res) => {
-    const savedTab = res?.lastActivePopupTab;
-    if (savedTab && tabOrder.includes(savedTab) && savedTab !== activeTabName) {
-      switchTab(savedTab, false);
-    }
-  }).catch(() => {});
 });

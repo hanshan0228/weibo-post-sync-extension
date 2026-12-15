@@ -504,6 +504,82 @@ test('腾讯文档单元格 drive:// 图片附件优先匹配页面已加载的�
   assert.deepEqual([...result.tasks[0].imgUrls], [signedFull]);
 });
 
+test('腾讯文档 drawingManager egAnchorDmlXdr 浮动图片与 cellExtendedValueGrid 单元格图片可正确按行提取', () => {
+  const rows = [
+    ['发布时间', '账号名称', '文案', '物料', '链接'],
+    ['19:51', '新浪新能源', '带浮动图文案一', '', ''],
+    ['19:54', '手机头条', '带浮动图文案二', '', ''],
+    ['19:57', 'BOOM视频', '带单元格扩展图文案三', '', ''],
+  ];
+  const app = spreadsheet(rows, 'BB08J2');
+  app.workbook.drawingManager = {
+    getDrawingsBySheetId: (sid) => sid === 'BB08J2' ? [
+      {
+        sheetId: 'BB08J2',
+        drawingId: '4519644188',
+        drawingType: 2,
+        drawing: {
+          egAnchorDmlXdr: [{
+            oneCellAnchor: {
+              from: { col: 3, row: 1 },
+              pic: {
+                blipFill: {
+                  blip: { link: 'https://docimg5.docs.qq.com/image/float_row2.png', embed: 'rId1' },
+                },
+              },
+            },
+          }],
+        },
+      },
+      {
+        sheetId: 'BB08J2',
+        drawingId: '2019170112',
+        drawingType: 2,
+        drawing: {
+          egAnchorDmlXdr: [{
+            twoCellAnchor: {
+              from: { col: 3, row: 2 },
+              to: { col: 3, row: 2 },
+              pic: {
+                blipFill: {
+                  blip: { embed: 'img/p/20261203/float_row3.jpg' },
+                },
+              },
+            },
+          }],
+        },
+      },
+      {
+        sheetId: 'OTHER_SHEET',
+        drawingId: '999',
+        drawingType: 2,
+        drawing: {
+          egAnchorDmlXdr: [{
+            oneCellAnchor: {
+              from: { col: 3, row: 1 },
+              pic: { blipFill: { blip: { link: 'https://docimg5.docs.qq.com/image/wrong_sheet.png' } } },
+            },
+          }],
+        },
+      },
+    ] : [],
+  };
+  app.workbook.cellExtendedManager = {
+    getCellExtendedValueGrid: (sid) => ({
+      get: (r, c) => (sid === 'BB08J2' && r === 3 && c === 3)
+        ? { url: 'https://docimg5.docs.qq.com/image/cell_ext_row4.png', width: 400, height: 300 }
+        : null,
+    }),
+  };
+  const c = load({ window: { SpreadsheetApp: app, location: { origin: 'https://docs.qq.com' } } });
+  const result = c.directExtractDocTasks('BB08J2', 'E', '', false, false);
+  assert.equal(result.ok, true);
+  assert.equal(result.tasks.length, 3);
+  assert.deepEqual([...result.tasks[0].imgUrls], ['https://docimg5.docs.qq.com/image/float_row2.png']);
+  assert.deepEqual([...result.tasks[1].imgUrls], ['tdimg://img/p/20261203/float_row3.jpg']);
+  assert.deepEqual([...result.tasks[2].imgUrls], ['https://docimg5.docs.qq.com/image/cell_ext_row4.png']);
+});
+
 test('原文链接和视频链接不会压过精确的链接回写列', () => {
   const rows = [
     ['时间', '账号', '文案', '原文链接', '视频链接', '链接'],
@@ -2127,7 +2203,7 @@ test('directPostToWeiboPlatform遇到延迟关闭的二次确认弹窗时只点�
   assert.equal(confirmClicks, 1);
 });
 
-test('directPostToWeiboPlatform 支持斜杠分隔的单行多账号（瑞峰财经/新浪出行）同时勾选并返回各自链接', async () => {
+test('directPostToWeiboPlatform 顿号多账号同发，斜杠备选账号（瑞峰财经/新浪出行）默认只勾选第一个账号', async () => {
   const vis = () => ({ width: 80, height: 24 });
   const makeCheckbox = (name) => {
     const cb = {
@@ -2189,6 +2265,7 @@ test('directPostToWeiboPlatform 支持斜杠分隔的单行多账号（瑞峰财
       createElement: () => ({ style: {}, remove() {} }),
       querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
       querySelectorAll: (sel) => {
+        if (sel.includes('--checked') || sel.includes('aria-checked="true"')) return [acct1, acct2].filter((x) => x.checked);
         if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acct1, acct2];
         if (sel.includes('.n-radio')) return [modeRadio];
         if (sel.includes('.publish_model_item') || sel.includes('.weibo-link-item')) {
@@ -2205,12 +2282,22 @@ test('directPostToWeiboPlatform 支持斜杠分隔的单行多账号（瑞峰财
     },
   });
 
-  const res = await c.directPostToWeiboPlatform({ account: '瑞峰财经/新浪出行', content: '斜杠多账号演练/发博正文' }, false);
-  assert.equal(res.ok, true, res.error);
+  // 1) 斜杠备选默认只勾选第一个账号
+  const resSlash = await c.directPostToWeiboPlatform({ account: '瑞峰财经/新浪出行', content: '斜杠备选演练/发博正文' }, false);
+  assert.equal(resSlash.ok, true, resSlash.error);
+  assert.equal(acct1.checked, true);
+  assert.equal(acct2.checked, false);
+  assert.equal(resSlash.postUrlsByAccount['瑞峰财经'], 'https://weibo.com/111111/SLASH1');
+
+  // 2) 顿号仍支持多账号同时勾选
+  acct1.checked = false;
+  acct2.checked = false;
+  const resMulti = await c.directPostToWeiboPlatform({ account: '瑞峰财经、新浪出行', content: '顿号多账号发博正文' }, false);
+  assert.equal(resMulti.ok, true, resMulti.error);
   assert.equal(acct1.checked, true);
   assert.equal(acct2.checked, true);
-  assert.equal(res.postUrlsByAccount['瑞峰财经'], 'https://weibo.com/111111/SLASH1');
-  assert.equal(res.postUrlsByAccount['新浪出行'], 'https://weibo.com/222222/SLASH2');
+  assert.equal(resMulti.postUrlsByAccount['瑞峰财经'], 'https://weibo.com/111111/SLASH1');
+  assert.equal(resMulti.postUrlsByAccount['新浪出行'], 'https://weibo.com/222222/SLASH2');
 });
 
 test('directWriteCellToDoc 支持多行微博链接写回同一单元格并拆分为多段超链接', async () => {
@@ -2488,6 +2575,1394 @@ test('directPostToWeiboPlatform 支持多账号分批渲染与带括号重复条
   assert.equal(recRes.postUrl, 'https://weibo.com/222222/B2');
   assert.equal(dlgOpen, false);
 });
+
+test('directRecoverPublishedWeiboUrl 忽略正文里的历史日期并容忍同源服务端时钟偏移及分体tbody', async () => {
+  const targetContent = '#云深处有大咖#活动回顾 11-28 10:00 开启，今天精彩继续';
+  const pad = (n) => String(n).padStart(2, '0');
+  // 模拟本地时间比微博服务端快 120 秒：startedAt 比服务端时间晚，若不校准会被判为历史旧博
+  const skewMs = -120_000;
+  const localNow = Date.now();
+  const serverNow = localNow + skewMs;
+  const srvDate = new Date(serverNow);
+  const srvTimeStr = `${srvDate.getFullYear()}-${pad(srvDate.getMonth() + 1)}-${pad(srvDate.getDate())} ${pad(srvDate.getHours())}:${pad(srvDate.getMinutes())}:${pad(srvDate.getSeconds())}`;
+
+  let dialogOpen = false;
+  const getLinkBtn = {
+    innerText: '获取链接',
+    dispatchEvent() {},
+    click() { dialogOpen = true; },
+  };
+  const linksDialog = {
+    querySelector: () => ({ click() { dialogOpen = false; } }),
+    querySelectorAll: (sel) => (sel.includes('weibo-link-item')
+      ? [{
+          querySelector: (q) => q.includes('nickname')
+            ? { innerText: '硬核大脑' }
+            : { innerText: 'https://weibo.com/777777/SKEWFIXED9', getAttribute: () => null },
+        }]
+      : []),
+  };
+
+  let leftTbody;
+  let rightTbody;
+  const leftRow = {
+    innerText: targetContent,
+    innerHTML: '',
+    closest: (s) => (s === 'tbody' ? leftTbody : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('td') ? [{ innerText: targetContent, getAttribute: () => null }] : []),
+    getAttribute: () => null,
+  };
+  const rightRow = {
+    innerText: `1 发布成功 ${srvTimeStr} 获取链接`,
+    innerHTML: '',
+    closest: (s) => (s === 'tbody' ? rightTbody : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('td')) {
+        return [
+          { innerText: '1', getAttribute: () => null },
+          { innerText: '发布成功', getAttribute: () => null },
+          { innerText: srvTimeStr, getAttribute: () => null },
+          { innerText: '获取链接', getAttribute: () => null },
+        ];
+      }
+      if (sel.includes('button')) return [getLinkBtn];
+      return [];
+    },
+    getAttribute: () => null,
+  };
+  leftTbody = { querySelectorAll: () => [leftRow] };
+  rightTbody = { querySelectorAll: () => [rightRow] };
+
+  const c = load({
+    Date,
+    location: { origin: 'https://ai-publish-platform.weibo.com' },
+    fetch: async () => ({
+      headers: { get: (k) => (String(k).toLowerCase() === 'date' ? new Date(serverNow).toUTCString() : null) },
+    }),
+    window: {
+      __weiboSyncSubmission: {
+        account: '硬核大脑',
+        content: targetContent,
+        submitted: true,
+        startedAt: localNow - 10_000,
+        previousUrls: [],
+      },
+    },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => {
+        if (sel.includes('columnheader')) {
+          return [
+            { innerText: '标题' },
+            { innerText: '微博数量' },
+            { innerText: '任务状态' },
+            { innerText: '任务创建时间' },
+            { innerText: '操作' },
+          ];
+        }
+        if (sel === 'tbody') return [leftTbody, rightTbody];
+        if (sel.includes('weibo-links-dialog')) return dialogOpen ? [linksDialog] : [];
+        return [leftRow, rightRow];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directRecoverPublishedWeiboUrl('硬核大脑', targetContent);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/777777/SKEWFIXED9');
+});
+
+test('directRecoverPublishedWeiboUrl 支持 4+1 固定操作列分体表且不被页面隐藏空弹窗阻断点击获取链接', async () => {
+  const targetContent = '#四加一固定列#测试正文';
+  const nowMs = Date.now();
+  const d = new Date(nowMs);
+  const pad = (n) => String(n).padStart(2, '0');
+  const timeStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+  let dialogOpen = false;
+  let clickCount = 0;
+  const getLinkBtn = {
+    innerText: '获取链接',
+    dispatchEvent() {},
+    click() { clickCount++; dialogOpen = true; },
+  };
+  const hiddenModal = {
+    innerText: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const linksDialog = {
+    querySelector: () => ({ click() { dialogOpen = false; } }),
+    querySelectorAll: (sel) => (sel.includes('weibo-link-item')
+      ? [{
+          querySelector: (q) => q.includes('nickname')
+            ? { innerText: '硬核大脑' }
+            : { innerText: 'https://weibo.com/888888/SPLIT4PLUS1', getAttribute: () => null },
+        }]
+      : []),
+  };
+
+  let mainTbody;
+  let actionTbody;
+  const mainRow = {
+    innerText: `${targetContent} 1 发布成功 ${timeStr}`,
+    innerHTML: '',
+    closest: (s) => (s === 'tbody' ? mainTbody : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('td')
+      ? [
+          { innerText: targetContent, getAttribute: () => null },
+          { innerText: '1', getAttribute: () => null },
+          { innerText: '发布成功', getAttribute: () => null },
+          { innerText: timeStr, getAttribute: () => null },
+        ]
+      : []),
+    getAttribute: () => null,
+  };
+  const actionRow = {
+    innerText: '获取链接',
+    innerHTML: '',
+    closest: (s) => (s === 'tbody' ? actionTbody : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('td')) return [{ innerText: '获取链接', getAttribute: () => null }];
+      if (sel.includes('button')) return [getLinkBtn];
+      return [];
+    },
+    getAttribute: () => null,
+  };
+  mainTbody = { querySelectorAll: () => [mainRow] };
+  actionTbody = { querySelectorAll: () => [actionRow] };
+
+  const c = load({
+    Date,
+    window: {
+      __weiboSyncSubmission: {
+        account: '硬核大脑',
+        content: targetContent,
+        submitted: true,
+        startedAt: nowMs - 2000,
+        previousUrls: [],
+      },
+    },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => {
+        if (sel.includes('columnheader')) {
+          return [
+            { innerText: '标题' },
+            { innerText: '微博数量' },
+            { innerText: '任务状态' },
+            { innerText: '任务创建时间' },
+            { innerText: '操作' },
+          ];
+        }
+        if (sel === 'tbody') return [mainTbody, actionTbody];
+        if (sel.includes('weibo-links-dialog')) return dialogOpen ? [hiddenModal, linksDialog] : [hiddenModal];
+        return [mainRow, actionRow];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directRecoverPublishedWeiboUrl('硬核大脑', targetContent);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/888888/SPLIT4PLUS1');
+  assert.equal(clickCount, 1);
+});
+
+test('directRecoverPublishedWeiboUrl 支持弹窗内表格制表符/状态干扰及 input 只读链接框', async () => {
+  const targetContent = '#弹窗表格提取#测试';
+  const nowMs = Date.now();
+  const d = new Date(nowMs);
+  const pad = (n) => String(n).padStart(2, '0');
+  const timeStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+  let dialogOpen = false;
+  const getLinkBtn = {
+    innerText: '获取链接',
+    dispatchEvent() {},
+    click() { dialogOpen = true; },
+  };
+  const linksDialog = {
+    innerText: '1\t新浪热点\t发布成功\thttps://weibo.com/111222/SINA1\t复制链接\n2\t锐视频RAYVIDEO\t发布成功\thttps://weibo.com/333444/RAY2\t复制链接',
+    querySelector: () => ({ click() { dialogOpen = false; } }),
+    querySelectorAll: (sel) => (sel.includes('tr')
+      ? [{
+          innerText: '锐视频RAYVIDEO\t发布成功',
+          querySelector: (q) => (q.includes('input') ? { value: 'https://weibo.com/333444/RAY2', getAttribute: () => null } : null),
+          querySelectorAll: () => [{ innerText: '2' }, { innerText: '锐视频RAYVIDEO' }, { innerText: '发布成功' }],
+        }]
+      : []),
+  };
+  const row = {
+    innerText: `${targetContent} 2 发布成功 ${timeStr} 获取链接`,
+    innerHTML: '',
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('td')) {
+        return [
+          { innerText: targetContent, getAttribute: () => null },
+          { innerText: '2', getAttribute: () => null },
+          { innerText: '发布成功', getAttribute: () => null },
+          { innerText: timeStr, getAttribute: () => null },
+        ];
+      }
+      if (sel.includes('button')) return [getLinkBtn];
+      return [];
+    },
+    getAttribute: () => null,
+  };
+  const c = load({
+    Date,
+    window: {
+      __weiboSyncSubmission: {
+        account: '锐视频RAYVIDEO',
+        accounts: ['新浪热点', '锐视频RAYVIDEO'],
+        content: targetContent,
+        submitted: true,
+        startedAt: nowMs - 2000,
+        previousUrls: [],
+      },
+    },
+    document: {
+      body: {},
+      querySelectorAll: (sel) => {
+        if (sel.includes('columnheader')) return [{ innerText: '标题' }, { innerText: '操作' }];
+        if (sel.includes('weibo-links-dialog')) return dialogOpen ? [linksDialog] : [];
+        return [row];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directRecoverPublishedWeiboUrl('锐视频RAYVIDEO', targetContent);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/333444/RAY2');
+});
+
+test('directCopyPublishPageResult 在弹窗发布中超过40轮仍继续等待并支持确认弹窗与复制全部链接', async () => {
+  let confirmed = false;
+  let polls = 0;
+  const visRect = () => ({ width: 200, height: 120 });
+  const confirmBtn = {
+    innerText: '确认发布',
+    click() { confirmed = true; },
+  };
+  const copyBtn = {
+    innerText: '复制全部链接',
+    closest: () => null,
+    dispatchEvent() {},
+    click() {
+      c.window.__clipCaptured = '锐视频RAYVIDEO: https://weibo.com/111/COPYA\nBOOM视频: https://weibo.com/222/COPYB';
+    },
+  };
+  const dlg = {
+    get innerText() {
+      if (!confirmed) return '确认发布该微博？';
+      polls++;
+      return polls < 45 ? '正在发布，请稍候...' : '发布成功 复制全部链接';
+    },
+    getBoundingClientRect: visRect,
+    querySelectorAll: (sel) => {
+      if (!confirmed && sel.includes('button')) return [confirmBtn];
+      return [];
+    },
+  };
+  const c = load({
+    navigator: {},
+    document: {
+      documentElement: { outerHTML: '<div>保存并发布 weibo_editor</div>' },
+      body: { innerHTML: '<div>保存并发布 weibo_editor post_footer_btn</div>' },
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('n-dialog') && !sel.includes('button') && !sel.includes('link')) return [dlg];
+        if (confirmed && polls >= 45 && sel.includes('button')) return [copyBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const res = await c.directCopyPublishPageResult();
+  assert.equal(confirmed, true);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/111/COPYA');
+  assert.equal(res.postEntries.length, 2);
+});
+
+test('directPostToWeiboPlatform 开启 scatterPublish 时点击发布后直接返回散列已提交，不等待回执链接', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const acctChecked = { '新浪热点': false };
+  const box = {
+    innerText: '新浪热点',
+    textContent: '新浪热点',
+    classList: { contains: () => acctChecked['新浪热点'] },
+    getAttribute: () => String(acctChecked['新浪热点']),
+    closest() { return this; },
+    querySelector: () => ({ checked: acctChecked['新浪热点'] }),
+    scrollIntoView() {},
+    click() { acctChecked['新浪热点'] = !acctChecked['新浪热点']; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  let modeClicked = false;
+  let scatterClicked = false;
+  const scatterRadio = {
+    innerText: '散列发布',
+    classList: { contains: () => modeClicked },
+    getAttribute: () => String(modeClicked),
+    closest: () => null,
+    querySelector: () => null,
+    click() { modeClicked = true; },
+  };
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() { scatterClicked = true; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [box];
+        if (sel.includes('.n-radio')) return [scatterRadio];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '新浪热点', content: '散列测试正文', scatterPublish: true }, false);
+  assert.equal(modeClicked, true);
+  assert.equal(scatterClicked, true);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.submitted, true);
+  assert.equal(res.scatterPublish, true);
+  assert.equal(res.skipLinkExtraction, true);
+  assert.equal(res.postUrl, '');
+});
+
+test('directPostToWeiboPlatform 检测到隐藏/残留非目标已选账号时阻断提交且不点击发布', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const zero = () => ({ width: 0, height: 0 });
+  let targetChecked = false;
+  let publishClicked = false;
+  const targetBox = {
+    innerText: '苹果君',
+    textContent: '苹果君',
+    classList: { contains: (cls) => cls === 'account_selector_checkbox' || (cls === 'n-checkbox--checked' && targetChecked) },
+    getAttribute: (k) => (k === 'aria-checked' ? String(targetChecked) : null),
+    closest() { return this; },
+    querySelector: (sel) => (sel.includes('label') ? { innerText: '苹果君' } : { checked: targetChecked }),
+    scrollIntoView() {},
+    click() { targetChecked = !targetChecked; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const residualBox = {
+    innerText: '新浪热点\n已绑定',
+    textContent: '新浪热点\n已绑定',
+    classList: { contains: (cls) => cls === 'account_selector_checkbox' || cls === 'n-checkbox--checked' },
+    getAttribute: (k) => (k === 'aria-checked' ? 'true' : null),
+    closest() { return this; },
+    querySelector: (sel) => (sel.includes('label') ? { innerText: '新浪热点\n已绑定' } : { checked: true }),
+    scrollIntoView() {},
+    click() {},
+    getBoundingClientRect: zero,
+    getClientRects: () => [],
+  };
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() { publishClicked = true; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: (node) => (node === residualBox
+        ? { display: 'none', visibility: 'hidden', opacity: '0' }
+        : { display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox--checked') || sel.includes('aria-checked="true"')) return [residualBox, ...(targetChecked ? [targetBox] : [])];
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [targetBox, residualBox];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '苹果君', content: '防残留串号测试' }, false);
+  assert.equal(publishClicked, false);
+  assert.equal(res.ok, false);
+  assert.equal(res.submitted, false);
+  assert.match(res.error, /残留已选账号.*新浪热点/);
+});
+
+test('directExtractDocTasks 存在配图列时跳过链接列右侧备注列与非图片相对路径', () => {
+  const c = load({
+    window: {
+      SpreadsheetApp: spreadsheet([
+        ['时间', '账号', '文案', '配图', '链接', '相关说明'],
+        ['14:03', '硬核大脑', '第6行测试正文', '', '', '素材包 https://drive.docs.qq.com/0123456789abcdef/pack'],
+      ]),
+    },
+  });
+  const res = c.directExtractDocTasks('', '', '', false, false);
+  assert.equal(res.ok, true);
+  assert.equal(res.tasks.length, 1);
+  assert.deepEqual([...res.tasks[0].imgUrls], []);
+});
+
+test('散列发布遇到嵌套确认弹窗时同一确认按钮仅点击一次，不触发二次提交', async () => {
+  let scatterModalOpen = false;
+  let publishClickCount = 0;
+  let confirmClickCount = 0;
+  const makeClassList = (names = []) => ({
+    contains: (name) => names.includes(name),
+    add() {},
+    remove() {},
+  });
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post' },
+      HTMLTextAreaElement: class { focus() {} dispatchEvent() {} },
+    },
+  });
+  const textarea = { tagName: 'TEXTAREA', value: '', focus() {}, dispatchEvent() {} };
+  const scatterRadio = {
+    innerText: '散列发布',
+    classList: makeClassList(['n-radio']),
+    getAttribute: () => null,
+    closest: () => null,
+    querySelector: () => null,
+    click() {},
+    getBoundingClientRect: () => ({ width: 80, height: 28 }),
+    offsetParent: {},
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: makeClassList(['n-button']),
+    getAttribute: () => null,
+    scrollIntoView() {},
+    click() {
+      publishClickCount += 1;
+      scatterModalOpen = true;
+    },
+    getBoundingClientRect: () => ({ width: 100, height: 32 }),
+    offsetParent: {},
+  };
+  const confirmBtn = {
+    innerText: '确认',
+    disabled: false,
+    classList: makeClassList(['n-button']),
+    getAttribute: () => null,
+    click() {
+      confirmClickCount += 1;
+    },
+    getBoundingClientRect: () => ({ width: 64, height: 28 }),
+    offsetParent: {},
+  };
+  const innerDialogAction = {
+    innerText: '取消 确认',
+    classList: makeClassList(['n-dialog__action']),
+    contains: (el) => el === confirmBtn,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [confirmBtn] : []),
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    offsetParent: {},
+  };
+  const outerDialog = {
+    innerText: '提示 确认按散列发布提交这6条吗？ 取消 确认',
+    classList: makeClassList(['n-dialog']),
+    contains: (el) => el === innerDialogAction || el === confirmBtn,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [confirmBtn] : []),
+    getBoundingClientRect: () => ({ width: 420, height: 180 }),
+    offsetParent: {},
+  };
+
+  c.document = {
+    querySelector: (sel) => (String(sel).includes('textarea') ? textarea : null),
+    querySelectorAll: (sel) => {
+      const s = String(sel);
+      if (s.includes('.n-radio')) return [scatterRadio];
+      if (s.includes('.n-dialog') && scatterModalOpen) return [outerDialog, innerDialogAction];
+      if (s.includes('button') || s.includes('n-button')) return [publishBtn];
+      return [];
+    },
+    getElementById: () => null,
+    createElement: () => ({ style: {}, remove() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    body: { innerText: '', innerHTML: '', appendChild() {} },
+  };
+
+  const res = await c.directPostToWeiboPlatform(
+    { content: '散列防重测试文案', scatterPublish: true },
+    false
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.scatterPublish, true);
+  assert.equal(publishClickCount, 1);
+  assert.equal(confirmClickCount, 1);
+});
+
+test('散列发布不得误点 .n-dialog.craw 内层子节点，且同一弹窗按钮重建与文案变化时不二次点击', async () => {
+  let scatterModalOpen = false;
+  let confirmClicks = 0;
+  let crawConfirmClicks = 0;
+  let modalRenderVersion = 0;
+  const makeClassList = (names = []) => ({
+    contains: (name) => names.includes(name),
+    add() {},
+    remove() {},
+  });
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post' },
+      HTMLTextAreaElement: class { focus() {} dispatchEvent() {} },
+    },
+  });
+  const textarea = { tagName: 'TEXTAREA', value: '', focus() {}, dispatchEvent() {} };
+  const scatterRadio = {
+    innerText: '散列发布',
+    classList: makeClassList(['n-radio']),
+    getAttribute: () => null,
+    closest: () => null,
+    querySelector: () => null,
+    click() {},
+    getBoundingClientRect: () => ({ width: 80, height: 28 }),
+    offsetParent: {},
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: makeClassList(['n-button']),
+    getAttribute: () => null,
+    scrollIntoView() {},
+    click() {
+      scatterModalOpen = true;
+    },
+    getBoundingClientRect: () => ({ width: 100, height: 32 }),
+    offsetParent: {},
+  };
+  const crawConfirmBtn = {
+    innerText: '确定',
+    disabled: false,
+    classList: makeClassList(['n-button']),
+    getAttribute: () => null,
+    click() {
+      crawConfirmClicks += 1;
+    },
+    getBoundingClientRect: () => ({ width: 64, height: 28 }),
+    offsetParent: {},
+  };
+  const crawAction = {
+    innerText: '取消 确定',
+    classList: makeClassList(['n-dialog__action']),
+    closest: (sel) => (String(sel).includes('.craw') ? crawDlg : null),
+    contains: (el) => el === crawConfirmBtn,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [crawConfirmBtn] : []),
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    offsetParent: {},
+  };
+  const crawDlg = {
+    innerText: '抓取微博 取消 确定',
+    classList: makeClassList(['n-dialog', 'craw']),
+    closest: (sel) => (String(sel).includes('.craw') ? crawDlg : null),
+    contains: (el) => el === crawAction || el === crawConfirmBtn,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [crawConfirmBtn] : []),
+    getBoundingClientRect: () => ({ width: 420, height: 180 }),
+    offsetParent: {},
+  };
+  const makeFreshConfirmBtn = () => ({
+    innerText: '确 认',
+    disabled: false,
+    classList: makeClassList(['n-button']),
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+      modalRenderVersion += 1;
+    },
+    getBoundingClientRect: () => ({ width: 64, height: 28 }),
+    offsetParent: {},
+  });
+  const confirmDialog = {
+    get innerText() {
+      return `提示 确认按散列发布提交吗？(${modalRenderVersion}s) 取消 确 认`;
+    },
+    classList: makeClassList(['n-dialog']),
+    closest: () => null,
+    contains: () => false,
+    // 每次轮询模拟 Vue 重建了全新的按钮 DOM 实例
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [makeFreshConfirmBtn()] : []),
+    getBoundingClientRect: () => ({ width: 420, height: 180 }),
+    offsetParent: {},
+  };
+
+  c.document = {
+    querySelector: (sel) => {
+      const s = String(sel);
+      if (s.includes('textarea')) return textarea;
+      if (s === '.n-dialog.craw') return crawDlg;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      const s = String(sel);
+      if (s.includes('.n-radio')) return [scatterRadio];
+      if (s.includes('.n-dialog') && scatterModalOpen) return [crawDlg, crawAction, confirmDialog];
+      if (s.includes('button') || s.includes('n-button')) return [publishBtn];
+      return [];
+    },
+    getElementById: () => null,
+    createElement: () => ({ style: {}, remove() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    body: { innerText: '', innerHTML: '', appendChild() {} },
+  };
+
+  const res = await c.directPostToWeiboPlatform(
+    { content: '散列防泄漏与防重绘测试文案', scatterPublish: true },
+    false
+  );
+  assert.equal(res.ok, true);
+  assert.equal(crawConfirmClicks, 0);
+  assert.equal(confirmClicks, 1);
+});
+
+test('超过60字确认弹窗跨 directCopyPublishPageResult 交接时签名一致，不重复点击', async () => {
+  let confirmClicks = 0;
+  const longModalText = '这是一段超过六十个字符的微博发稿中台二次风险确认提示文案用于验证跨函数交接时前后签名截断长度完全一致绝不会因为截断差异导致重复点击确认提交按钮 取消 确认发布';
+  const expectedSig = `${longModalText.replace(/\s+/g, ' ').trim().slice(0, 80)}::确认发布`;
+  const confirmBtn = {
+    innerText: '确认发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+    },
+    getBoundingClientRect: () => ({ width: 80, height: 32 }),
+  };
+  const dlg = {
+    innerText: longModalText,
+    classList: { contains: () => false },
+    closest: () => null,
+    contains: (el) => el === confirmBtn,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [confirmBtn] : []),
+    getBoundingClientRect: () => ({ width: 420, height: 180 }),
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post' },
+      __weiboSyncSubmission: { clickedConfirmSigs: [expectedSig], previousUrls: [] },
+      __clipCaptured: '',
+    },
+  });
+  c.document = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => (String(sel).includes('.n-dialog') ? [dlg] : []),
+    addEventListener() {},
+    removeEventListener() {},
+    body: { innerText: '', innerHTML: '' },
+  };
+  const res = await c.directCopyPublishPageResult();
+  assert.equal(res.ok, false);
+  assert.equal(confirmClicks, 0);
+});
+
+test('directPostToWeiboPlatform 遇到敏感词风险等级确认弹窗（点击【确认】继续发送）时自动点击一次确认并取回链接', async () => {
+  let confirmClicks = 0;
+  let cancelClicks = 0;
+  let confirmed = false;
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '立即发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  const acctBox = {
+    innerText: '新浪军事',
+    textContent: '新浪军事',
+    classList: { contains: () => false },
+    getAttribute: () => 'false',
+    closest: () => null,
+    querySelector: () => ({ checked: true }),
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const cancelBtn = {
+    innerText: '取消',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() { cancelClicks += 1; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const confirmBtn = {
+    innerText: '确认',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+      confirmed = true;
+    },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const riskModal = {
+    innerText: '提示 风险等级：高；敏感词：高质量发展/新质生产力； 点击【确认】继续发送，点击【取消】返回修改 取消 确认',
+    classList: { contains: () => false },
+    closest: () => null,
+    contains: (el) => el === cancelBtn || el === confirmBtn,
+    querySelectorAll: (sel) => (sel.includes('button') ? [cancelBtn, confirmBtn] : []),
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('.publish_model') && sel.includes('n-dialog')) {
+          return confirmed ? [] : [riskModal];
+        }
+        if (sel.includes('.publish_model_item') || sel.includes('.weibo-link-item')) {
+          return confirmed ? [{
+            querySelector: (s) => (s.includes('nickname') ? { innerText: '新浪军事' } : { href: 'https://weibo.com/1496814565/RISK01' }),
+          }] : [];
+        }
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '新浪军事', content: '高质量发展与新质生产力相关正文' }, false);
+  assert.equal(confirmClicks, 1);
+  assert.equal(cancelClicks, 0);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/1496814565/RISK01');
+});
+
+test('directPostToWeiboPlatform 遇到纯拦截失败弹窗（无继续发送选项或禁止继续）时绝不误点确定', async () => {
+  let okClicks = 0;
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '立即发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  const acctBox = {
+    innerText: '新浪军事',
+    textContent: '新浪军事',
+    classList: { contains: () => false },
+    getAttribute: () => 'false',
+    closest: () => null,
+    querySelector: () => ({ checked: true }),
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const okBtn = {
+    innerText: '确定',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() { okClicks += 1; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const blockModal = {
+    innerText: '发布失败：内容包含违规敏感词，已拦截无法继续发送 确定',
+    classList: { contains: () => false },
+    closest: () => null,
+    contains: (el) => el === okBtn,
+    querySelectorAll: (sel) => (sel.includes('button') ? [okBtn] : []),
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('.publish_model') && sel.includes('n-dialog')) return [blockModal];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '新浪军事', content: '违规拦截测试正文' }, false);
+  assert.equal(okClicks, 0);
+  assert.equal(res.ok, false);
+});
+
+test('散列发布遇到敏感词风险等级确认弹窗（点击【确认】继续发送）时自动点击一次确认并完成提交', async () => {
+  let confirmClicks = 0;
+  let confirmed = false;
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '散列发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  const acctBox = {
+    innerText: '新浪军事',
+    textContent: '新浪军事',
+    classList: { contains: () => false },
+    getAttribute: () => 'false',
+    closest: () => null,
+    querySelector: () => ({ checked: true }),
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const confirmBtn = {
+    innerText: '确认',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+      confirmed = true;
+    },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const riskModal = {
+    innerText: '提示 风险等级：高；敏感词：高质量发展/新质生产力； 点击【确认】继续发送，点击【取消】返回修改 取消 确认',
+    classList: { contains: () => false },
+    closest: () => null,
+    contains: (el) => el === confirmBtn,
+    querySelectorAll: (sel) => (sel.includes('button') ? [confirmBtn] : []),
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('.n-dialog') && !sel.includes('.publish_model')) {
+          return confirmed ? [] : [riskModal];
+        }
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '新浪军事', content: '散列风险确认正文', scatterPublish: true }, false);
+  assert.equal(confirmClicks, 1);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.scatterPublish, true);
+});
+
+test('directCopyPublishPageResult 遇到敏感词风险确认弹窗（点击【确认】继续发送）时点击一次确认并提取后续链接', async () => {
+  let confirmClicks = 0;
+  let confirmed = false;
+  const vis = () => ({ width: 100, height: 24 });
+  const confirmBtn = {
+    innerText: '确认',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+      confirmed = true;
+    },
+    getBoundingClientRect: vis,
+  };
+  const riskDlg = {
+    innerText: '提示 风险等级：高；敏感词：高质量发展/新质生产力； 点击【确认】继续发送，点击【取消】返回修改 取消 确认',
+    classList: { contains: () => false },
+    closest: () => null,
+    contains: (el) => el === confirmBtn,
+    querySelectorAll: (sel) => (String(sel).includes('button') ? [confirmBtn] : []),
+    getBoundingClientRect: vis,
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post' },
+      __weiboSyncSubmission: { clickedConfirmSigs: [], previousUrls: [] },
+      __clipCaptured: '',
+    },
+  });
+  c.document = {
+    querySelector: (sel) => (confirmed && String(sel) === '.publish_model' ? {} : null),
+    querySelectorAll: (sel) => {
+      if (confirmed && String(sel).includes('.publish_model_link')) {
+        return [{
+          closest: (s) => (String(s).includes('.publish_model') ? {} : null),
+          getAttribute: (attr) => (attr === 'href' ? 'https://weibo.com/1496814565/COPYRISK01' : null),
+          textContent: 'https://weibo.com/1496814565/COPYRISK01',
+        }];
+      }
+      if (confirmed && String(sel).includes('.publish_model_item')) {
+        return [{
+          querySelector: (s) => (String(s).includes('nickname') ? { innerText: '新浪军事' } : { href: 'https://weibo.com/1496814565/COPYRISK01', getAttribute: () => 'https://weibo.com/1496814565/COPYRISK01', textContent: 'https://weibo.com/1496814565/COPYRISK01' }),
+        }];
+      }
+      if (!confirmed && String(sel).includes('.n-dialog')) return [riskDlg];
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    body: { innerText: '', innerHTML: '' },
+  };
+
+  const res = await c.directCopyPublishPageResult();
+  assert.equal(confirmClicks, 1);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/1496814565/COPYRISK01');
+});
+
+test('directPostToWeiboPlatform 后台定时器节流时按真实耗时上限及时退出轮询并记录阶段标记，避免拖到120秒硬超时', async () => {
+  let fakeMs = 0;
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '立即发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  const acctBox = {
+    innerText: '新浪军事',
+    textContent: '新浪军事',
+    classList: { contains: () => false },
+    getAttribute: () => 'false',
+    closest: () => null,
+    querySelector: () => ({ checked: true }),
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const c = load({
+    performance: { now: () => fakeMs },
+    setTimeout: (fn) => {
+      fakeMs += 1000;
+      fn();
+      return 0;
+    },
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const res = await c.directPostToWeiboPlatform({ account: '新浪军事', content: '后台节流耗时上限测试', __submitToken: 'tok_throttle_1' }, false);
+  assert.equal(res.ok, false);
+  assert.equal(res.submitted, true);
+  assert.ok(fakeMs < 60000, `应在60秒内安全退出而非拖满70-120秒: fakeMs=${fakeMs}`);
+  assert.equal(c.window.__weiboSyncPostStage.stage, 'poll_result');
+  assert.equal(c.window.__weiboSyncPostStage.submitToken, 'tok_throttle_1');
+});
+
+test('directCopyPublishPageResult 生成带括号昵称的 baseNormNick，并在后台节流时按 performance.now() 安全退出', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const itemNode = {
+    querySelector: (s) => (String(s).includes('nickname')
+      ? { innerText: '新浪军事（军事）' }
+      : { href: 'https://weibo.com/1496814565/PAREN01', getAttribute: () => 'https://weibo.com/1496814565/PAREN01', textContent: 'https://weibo.com/1496814565/PAREN01' }),
+  };
+  const c1 = load({
+    window: { location: { href: 'https://ai-publish-platform.weibo.com/#/post' }, __weiboSyncSubmission: { previousUrls: [] }, __clipCaptured: '' },
+    document: {
+      documentElement: { outerHTML: '<div class="publish_model"><div class="publish_model_item"><div class="publish_model_link">https://weibo.com/1496814565/PAREN01</div></div></div>' },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (String(sel).includes('.publish_model_item') ? [itemNode] : []),
+      addEventListener() {},
+      removeEventListener() {},
+      body: { innerText: '', innerHTML: '' },
+    },
+  });
+  const okRes = await c1.directCopyPublishPageResult();
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.postEntries[0].baseNormNick, '新浪军事');
+
+  let fakeMs = 0;
+  const c2 = load({
+    performance: { now: () => fakeMs },
+    setTimeout: (fn) => { fakeMs += 1000; fn(); return 0; },
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __weiboSyncSubmission: { previousUrls: [] },
+      __clipCaptured: '',
+    },
+    document: {
+      documentElement: { outerHTML: '<div></div>' },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+      body: { innerText: '', innerHTML: '' },
+    },
+  });
+  const timeoutRes = await c2.directCopyPublishPageResult();
+  assert.equal(timeoutRes.ok, false);
+  assert.ok(fakeMs <= 31000, `directCopyPublishPageResult 应在 28-30 秒耗时上限内退出，实际 fakeMs=${fakeMs}`);
+});
+
+test('directRecoverPublishedWeiboUrl 在后台节流时按 performance.now() 上限退出，不拖满45秒超时', async () => {
+  let fakeMs = 0;
+  const c = load({
+    performance: { now: () => fakeMs },
+    setTimeout: (fn) => { fakeMs += 2500; fn(); return 0; },
+    fetch: async () => ({ headers: { get: () => null } }),
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/wb-list', origin: 'https://ai-publish-platform.weibo.com' },
+      __weiboSyncSubmission: { account: '新浪军事', content: '列表耗时上限测试', startedAt: 1000, submitted: true, previousUrls: [] },
+      __clipCaptured: '',
+    },
+    document: {
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+      body: { innerText: '', innerHTML: '' },
+    },
+  });
+  const res = await c.directRecoverPublishedWeiboUrl('新浪军事', '列表耗时上限测试');
+  assert.equal(res.ok, false);
+  assert.ok(fakeMs <= 31000, `directRecoverPublishedWeiboUrl 应在 28-30 秒耗时上限内退出，实际 fakeMs=${fakeMs}`);
+});
+
+test('directPostToWeiboPlatform 等待期间检测到取消标记时立即安全退出，且总耗时超95秒时退出结果轮询', async () => {
+  const cCancel = load({
+    setTimeout: (fn) => {
+      cCancel.window.__weiboSyncCancelledJobs = { job_stop_wait: true };
+      fn();
+      return 0;
+    },
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      __weiboSyncCancelledJobs: {},
+    },
+    document: {
+      body: { innerText: '', innerHTML: '' },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+  });
+  const cancelRes = await cCancel.directPostToWeiboPlatform({ account: '新浪军事', content: '取消测试', __syncJobId: 'job_stop_wait' }, false);
+  assert.equal(cancelRes.ok, false);
+  assert.equal(cancelRes.submitted, false);
+  assert.match(cancelRes.error, /已停止/);
+
+  let fakeMs = 0;
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  const modeRadio = {
+    innerText: '立即发布',
+    classList: { contains: (cls) => cls === 'n-radio--checked' },
+    getAttribute: () => 'true',
+    closest: () => null,
+    querySelector: () => null,
+  };
+  const acctBox = {
+    innerText: '新浪军事',
+    textContent: '新浪军事',
+    classList: { contains: () => false },
+    getAttribute: () => 'false',
+    closest: () => null,
+    querySelector: () => ({ checked: true }),
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: () => null,
+    scrollIntoView() {},
+    click() { fakeMs = 96000; },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+  };
+  const cCap = load({
+    performance: { now: () => fakeMs },
+    setTimeout: (fn) => { fakeMs += 1000; fn(); return 0; },
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+    },
+    document: {
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const capRes = await cCap.directPostToWeiboPlatform({ account: '新浪军事', content: '总耗时上限测试' }, false);
+  assert.equal(capRes.ok, false);
+  assert.equal(capRes.submitted, true);
+  assert.equal(fakeMs, 110000, '总耗时超过110秒时应在结果轮询达到总耗时上限后立即退出');
+});
+
+test('directPostToWeiboPlatform 支持唯一英文后缀兜底（时刻→时刻TIMEVIDEO、对焦→对焦Focus），且拒绝歧义前缀（新浪）', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const makeBox = (label) => {
+    let checked = false;
+    const box = {
+      innerText: label,
+      textContent: label,
+      classList: { contains: (cls) => cls === 'n-checkbox--checked' && checked },
+      getAttribute: (attr) => (attr === 'aria-checked' ? String(checked) : null),
+      closest: () => null,
+      querySelector: (sel) => (sel.includes('label') ? { innerText: label, textContent: label } : { checked }),
+      scrollIntoView() {},
+      dispatchEvent() {},
+      click() { checked = !checked; },
+      getBoundingClientRect: vis,
+      getClientRects: () => [vis()],
+      isChecked: () => checked,
+    };
+    return box;
+  };
+  const runCase = async (targetAccount, labels, linkAccount) => {
+    const boxes = labels.map(makeBox);
+    let published = false;
+    const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+    const modeRadio = {
+      innerText: '立即发布',
+      classList: { contains: (cls) => cls === 'n-radio--checked' },
+      getAttribute: () => 'true',
+      closest: () => null,
+      querySelector: () => null,
+    };
+    const publishBtn = {
+      innerText: '保存并发布',
+      disabled: false,
+      classList: { contains: () => false },
+      getAttribute: () => null,
+      closest: () => null,
+      scrollIntoView() {},
+      click() { published = true; },
+      getBoundingClientRect: vis,
+      getClientRects: () => [vis()],
+    };
+    const c = load({
+      window: {
+        location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+        HTMLTextAreaElement: { prototype: {} },
+        HTMLInputElement: { prototype: {} },
+      },
+      document: {
+        body: { innerText: '', innerHTML: '', appendChild() {} },
+        getElementById: () => null,
+        createElement: () => ({ style: {}, remove() {} }),
+        querySelector: (sel) => {
+          if (sel.includes('textarea')) return textarea;
+          if (published && sel === '.publish_model') return {};
+          return null;
+        },
+        querySelectorAll: (sel) => {
+          if (sel.includes('.n-checkbox--checked') || sel.includes('aria-checked="true"')) return boxes.filter((b) => b.isChecked());
+          if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return boxes;
+          if (sel.includes('.n-radio')) return [modeRadio];
+          if (published && sel.includes('.publish_model_item')) {
+            return [{
+              querySelector: (s) => (s.includes('nickname')
+                ? { innerText: linkAccount }
+                : { href: 'https://weibo.com/1496814565/SUFFIX01', getAttribute: () => 'https://weibo.com/1496814565/SUFFIX01', textContent: 'https://weibo.com/1496814565/SUFFIX01' }),
+            }];
+          }
+          if (sel.includes('button')) return [publishBtn];
+          return [];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    const res = await c.directPostToWeiboPlatform({ account: targetAccount, content: '英文后缀兜底测试正文' }, false);
+    return { res, boxes };
+  };
+
+  const r1 = await runCase('时刻', ['新浪热点', '时刻TIMEVIDEO', '对焦Focus'], '时刻TIMEVIDEO');
+  assert.equal(r1.res.ok, true, r1.res.error);
+  assert.equal(r1.res.postUrl, 'https://weibo.com/1496814565/SUFFIX01');
+  assert.equal(r1.boxes[1].isChecked(), true);
+
+  const r2 = await runCase('对焦', ['新浪热点', '时刻TIMEVIDEO', '对焦Focus'], '对焦Focus');
+  assert.equal(r2.res.ok, true, r2.res.error);
+  assert.equal(r2.res.postUrl, 'https://weibo.com/1496814565/SUFFIX01');
+  assert.equal(r2.boxes[2].isChecked(), true);
+
+  const r3 = await runCase('新浪', ['新浪热点', '新浪AI'], '新浪AI');
+  assert.equal(r3.res.ok, false);
+  assert.equal(r3.res.submitted, false);
+  assert.match(String(r3.res.error || ''), /未在发稿中台各分类下找到目标账号 \[新浪\]/);
+});
+
+
 
 
 

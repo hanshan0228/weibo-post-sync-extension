@@ -43,7 +43,7 @@ const HOTSEARCH_PROMPT = `你是极其严谨的微博截图字符级 OCR 解析�
    - 第(1)类仅出现"社会TOP30"或"文娱榜第40位"等垂直榜单角标时取榜名（如"社会"、"文娱"）。无则 null。注意"娱乐"与"文娱"原样保留。
 3. host: 主持人账号名（"主持人：X"取 X，通知截图取"@"后的账号），无则 null。
 4. list_type: "实时上升"标签→"实时"；"热搜"角标/热搜记录卡片→"热搜"；两者都有→"实时"；无则 null。
-5. has_rising: 布尔，仅当图片中明确出现完整的"实时上升"榜单标签时为 true。导航栏的"实时"、"实时微博"及正文中普通的"实时"均不算；不得推测标签存在。
+5. has_rising: 布尔，仅当图片中明确出现完整的"实时上升"榜单标签时为 true（此时 board_type 输出 null）。导航栏的"实时"、"实时微博"及正文中普通的"实时"均不算；不得推测标签存在。
 6. has_hotsearch: 布尔，是否出现"热搜"角标或热搜记录/榜位卡片。
 7. notice: 布尔，是否为第(2)类主持人通知；若为通知，notice_topic 填通知内话题，notice_host 填主持人名。
 
@@ -86,12 +86,13 @@ const HOTSEARCH_BOARD_TYPE_KEYWORDS = [
 
 const HOTSEARCH_NOTICE_PATTERNS = [
   /您主持的\s*[#＃]([^#＃\s]+)[#＃]\s*.*?(?:登上|进入|冲上|上).{0,6}热搜/,
-  /[#＃]([^#＃\s]+)[#＃].{0,20}(?:登上|进入|冲上|上).{0,6}热搜/,
+  /[#＃]([^#＃\s]+)[#＃].{0,20}(?:登上|进入|冲上)(?:微博)?热搜/,
   /主持人身份将被收回|话题管理规范/,
 ];
 
 const HOTSEARCH_MAX_HISTORY = 50;
 let hotsearchWriteQueue = Promise.resolve();
+let hotsearchHistoryQueue = Promise.resolve();
 
 class HotsearchSkipError extends Error {
   constructor(message) {
@@ -114,6 +115,14 @@ function withHotsearchWriteLock(operation) {
   const result = hotsearchWriteQueue.then(operation);
   hotsearchWriteQueue = result.catch((err) => {
     console.warn("热搜写入队列异常:", err?.message || err);
+  });
+  return result;
+}
+
+function withHotsearchHistoryLock(operation) {
+  const result = hotsearchHistoryQueue.then(operation);
+  hotsearchHistoryQueue = result.catch((err) => {
+    console.warn("热搜历史队列异常:", err?.message || err);
   });
   return result;
 }
@@ -145,9 +154,10 @@ function normalizeHotsearchConfig(raw = {}) {
   const fSrc = src.fallback && typeof src.fallback === "object" ? src.fallback : {};
 
   const docUrl = typeof src.docUrl === "string" && src.docUrl.trim() ? src.docUrl.trim() : def.docUrl;
+  const fallbackSheetId = docUrl === def.docUrl ? def.sheetId : "";
   const sheetId = typeof src.sheetId === "string"
     ? src.sheetId.trim()
-    : (extractSheetIdFromUrl(docUrl) || def.sheetId);
+    : (extractSheetIdFromUrl(docUrl) || fallbackSheetId);
 
   const timeoutNum = Number(src.timeoutMs);
   const timeoutMs = Number.isFinite(timeoutNum) && timeoutNum >= 5000 && timeoutNum <= 120000
@@ -187,16 +197,60 @@ async function getHotsearchConfig() {
   return normalizeHotsearchConfig(hotsearchConfig);
 }
 
+let hotsearchConfigMutationQueue = Promise.resolve();
+function withHotsearchConfigLock(operation) {
+  const run = hotsearchConfigMutationQueue.then(operation, operation);
+  hotsearchConfigMutationQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function stripNullishKeys(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null) out[k] = v;
+  }
+  return out;
+}
+
 async function saveHotsearchConfig(rawConfig) {
-  const normalized = normalizeHotsearchConfig(rawConfig);
-  await chrome.storage.local.set({ hotsearchConfig: normalized });
-  return normalized;
+  return withHotsearchConfigLock(async () => {
+    const incoming = stripNullishKeys(rawConfig);
+    const existing = await getHotsearchConfig().catch(() => cloneDefaultHotsearchConfig());
+    const def = cloneDefaultHotsearchConfig();
+    const hasIncomingDocUrl = Object.prototype.hasOwnProperty.call(incoming, "docUrl");
+    const incomingDocUrl = typeof incoming.docUrl === "string" ? incoming.docUrl.trim() : "";
+    const docUrlChanged = Boolean(incomingDocUrl && incomingDocUrl !== existing.docUrl);
+    const docUrlCleared = hasIncomingDocUrl && !incomingDocUrl;
+    const incomingPrimary = incoming.primary && typeof incoming.primary === "object" ? stripNullishKeys(incoming.primary) : null;
+    const incomingFallback = incoming.fallback && typeof incoming.fallback === "object" ? stripNullishKeys(incoming.fallback) : null;
+    const merged = {
+      ...existing,
+      ...incoming,
+      primary: incomingPrimary
+        ? { ...(existing.primary || {}), ...incomingPrimary }
+        : existing.primary,
+      fallback: incomingFallback
+        ? { ...(existing.fallback || {}), ...incomingFallback }
+        : existing.fallback,
+    };
+    if (docUrlChanged && typeof incoming.sheetId !== "string") {
+      merged.sheetId = extractSheetIdFromUrl(incomingDocUrl);
+    } else if (docUrlCleared && (typeof incoming.sheetId !== "string" || !incoming.sheetId.trim())) {
+      merged.sheetId = def.sheetId;
+    }
+    const normalized = normalizeHotsearchConfig(merged);
+    await chrome.storage.local.set({ hotsearchConfig: normalized });
+    return normalized;
+  });
 }
 
 async function resetHotsearchConfig() {
-  const def = cloneDefaultHotsearchConfig();
-  await chrome.storage.local.set({ hotsearchConfig: def });
-  return def;
+  return withHotsearchConfigLock(async () => {
+    const def = cloneDefaultHotsearchConfig();
+    await chrome.storage.local.set({ hotsearchConfig: def });
+    return def;
+  });
 }
 
 async function getHotsearchHistory() {
@@ -205,17 +259,42 @@ async function getHotsearchHistory() {
 }
 
 async function appendHotsearchHistory(item) {
-  return withHotsearchWriteLock(async () => {
+  return withHotsearchHistoryLock(async () => {
     const history = await getHotsearchHistory();
-    const next = [item, ...history.filter((h) => h && h.id !== item.id)].slice(0, HOTSEARCH_MAX_HISTORY);
-    await chrome.storage.local.set({ hotsearchHistory: next });
-    return next;
+    const sanitizedItem = item && typeof item === "object" ? { ...item } : item;
+    if (sanitizedItem && typeof sanitizedItem.previewDataUrl === "string" && sanitizedItem.previewDataUrl.length > 120000) {
+      sanitizedItem.previewDataUrl = "";
+    }
+    let next = [sanitizedItem, ...history.filter((h) => h && h.id !== sanitizedItem?.id)].slice(0, HOTSEARCH_MAX_HISTORY);
+    try {
+      await chrome.storage.local.set({ hotsearchHistory: next });
+      return next;
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (!/QUOTA|quota|exceeded/i.test(msg)) {
+        console.warn("写入热搜历史失败:", msg);
+        return next;
+      }
+      // 配额不足时剥离旧记录预览图并压缩条数降级保存，避免推翻已成功的写表结果
+      next = next.slice(0, 30).map((entry, idx) => (
+        idx === 0 || !entry?.previewDataUrl ? entry : { ...entry, previewDataUrl: "" }
+      ));
+      try {
+        await chrome.storage.local.set({ hotsearchHistory: next });
+      } catch (_) {
+        next = next.slice(0, 15).map((entry) => (entry ? { ...entry, previewDataUrl: "" } : entry));
+        await chrome.storage.local.set({ hotsearchHistory: next }).catch(() => {});
+      }
+      return next;
+    }
   });
 }
 
 async function clearHotsearchHistory() {
-  await chrome.storage.local.set({ hotsearchHistory: [] });
-  return [];
+  return withHotsearchHistoryLock(async () => {
+    await chrome.storage.local.set({ hotsearchHistory: [] });
+    return [];
+  });
 }
 
 function formatHotsearchToday(now = new Date()) {
@@ -227,14 +306,58 @@ function normalizeHotsearchTopic(topic) {
   if (typeof topic !== "string" || !topic.trim()) {
     throw new HotsearchSkipError("话题词为空");
   }
-  let t = topic.trim().replace(/\s+/g, "");
-  if (!t.startsWith("#")) t = `#${t}`;
-  if (!t.endsWith("#")) t = `${t}#`;
-  return t;
+  const core = topic.trim().replace(/\s+/g, "").replace(/^[#＃]+|[#＃]+$/g, "");
+  if (!core || core === "话题") {
+    throw new HotsearchSkipError("话题词为空");
+  }
+  return `#${core}#`;
+}
+
+function stripAvatarPrefixTokens(text) {
+  const parts = text.split(/\s+/).filter(Boolean);
+  while (parts.length >= 2) {
+    const head = parts[0];
+    const rest = parts.slice(1).join("");
+    const headLow = head.toLowerCase();
+    const restLow = rest.toLowerCase();
+    const isSub = head.length >= 2 && (restLow.startsWith(headLow) || restLow.endsWith(headLow));
+    const isOfficialRest = head.length <= 3 && /^(?:新浪|微博)[\u4e00-\u9fa5A-Za-z0-9·_-]{2,}$/.test(rest);
+    const headChars = [...head];
+    const isFuzzyAffix = head.length === 2
+      && rest.length >= 4
+      && (headChars.some((c) => rest.slice(0, 2).includes(c)) || headChars.some((c) => rest.slice(-2).includes(c)));
+    const isSingleIcon = head.length === 1 && rest.length >= 3;
+    if (isSub || isOfficialRest || isFuzzyAffix || isSingleIcon) {
+      parts.shift();
+      continue;
+    }
+    break;
+  }
+  return parts.join(" ");
 }
 
 function normalizeHotsearchHost(host) {
-  return typeof host === "string" && host.trim() ? host.trim() : "";
+  if (typeof host !== "string" || !host.trim()) return "";
+  let clean = host.trim().replace(/^[@＠]+/, "");
+  // 剥离 OCR 把 "主持人：新浪热点 | 1家媒体发布" 中 "|" 误识为 "一/丨/I/l" 的后缀及常见 UI 尾标
+  clean = clean
+    .replace(/\s*(?:[|｜/\\]|(?:[一丨｜|/\\·\-_Il]\s*)?\d+\s*家媒体).*$/i, "")
+    .replace(/\s+(?:热搜|实时上升|阅读|讨论|榜单|查看详情|话题分类|已认领|查看|管理).*$/i, "")
+    .replace(/(?:已认领|查看详情|去管理|[>›»]+)$/g, "");
+  clean = stripAvatarPrefixTokens(clean)
+    .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
+    .replace(/[,，。；;：:\s]+$/g, "")
+    .trim();
+  // 去除头像图标文字（如 "新浪"/"微博"/"BOOM"/"热点"）与右侧账号名拼接产生的重复前后缀或整串重复
+  clean = clean
+    .replace(/^([A-Za-z0-9\u4e00-\u9fa5]{2,12})\1$/i, "$1")
+    .replace(/^([A-Za-z0-9\u4e00-\u9fa5]{2,6})\1([A-Za-z0-9\u4e00-\u9fa5·_-]+)$/i, "$1$2")
+    .replace(/^([A-Za-z0-9\u4e00-\u9fa5]{2,4})([A-Za-z0-9\u4e00-\u9fa5·_-]{2,})\1$/i, "$2$1")
+    .replace(/^[\u4e00-\u9fa5]{1,2}((?:新浪|微博)[\u4e00-\u9fa5]{2,4})$/, "$1");
+  if (/^[Vv@·•|｜>›»\-_]$/.test(clean)) return "";
+  // OCR 漏识别后半截仅剩 "新浪" 时，按高频默认规则兜底为 "新浪热点"
+  if (clean === "新浪") return "新浪热点";
+  return clean;
 }
 
 function hasKnownBoardKeyword(boardType) {
@@ -311,15 +434,16 @@ function parseHotsearchText(text, options = {}) {
   const today = formatHotsearchToday(now);
 
   const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(cleaned));
-  const topicMatch = cleaned.match(/[#＃]([^#＃\s]+)[#＃]/);
-  const topic = topicMatch ? `#${topicMatch[1]}#` : null;
+  const topicMatch = cleaned.match(/[#＃]([^#＃\r\n]{1,80})[#＃]/);
+  const topic = topicMatch ? normalizeHotsearchTopic(topicMatch[1]) : null;
 
   if (isNotice) {
     if (!topic) {
       throw new HotsearchSkipError("通知文字中未找到 #话题#");
     }
-    const hostMatch = cleaned.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_]{0,19})/);
-    const host = hostMatch ? hostMatch[1].trim() : "";
+    const hostMatch = cleaned.match(/(?:亲爱的\s*)?[@＠]([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})(?:\s*[，,：:]\s*您主持|.*?您主持的)/)
+      || cleaned.match(/[@＠]([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
+    const host = normalizeHotsearchHost(hostMatch ? hostMatch[1].trim() : "");
     return {
       row: [today, topic, host, "主榜", "", "", "", topicType, "热搜"],
       notice: true,
@@ -350,17 +474,82 @@ function extractJsonFromModelOutput(text) {
   const raw = String(text || "").trim();
   if (!raw) throw new Error("模型返回内容为空");
 
-  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fence ? fence[1].trim() : raw;
-  try {
-    return JSON.parse(candidate);
-  } catch (_) {
-    const objMatch = candidate.match(/\{[\s\S]*\}/);
-    if (!objMatch) {
-      throw new Error(`模型输出中未找到 JSON: ${raw.slice(0, 200)}`);
+  const stripped = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim() || raw;
+  const assertPlainObject = (val) => {
+    if (!val || typeof val !== "object" || Array.isArray(val)) {
+      throw new Error(`模型输出 JSON 非对象结构: ${raw.slice(0, 200)}`);
     }
-    return JSON.parse(objMatch[0]);
+    return val;
+  };
+  const tryParseJsonText = (candidate) => {
+    const text = String(candidate || "").trim();
+    if (!text) return null;
+    try {
+      return assertPlainObject(JSON.parse(text));
+    } catch (_) {
+      // 平衡花括号扫描，兼容推理文本中穿插的花括号，优先取最后一个合法对象
+      const candidates = [];
+      let depth = 0;
+      let start = -1;
+      let inStr = false;
+      let escaped = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          if (depth === 0) start = i;
+          depth += 1;
+        } else if (ch === "}" && depth > 0) {
+          depth -= 1;
+          if (depth === 0 && start >= 0) {
+            candidates.push(text.slice(start, i + 1));
+            start = -1;
+          }
+        }
+      }
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        try {
+          return assertPlainObject(JSON.parse(candidates[i]));
+        } catch (__) {
+          // continue
+        }
+      }
+      const objMatch = text.match(/\{[\s\S]*\}/);
+      if (objMatch) {
+        try {
+          return assertPlainObject(JSON.parse(objMatch[0]));
+        } catch (__) {
+          // continue
+        }
+      }
+      return null;
+    }
+  };
+
+  const fenceMatches = Array.from(stripped.matchAll(/```(\w*)\s*([\s\S]*?)```/gi));
+  if (fenceMatches.length > 0) {
+    const jsonTagged = fenceMatches.filter((m) => String(m[1] || "").toLowerCase() === "json");
+    const otherFences = fenceMatches.filter((m) => String(m[1] || "").toLowerCase() !== "json");
+    for (const m of [...jsonTagged.reverse(), ...otherFences.reverse()]) {
+      const parsed = tryParseJsonText(m[2]);
+      if (parsed) return parsed;
+    }
   }
+
+  const fallbackParsed = tryParseJsonText(stripped);
+  if (fallbackParsed) return fallbackParsed;
+  throw new Error(`模型输出中未找到 JSON: ${raw.slice(0, 200)}`);
 }
 
 function cleanHotsearchStem(topic) {
@@ -404,7 +593,7 @@ function findMatchingHotsearchTopicRow(rowsWithTopics, incomingTopic) {
       const minLen = Math.min(incomingInfo.prefix.length, cInfo.prefix.length);
       if (
         cStem.startsWith(incomingInfo.prefix) ||
-        (cInfo.truncated && cInfo.prefix.startsWith(incomingInfo.prefix.slice(0, minLen)))
+        (cInfo.truncated && minLen >= 6 && cInfo.prefix.startsWith(incomingInfo.prefix.slice(0, minLen)))
       ) {
         return { row: item.row, matchedTopic: item.topic };
       }
@@ -417,8 +606,16 @@ function findMatchingHotsearchTopicRow(rowsWithTopics, incomingTopic) {
   return null;
 }
 
+function normalizeOpenAiApiBase(rawBase) {
+  return String(rawBase || "")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/(chat\/completions|models)$/i, "")
+    .replace(/\/+$/, "");
+}
+
 async function callVisionEndpoint(endpoint, imageDataUrl, timeoutMs = 25000) {
-  const apiBase = String(endpoint?.apiBase || "").trim().replace(/\/+$/, "");
+  const apiBase = normalizeOpenAiApiBase(endpoint?.apiBase);
   const apiKey = String(endpoint?.apiKey || "").trim();
   const model = String(endpoint?.model || "").trim();
 
@@ -514,118 +711,382 @@ async function ensureHotsearchOffscreenDocument() {
   await hotsearchOffscreenPromise;
 }
 
-async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 60000) {
-  await ensureHotsearchOffscreenDocument();
-  let ready = false;
-  let lastPingErr = "";
-  for (let attempt = 0; attempt < 50; attempt++) {
-    try {
-      const ping = await chrome.runtime.sendMessage({ action: "OFFSCREEN_PING" });
-      if (ping && ping.ok) {
-        ready = true;
-        break;
-      }
-      if (ping && ping.error) {
-        lastPingErr = ping.error;
-        break;
-      }
-    } catch (err) {
-      lastPingErr = err?.message || String(err);
+let localOcrQueue = Promise.resolve();
+let localOcrIdleTimer = null;
+let localOcrActiveCount = 0;
+let LOCAL_OCR_IDLE_CLOSE_MS = 3 * 60 * 1000;
+const HOTSEARCH_OCR_IDLE_ALARM = "hotsearchOcrIdleClose";
+
+async function closeIdleLocalOcrOffscreen() {
+  if (localOcrActiveCount > 0) return false;
+  let closed = false;
+  const run = localOcrQueue.then(async () => {
+    if (localOcrActiveCount > 0) return;
+    if (typeof chrome !== "undefined" && chrome.offscreen && typeof chrome.offscreen.closeDocument === "function") {
+      await chrome.offscreen.closeDocument().catch(() => {});
+      closed = true;
+      hotsearchLog("本地 OCR 引擎空闲超时，已自动释放 Offscreen 内存", "info");
     }
-    await new Promise((r) => setTimeout(r, 200));
+  });
+  localOcrQueue = run.catch(() => {});
+  await localOcrQueue;
+  return closed;
+}
+
+function cancelLocalOcrIdleClose() {
+  if (localOcrIdleTimer) {
+    clearTimeout(localOcrIdleTimer);
+    localOcrIdleTimer = null;
   }
-  if (!ready) {
-    throw new Error(lastPingErr || "Offscreen 本地 OCR 页面未就绪，请刷新扩展后重试");
+  try {
+    if (typeof chrome !== "undefined" && chrome.alarms && typeof chrome.alarms.clear === "function") {
+      Promise.resolve(chrome.alarms.clear(HOTSEARCH_OCR_IDLE_ALARM)).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function scheduleLocalOcrIdleClose() {
+  cancelLocalOcrIdleClose();
+  if (!(LOCAL_OCR_IDLE_CLOSE_MS > 0)) return;
+  try {
+    if (typeof chrome !== "undefined" && chrome.alarms && typeof chrome.alarms.create === "function") {
+      Promise.resolve(chrome.alarms.create(HOTSEARCH_OCR_IDLE_ALARM, {
+        when: Date.now() + Math.max(1000, Number(LOCAL_OCR_IDLE_CLOSE_MS) || 180000),
+      })).catch(() => {});
+    }
+  } catch (_) {}
+  localOcrIdleTimer = setTimeout(() => {
+    localOcrIdleTimer = null;
+    if (localOcrActiveCount > 0) return;
+    // 串行排入 localOcrQueue，避免与新进 OCR 任务的 createDocument 并发竞态
+    closeIdleLocalOcrOffscreen().catch(() => {});
+  }, LOCAL_OCR_IDLE_CLOSE_MS);
+  if (localOcrIdleTimer && typeof localOcrIdleTimer.unref === "function") {
+    localOcrIdleTimer.unref();
   }
-  let timerId = null;
-  const res = await Promise.race([
-    chrome.runtime.sendMessage({
+}
+
+function withLocalOcrLock(operation) {
+  cancelLocalOcrIdleClose();
+  localOcrActiveCount += 1;
+  const result = localOcrQueue.then(operation);
+  localOcrQueue = result.catch(() => {});
+  return result.finally(() => {
+    localOcrActiveCount = Math.max(0, localOcrActiveCount - 1);
+    if (localOcrActiveCount === 0) {
+      scheduleLocalOcrIdleClose();
+    }
+  });
+}
+
+async function runLocalOcrInOffscreen(imageDataUrl, timeoutMs = 60000) {
+  return withLocalOcrLock(async () => {
+    await ensureHotsearchOffscreenDocument();
+    let ready = false;
+    let lastPingErr = "";
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        const ping = await chrome.runtime.sendMessage({ action: "OFFSCREEN_PING" });
+        if (ping && ping.ok) {
+          ready = true;
+          break;
+        }
+        if (ping && ping.error) {
+          lastPingErr = ping.error;
+          break;
+        }
+      } catch (err) {
+        lastPingErr = err?.message || String(err);
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ready) {
+      if (chrome.offscreen && typeof chrome.offscreen.closeDocument === "function") {
+        await chrome.offscreen.closeDocument().catch(() => {});
+      }
+      throw new Error(lastPingErr || "Offscreen 本地 OCR 页面未就绪，请刷新扩展后重试");
+    }
+    let timerId = null;
+    let settled = false;
+    const ocrPromise = chrome.runtime.sendMessage({
       action: "OFFSCREEN_RUN_LOCAL_OCR",
       imageDataUrl,
-    }),
-    new Promise((_, reject) => {
-      timerId = setTimeout(async () => {
-        let diag = "";
-        try {
-          const st = await chrome.runtime.sendMessage({ action: "OFFSCREEN_STATUS" });
-          if (st) {
-            diag = `，阶段=${st.stage || "未知"}@${Math.round((st.stageMs || 0) / 100) / 10}s`;
-            if (st.bootError) diag += `(${st.bootError})`;
-          }
-        } catch (e) {
-          diag = `，状态查询失败=${e?.message || e}`;
+    });
+    const res = await Promise.race([
+      ocrPromise.then(
+        (val) => {
+          if (settled) return new Promise(() => {});
+          settled = true;
+          return val;
+        },
+        (err) => {
+          if (settled) return new Promise(() => {});
+          settled = true;
+          throw err;
         }
-        reject(new Error(`本地 OCR 识别超时 (${Math.round(timeoutMs / 1000)}s${diag})`));
-      }, timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timerId) clearTimeout(timerId);
+      ),
+      new Promise((_, reject) => {
+        timerId = setTimeout(async () => {
+          if (settled) return;
+          settled = true;
+          let diag = "";
+          try {
+            let statusTimer = null;
+            const st = await Promise.race([
+              chrome.runtime.sendMessage({ action: "OFFSCREEN_STATUS" }).catch((e) => ({ __statusErr: e?.message || String(e) })),
+              new Promise((resolve) => {
+                statusTimer = setTimeout(() => resolve({ __statusTimeout: true }), 1500);
+              }),
+            ]).finally(() => {
+              if (statusTimer) clearTimeout(statusTimer);
+            });
+            if (st?.__statusTimeout) {
+              diag = "，主线程无响应(状态查询超时)";
+            } else if (st?.__statusErr) {
+              diag = `，状态查询失败=${st.__statusErr}`;
+            } else if (st) {
+              diag = `，阶段=${st.stage || "未知"}@${Math.round((st.stageMs || 0) / 100) / 10}s`;
+              if (st.bootError) diag += `(${st.bootError})`;
+            }
+          } catch (e) {
+            diag = `，状态查询失败=${e?.message || e}`;
+          }
+          // 超时时先通知 Offscreen 秒杀卡死的 OCR Worker 线程，再关闭 Offscreen 文档彻底释放资源
+          if (!diag.includes("状态查询超时") && !diag.includes("状态查询失败")) {
+            try {
+              await Promise.race([
+                chrome.runtime.sendMessage({ action: "OFFSCREEN_RESET_WORKER", reason: "本地 OCR 识别超时重置" }).catch(() => null),
+                new Promise((resolve) => setTimeout(() => resolve(null), 300)),
+              ]);
+            } catch (_) {}
+          }
+          if (chrome.offscreen && typeof chrome.offscreen.closeDocument === "function") {
+            await chrome.offscreen.closeDocument().catch(() => {});
+          }
+          reject(new Error(`本地 OCR 识别超时 (${Math.round(timeoutMs / 1000)}s${diag})`));
+        }, timeoutMs);
+      }),
+    ]).finally(() => {
+      settled = true;
+      if (timerId) clearTimeout(timerId);
+    });
+    if (!res || !res.ok || !Array.isArray(res.lines)) {
+      throw new Error(res?.error || "Offscreen 本地 OCR 未返回有效结果");
+    }
+    return res.lines;
   });
-  if (!res || !res.ok || !Array.isArray(res.lines)) {
-    throw new Error(res?.error || "Offscreen 本地 OCR 未返回有效结果");
-  }
-  return res.lines;
 }
 
 function extractHotsearchTopicsFromLines(lineTexts) {
-  const closed = [];
-  const pushTopic = (raw) => {
+  const formatTopic = (raw) => {
     const cleaned = `#${String(raw || "").replace(/^[#＃]+|[#＃]+$/g, "").replace(/\s+/g, "")}#`;
-    if (cleaned !== "#话题#" && cleaned !== "##" && cleaned.length >= 3) {
-      closed.push(cleaned);
-    }
+    return cleaned !== "#话题#" && cleaned !== "##" && cleaned.length >= 3 ? cleaned : "";
   };
 
-  for (const t of lineTexts) {
-    const m = t.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
-    if (m) m.forEach(pushTopic);
-  }
-  if (closed.length > 0) return closed;
+  const matchClosedTopicsInLine = (line) => {
+    const found = [];
+    const re = /[#＃]([^#＃\r\n]{2,80})[#＃]/g;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      const endPos = m.index + m[0].length;
+      const tail = line.slice(endPos);
+      // 若结束 # 紧跟另一段无空格话题且带闭合 #，仅当前一段含空白或后续 # 为奇数个（漏闭合特征）时才回退重配
+      const tailHashes = (tail.match(/[#＃]/g) || []).length;
+      if (/^[^\s#＃]{1,40}[#＃]/.test(tail) && (/\s/.test(m[1]) || tailHashes % 2 === 1)) {
+        re.lastIndex = endPos - 1;
+        continue;
+      }
+      found.push(m[1]);
+    }
+    return found;
+  };
 
-  // 处理长话题或通知截图中跨行折断的 #...#
-  for (let i = 0; i < lineTexts.length; i++) {
-    const line = lineTexts[i];
-    const hashCount = (line.match(/[#＃]/g) || []).length;
-    if (hashCount % 2 === 1) {
-      let merged = line;
-      for (let j = i + 1; j < Math.min(lineTexts.length, i + 3); j++) {
-        const nextLine = lineTexts[j];
-        if (/^[#＃]/.test(nextLine)) break;
-        merged += nextLine;
-        const m = merged.match(/[#＃]([^#＃\r\n]{2,80})[#＃]/g);
-        if (m) {
-          m.forEach(pushTopic);
+  // 先界定头部区（遇到信息流/导语/阅读量等分割行之前），避免下方博文正文中的 #子话题# 抢占顶部主话题
+  let feedBoundary = lineTexts.length;
+  for (let i = 1; i < lineTexts.length; i++) {
+    if (/^(?:综合|热门|实时\s*热门|精选|视频|图片)(?:\s+(?:智搜|实时|热门|视频|图片|关注|用户|文章|话题)|$)/.test(lineTexts[i]) ||
+        /^(?:导语\s*[:：]|阅读量?\s*[\d.]+\s*[万亿]?)/.test(lineTexts[i])) {
+      feedBoundary = i;
+      break;
+    }
+  }
+  const headerLimit = Math.min(lineTexts.length, feedBoundary, 10);
+  const hostBoundaryIdx = lineTexts.findIndex((t) => /(?:主持人|主理人)\s*[:：]?/.test(t));
+
+  const scanRange = (startIdx, endIdx, includeSingleLeftHash) => {
+    const firstClosedHits = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      for (const raw of matchClosedTopicsInLine(lineTexts[i])) {
+        const formatted = formatTopic(raw);
+        if (formatted) firstClosedHits.push({ idx: i, topic: formatted });
+      }
+    }
+
+    const preHostClosed = hostBoundaryIdx > startIdx
+      ? firstClosedHits.filter((h) => h.idx < hostBoundaryIdx)
+      : firstClosedHits;
+    if (preHostClosed.length > 0) return preHostClosed.map((h) => h.topic);
+
+    // 处理长话题或通知截图中跨行折断的 #...#（最多向后合并 3 行）
+    const wrappedClosed = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const line = lineTexts[i];
+      const hashCount = (line.match(/[#＃]/g) || []).length;
+      if (hashCount % 2 === 1) {
+        let merged = line;
+        const maxWrapIdx = hostBoundaryIdx > i ? Math.min(endIdx, hostBoundaryIdx, i + 4) : Math.min(endIdx, i + 4);
+        for (let j = i + 1; j < maxWrapIdx; j++) {
+          const nextLine = lineTexts[j];
+          if (/^[#＃]/.test(nextLine) || /(?:主持人|主理人)\s*[:：]?|^导语\s*[:：]|^(?:综合|热门|精选|视频|图片)(?:\s|$)/.test(nextLine)) break;
+          merged += nextLine;
+          const m = matchClosedTopicsInLine(merged);
+          if (m.length) {
+            for (const raw of m) {
+              const formatted = formatTopic(raw);
+              if (formatted) wrappedClosed.push(formatted);
+            }
+            break;
+          }
+        }
+        if (wrappedClosed.length > 0) return wrappedClosed;
+      }
+    }
+
+    if (includeSingleLeftHash && hostBoundaryIdx > startIdx && firstClosedHits.length > 0) {
+      // 若 "主持人" 之前存在单边左 # 话题，而唯一闭合 # 出现在 "主持人" 之后（正文子话题），优先取 "主持人" 之前的左 # 主话题
+      const preHostLimit = Math.min(endIdx, hostBoundaryIdx, 6);
+      for (let i = startIdx; i < preHostLimit; i++) {
+        const m = lineTexts[i].match(/[#＃]([^#＃\r\n]{2,60})/);
+        if (m && m[1]) {
+          const candidate = m[1].split(/\s+(?:热搜|实时上升|阅读|讨论|主持人|T[O0DQ]P\s*\d+|第\s*\d+\s*位|[热新沸爆荐暖]$)/i)[0].trim();
+          const formatted = candidate.length >= 2 && candidate !== "话题" ? formatTopic(candidate) : "";
+          if (formatted) return [formatted];
+        }
+      }
+    }
+
+    if (firstClosedHits.length > 0) return firstClosedHits.map((h) => h.topic);
+
+    if (includeSingleLeftHash) {
+      const headLimit = Math.min(endIdx, 6);
+      for (let i = startIdx; i < headLimit; i++) {
+        const m = lineTexts[i].match(/[#＃]([^#＃\r\n]{2,60})/);
+        if (m && m[1]) {
+          const candidate = m[1].split(/\s+(?:热搜|实时上升|阅读|讨论|主持人|T[O0DQ]P\s*\d+|第\s*\d+\s*位|[热新沸爆荐暖]$)/i)[0].trim();
+          const formatted = candidate.length >= 2 && candidate !== "话题" ? formatTopic(candidate) : "";
+          if (formatted) return [formatted];
+        }
+      }
+    }
+    return [];
+  };
+
+  const collectAllClosedTopics = (startIdx, endIdx) => {
+    const out = [];
+    const seen = new Set();
+    const pushTopic = (raw) => {
+      const formatted = formatTopic(raw);
+      if (formatted && !seen.has(formatted)) {
+        seen.add(formatted);
+        out.push(formatted);
+      }
+    };
+    for (let i = startIdx; i < endIdx; i++) {
+      const line = lineTexts[i];
+      for (const raw of matchClosedTopicsInLine(line)) {
+        pushTopic(raw);
+      }
+      const hashCount = (line.match(/[#＃]/g) || []).length;
+      if (hashCount % 2 === 1) {
+        let merged = line;
+        const maxWrapIdx = Math.min(endIdx, i + 4);
+        for (let j = i + 1; j < maxWrapIdx; j++) {
+          const nextLine = lineTexts[j];
+          if (/^[#＃]/.test(nextLine) || /(?:主持人|主理人)\s*[:：]?|^导语\s*[:：]|^(?:综合|热门|精选|视频|图片)(?:\s|$)/.test(nextLine)) break;
+          merged += nextLine;
+          const m = matchClosedTopicsInLine(merged);
+          if (m.length) {
+            for (const raw of m) pushTopic(raw);
+            if ((merged.match(/[#＃]/g) || []).length % 2 === 0) break;
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const headRes = scanRange(0, headerLimit, true);
+  if (headRes.length > 0) {
+    const firstTopic = headRes[0];
+    const firstStem = cleanHotsearchStem(firstTopic);
+    const firstInfo = isTruncatedHotsearchStem(firstStem);
+    // 判断头部主话题是否未完整闭合（末尾带省略号，或顶部搜索框渐变淡出导致无右 #）
+    const headRawHasClosed = lineTexts.slice(0, headerLimit).some((line) =>
+      matchClosedTopicsInLine(line).some((raw) => formatTopic(raw) === firstTopic)
+    );
+    const needsCompletion = firstInfo.truncated || !headRawHasClosed;
+
+    if (needsCompletion && firstInfo.prefix.length >= 4) {
+      const candidatePool = [
+        ...headRes.slice(1),
+        ...collectAllClosedTopics(0, lineTexts.length),
+      ];
+      // 构建前缀列表：若为搜索框右侧渐隐无闭合 #，容忍末尾 1~3 个淡出误识字（如 "带色性" vs "带色情物品"），并兼顾大标题截断前缀
+      const prefixes = [firstInfo.prefix];
+      if (!firstInfo.truncated) {
+        if (firstStem.length >= 6) prefixes.push(firstStem.slice(0, -1));
+        if (firstStem.length >= 8) prefixes.push(firstStem.slice(0, -2));
+        if (firstStem.length >= 10) prefixes.push(firstStem.slice(0, -3));
+      }
+      for (let i = 0; i < headerLimit; i++) {
+        const m = lineTexts[i].match(/[#＃]([^#＃\r\n]{4,60})/);
+        if (m && m[1]) {
+          const seg = m[1].split(/\s+(?:[印口日中申由田目火心甲电]?热搜|实时上升|阅读|讨论|主持人)/i)[0].trim();
+          const segInfo = isTruncatedHotsearchStem(cleanHotsearchStem(seg));
+          if (segInfo.truncated && segInfo.prefix.length >= 4 && !prefixes.includes(segInfo.prefix)) {
+            prefixes.push(segInfo.prefix);
+          }
+        }
+      }
+      let fuller = "";
+      for (const pfx of prefixes) {
+        if (pfx.length < 4) continue;
+        const hit = candidatePool.find((cand) => {
+          const cStem = cleanHotsearchStem(cand);
+          if (!cStem || isTruncatedHotsearchStem(cStem).truncated) return false;
+          if (!cStem.startsWith(pfx)) return false;
+          return firstInfo.truncated ? cStem.length >= pfx.length : cStem.length > firstStem.length;
+        });
+        if (hit) {
+          fuller = hit;
           break;
         }
       }
-      if (closed.length > 0) return closed;
-    }
-  }
-
-  // 兜底：若顶部搜索框/标题行仅识别出左 #（如截断词或右 # 漏检），取首条非占位话题
-  const headLimit = Math.min(lineTexts.length, 6);
-  for (let i = 0; i < headLimit; i++) {
-    const m = lineTexts[i].match(/[#＃]([^#＃\r\n]{2,60})/);
-    if (m && m[1]) {
-      const candidate = m[1].split(/\s+(?:热搜|实时上升|阅读|讨论|主持人|T[O0]P\s*\d+|第\s*\d+\s*位)/i)[0].trim();
-      if (candidate.length >= 2 && candidate !== "话题") {
-        pushTopic(candidate);
-        if (closed.length > 0) return closed;
+      if (fuller) {
+        return [fuller, ...headRes.filter((t) => t !== fuller)];
       }
     }
+    return headRes;
   }
 
-  return closed;
+  if (headerLimit < lineTexts.length) {
+    const tailRes = scanRange(headerLimit, lineTexts.length, false);
+    if (tailRes.length > 0) return tailRes;
+  }
+
+  return [];
 }
 
 function parseHotsearchOcrLines(lines) {
   const normalizedLines = (Array.isArray(lines) ? lines : [])
-    .map((item) => (typeof item === "string"
-      ? { text: item.trim(), top: 0, left: 0 }
+    .map((item, idx) => (typeof item === "string"
+      ? { text: item.trim(), top: 0, left: 0, height: 0, idx }
       : {
           text: String(item?.text || "").trim(),
           top: Number.isFinite(Number(item?.frame?.top)) ? Number(item.frame.top) : 0,
           left: Number.isFinite(Number(item?.frame?.left)) ? Number(item.frame.left) : 0,
+          height: Number.isFinite(Number(item?.frame?.height)) ? Number(item.frame.height) : 0,
+          idx,
         }))
     .filter((item) => item.text);
 
@@ -633,51 +1094,146 @@ function parseHotsearchOcrLines(lines) {
     throw new Error("本地离线 OCR 未识别出任何文字");
   }
 
-  const ordered = [...normalizedLines].sort((a, b) => (a.top - b.top) || (a.left - b.left));
+  // 按垂直坐标聚类成“同一水平行”，行内再严格按 left 从左到右排序，避免 PP-OCR 框上下抖动几像素导致同排词序颠倒
+  const topSorted = [...normalizedLines].sort(
+    (a, b) => (a.top - b.top) || (a.left - b.left) || (a.idx - b.idx)
+  );
+  const rows = [];
+  for (const box of topSorted) {
+    const curRow = rows[rows.length - 1];
+    if (!curRow) {
+      rows.push({
+        anchorTop: box.top,
+        minBottom: box.top + box.height,
+        maxHeight: box.height,
+        items: [box],
+      });
+      continue;
+    }
+    const tol = curRow.maxHeight > 0
+      ? Math.max(10, Math.min(22, Math.round(curRow.maxHeight * 0.45)))
+      : 12;
+    const bothHaveHeight = curRow.maxHeight > 0 && box.height > 0;
+    const overlap = bothHaveHeight
+      ? Math.min(curRow.minBottom, box.top + box.height) - Math.max(curRow.anchorTop, box.top)
+      : 0;
+    const minH = bothHaveHeight ? Math.min(curRow.maxHeight, box.height) : 0;
+    const sameRow = (box.top - curRow.anchorTop <= tol)
+      || (bothHaveHeight && minH > 0 && overlap >= minH * 0.45);
+    if (sameRow) {
+      curRow.items.push(box);
+      if (box.height > curRow.maxHeight) curRow.maxHeight = box.height;
+      if (box.height > 0) curRow.minBottom = Math.max(curRow.minBottom, box.top + box.height);
+    } else {
+      rows.push({
+        anchorTop: box.top,
+        minBottom: box.top + box.height,
+        maxHeight: box.height,
+        items: [box],
+      });
+    }
+  }
+  const ordered = rows.flatMap((row) =>
+    row.items.sort((a, b) => (a.left - b.left) || (a.idx - b.idx))
+  );
   const lineTexts = ordered.map((l) => l.text);
   const fullText = lineTexts.join("\n");
   const compactText = lineTexts.join("");
 
-  const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(fullText) || re.test(compactText));
+  const hasStrongNoticeCue = /亲爱的|您主持的|恭喜您|主持人身份将被收回|话题管理规范/.test(fullText)
+    || /亲爱的|您主持的|恭喜您|主持人身份将被收回|话题管理规范/.test(compactText);
+  const hasTopicPageChrome = lineTexts.some((t) => /^(?:主持人|主理人)\s*[:：]|^导语\s*[:：]|^阅读\s*[\d.]/.test(t));
+  const isNotice = HOTSEARCH_NOTICE_PATTERNS.some((re) => re.test(fullText) || re.test(compactText))
+    && (hasStrongNoticeCue || !hasTopicPageChrome);
   const topicMatches = extractHotsearchTopicsFromLines(lineTexts);
   const topic = topicMatches[0] || "";
 
   if (isNotice) {
-    const hostMatch = fullText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/)
-      || compactText.match(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
+    const noticeHostRe = /(?:亲爱的\s*)?[@＠]([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})(?:\s*[，,：:]\s*您主持|.*?您主持的)/;
+    const hostMatch = fullText.match(noticeHostRe)
+      || compactText.match(noticeHostRe)
+      || fullText.match(/[@＠]([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/)
+      || compactText.match(/[@＠]([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5·_-]{0,24})/);
+    const cleanNoticeHost = normalizeHotsearchHost(hostMatch ? hostMatch[1].trim() : "");
     return {
       topic: topic || null,
       board_type: "主榜",
-      host: hostMatch ? hostMatch[1].trim() : null,
+      host: cleanNoticeHost || null,
       has_rising: false,
       has_hotsearch: true,
       notice: true,
       notice_topic: topic || null,
-      notice_host: hostMatch ? hostMatch[1].trim() : null,
+      notice_host: cleanNoticeHost || null,
     };
   }
 
   let host = "";
-  for (let i = 0; i < lineTexts.length; i++) {
-    const t = lineTexts[i];
-    const m = t.match(/(?:主持人|主理人)\s*[:：]?\s*([^\s|｜,，/]+)?/);
+  const hostLineStopRe = /(?:[|｜,，/]|(?:[一丨｜|/\\·\-_Il]\s*)?\d+\s*家媒体|\s+(?:热搜|实时上升|阅读|讨论|榜单|查看详情|话题分类|已认领|查看|管理))/i;
+  const hostSuffixRe = /^(?:热点|体育|财经|新闻|娱乐|科技|军事|汽车|旅游|游戏|美食|时尚|健康|教育|法治|搞笑|历史|数码|房产|家居|公益|校园|政务|电竞|篮球|足球|电影|音乐|综艺|动漫|美妆|母婴|萌宠|育儿|星座|出行)$/;
+  const isIconNoise = (s) => !s || /^(?:是|暂无|未认领|[Vv@·•|｜>›»\-_])$/.test(s);
+  for (let i = 0; i < ordered.length; i++) {
+    const t = ordered[i].text;
+    const m = t.match(/(?:主\s*持\s*人|主\s*理\s*人)\s*[:：]?\s*([^\r\n]+)?/);
     if (m) {
-      if (m[1] && !/^(?:是|暂无|未认领)$/.test(m[1])) {
-        host = m[1].trim();
-        break;
+      const rawSeg = String(m[1] || "").split(hostLineStopRe)[0].trim();
+      const cleanedSeg = rawSeg.replace(/([\u4e00-\u9fa5])\s+([\u4e00-\u9fa5])/g, "$1$2").trim();
+      if (!isIconNoise(cleanedSeg)) {
+        host = rawSeg;
+        const nextBox = ordered[i + 1];
+        if (cleanedSeg === "新浪" && nextBox && Math.abs(nextBox.top - ordered[i].top) <= 24) {
+          const nextToken = String(nextBox.text || "").split(hostLineStopRe)[0].trim();
+          if (/^新浪[\u4e00-\u9fa5A-Za-z0-9·_-]+$/.test(nextToken)) {
+            host = nextToken;
+          } else if (hostSuffixRe.test(nextToken)) {
+            host = `${cleanedSeg}${nextToken}`;
+          }
+        }
+        host = normalizeHotsearchHost(host);
+        if (host) break;
       }
-      const nextLine = lineTexts[i + 1] || "";
-      if (nextLine && !/[#＃]|热搜|实时|榜单|话题分类/.test(nextLine) && nextLine.length <= 24) {
-        host = nextLine.split(/\s+/)[0].trim();
-        break;
+      for (let k = i + 1; k <= Math.min(ordered.length - 1, i + 2); k++) {
+        const nextLine = lineTexts[k] || "";
+        if (!nextLine || /[#＃]|热搜|实时|榜单|话题分类/.test(nextLine) || nextLine.length > 24) break;
+        const rawCand = nextLine.split(hostLineStopRe)[0].trim();
+        let candidate = rawCand
+          .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
+          .trim();
+        if (isIconNoise(candidate)) continue;
+        let candToNorm = rawCand;
+        const boxAfter = ordered[k + 1];
+        if (candidate === "新浪" && boxAfter && Math.abs(boxAfter.top - ordered[k].top) <= 24) {
+          const afterToken = String(boxAfter.text || "")
+            .split(hostLineStopRe)[0]
+            .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
+            .trim();
+          if (/^新浪[\u4e00-\u9fa5A-Za-z0-9·_-]+$/.test(afterToken)) {
+            candToNorm = afterToken;
+          } else if (hostSuffixRe.test(afterToken)) {
+            candToNorm = `${candidate}${afterToken}`;
+          }
+        }
+        host = normalizeHotsearchHost(candToNorm);
+        if (host) break;
       }
+      if (host) break;
     }
   }
 
-  const hasRising = /实时上升/.test(fullText);
+  // 剥离 #话题# 文本后再匹配榜单/实时上升/热搜标签，防止话题词或长段博文正文误触发
+  const nonTopicLines = lineTexts
+    .map((t) => t.replace(/[#＃][^#＃\r\n]{1,80}[#＃]?/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const badgeCandidateLines = nonTopicLines.filter((t) => t.length <= 32 && !/[，。！？,.!?]/.test(t));
+  const badgeText = badgeCandidateLines.join("\n");
+  const badgeCompact = badgeCandidateLines.join("");
+
+  const hasRising = badgeCandidateLines.some((t) =>
+    /^(?:热搜\s*[·•|｜/]?\s*)?实时上升(?:榜|中)?(?:\s*[·•|｜/].*)?$/i.test(t) ||
+    (t.length <= 20 && /实时上升/.test(t))
+  );
   let boardType = "";
   // 主榜（如“热搜榜第20位”）优先级高于“科技榜第6位”等垂直分榜
-  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|T[O0]P\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|T[O0]P\s*\d+)|主榜)/i.test(fullText)) {
+  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*\d+)|主榜)/i.test(badgeText)) {
     boardType = "主榜";
   }
   const verticalBoardGroup = HOTSEARCH_BOARD_TYPE_KEYWORDS
@@ -685,32 +1241,43 @@ function parseHotsearchOcrLines(lines) {
     .map(([kw]) => kw)
     .join("|");
   const boardPatterns = [
-    new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|T[O0]P\\s*\\d+)`, "i"),
+    new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|[·•]?\\s*第\\s*\\d+\\s*位|[·•\\s]?T[O0DQ]P\\s*\\d+)`, "i"),
     new RegExp(`话题分类\\s*[:：]?\\s*(${verticalBoardGroup})`, "i"),
   ];
   if (!boardType) {
     for (const re of boardPatterns) {
-      const bm = fullText.match(re) || compactText.match(re);
+      const bm = badgeText.match(re) || badgeCompact.match(re);
       if (bm && bm[1]) {
         boardType = normalizeHotsearchBoardType(bm[1]);
         break;
       }
     }
   }
+  const navWordsRe = /^(?:综合|实时|热门|视频|图片|用户|文章|问答|地点|同城|话题)$/;
   if (!boardType && !hasRising) {
-    for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
-      const standalone = lineTexts.some((t) => t === kw || t === `${kw}榜` || new RegExp(`^${kw}(?:榜|T[O0]P\\s*\\d+|第\\s*\\d+\\s*位)?$`, "i").test(t));
-      if (standalone) {
-        boardType = std;
-        break;
+    for (let i = 0; i < Math.min(ordered.length, 14); i++) {
+      const rawLine = ordered[i].text.replace(/[#＃][^#＃\r\n]{1,80}[#＃]?/g, " ").trim();
+      if (!rawLine || rawLine.length > 24 || /[，。！？,.!?]/.test(rawLine)) continue;
+      const sameRowCount = ordered.filter((o) => Math.abs(o.top - ordered[i].top) <= 14 && navWordsRe.test(o.text)).length;
+      if (sameRowCount >= 2) continue;
+      for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
+        if (rawLine === kw || rawLine === `${kw}榜` || new RegExp(`^${kw}(?:榜|T[O0DQ]P\\s*\\d+|第\\s*\\d+\\s*位)?$`, "i").test(rawLine)) {
+          boardType = std;
+          break;
+        }
       }
+      if (boardType) break;
     }
   }
 
-  const hasHotsearch = /热搜(?:榜|记录|第\s*\d+\s*位|T[O0]P\s*\d+)?|已上热搜|登上热搜/i.test(fullText)
-    || /登上微博热搜|登上热搜|已上热搜|热搜榜/.test(compactText)
-    || Boolean(boardType)
-    || lineTexts.some((t) => t === "热搜");
+  const hasHotsearch = Boolean(boardType)
+    || badgeCandidateLines.some((t) =>
+      !/[没未不]上热搜|热搜预定/.test(t) &&
+      (/(?:热搜榜|热搜记录|已上热搜|登上(?:微博)?热搜|热搜\s*(?:第\s*\d+\s*位|T[O0DQ]P\s*\d+))/.test(t) ||
+        /^热搜$|^热搜\s+|\s+热搜$|[|｜·•]热搜$/.test(t) ||
+        (t.length <= 16 && /(?:^|\s)[印口日中申由田目火心甲电□■▪▫🔥]?热搜(?:\s|$)/.test(t)))
+    )
+    || /登上微博热搜|登上热搜|已上热搜|热搜榜/.test(badgeCompact);
 
   return {
     topic: topic || null,
@@ -731,7 +1298,7 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
   if (ocrMode === "local_first" || ocrMode === "local_only") {
     let ocrLines = null;
     try {
-      ocrLines = await runLocalOcrInOffscreen(imageDataUrl);
+      ocrLines = await runLocalOcrInOffscreen(imageDataUrl, Math.max(timeoutMs, 60000));
       const raw = parseHotsearchOcrLines(ocrLines);
       // 预校验必须能产出合法话题与榜单类型（实时/热搜），否则视作本地未识别完整
       buildHotsearchRow(raw, { business: cfg.businessDefault });
@@ -787,7 +1354,7 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
 }
 
 async function fetchHotsearchModels(endpoint) {
-  const apiBase = String(endpoint?.apiBase || "").trim().replace(/\/+$/, "");
+  const apiBase = normalizeOpenAiApiBase(endpoint?.apiBase);
   const apiKey = String(endpoint?.apiKey || "").trim();
   if (!apiBase) throw new Error("请先填写 API 请求地址");
   if (!apiKey) throw new Error("请先填写 API Key");
@@ -809,6 +1376,11 @@ async function fetchHotsearchModels(endpoint) {
       .map((item) => String(item?.id || item?.name || "").replace(/^models\//, "").trim())
       .filter(Boolean);
     return Array.from(new Set(ids)).sort();
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("获取模型列表超时 (12s)");
+    }
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -817,11 +1389,26 @@ async function fetchHotsearchModels(endpoint) {
 /**
  * 注入到腾讯文档页面 MAIN world 的整行写入函数（自包含，不依赖外部闭包）。
  */
-async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
+async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}) {
   try {
     if (!Array.isArray(rowData) || rowData.length < 2) {
       return { ok: false, error: "待写入行数据格式无效" };
     }
+    const keepTabOpen = Boolean(options && options.keepTabOpen);
+    const isBgTab = typeof document !== "undefined" && (document.hidden === true || document.visibilityState === "hidden");
+    const yieldFast = () => new Promise((resolve) => {
+      if (typeof MessageChannel === "function") {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(0);
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
     const normalizedRow = Array.from({ length: 9 }, (_, i) => String(rowData[i] ?? ""));
 
     const app = window.SpreadsheetApp;
@@ -860,7 +1447,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
 
     const sid = targetSheet.getSheetId();
     const sheetName = targetSheet.getSheetName ? targetSheet.getSheetName() : sid;
-    const rowCount = typeof targetSheet.getRowCount === "function" ? targetSheet.getRowCount() : 5000;
+    let rowCount = typeof targetSheet.getRowCount === "function" ? targetSheet.getRowCount() : 5000;
 
     const readCellText = (r, c) => {
       const cell = targetSheet.getCellDataAtPosition(r, c);
@@ -879,13 +1466,17 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
       const cell = targetSheet.getCellDataAtPosition(r, c);
       const dispVal = cell ? String(cell.formattedValue || cell.m || cell.text || "").trim() : "";
       if (dispVal === exp) return true;
-      // 腾讯文档把 "11月20日" 自动解析为日期后，getCellEditValue 会返回 "2026/11/20"
+      if (exp) {
+        const normExp = exp.replace(/\s+/g, " ");
+        if (editVal.replace(/\s+/g, " ") === normExp || dispVal.replace(/\s+/g, " ") === normExp) return true;
+      }
+      // 腾讯文档把 "11月20日" 自动解析为日期后，getCellEditValue 可能返回 "2026/11/20"、"2026-11-20 0:00:00" 或 "11月09日"
       if (c === 0 && exp) {
-        const md = exp.match(/^(\d{1,2})月(\d{1,2})日$/);
+        const md = exp.match(/^0?(\d{1,2})月0?(\d{1,2})日$/);
         if (md) {
           const m = Number(md[1]);
           const d = Number(md[2]);
-          const dateRe = new RegExp(`^\\d{4}[/-]0?${m}[/-]0?${d}$`);
+          const dateRe = new RegExp(`^(?:\\d{4}[/-])?0?${m}[/-]0?${d}(?:[ T]\\d{1,2}:\\d{2}(?::\\d{2})?)?$|^0?${m}月0?${d}日$`);
           if (dateRe.test(editVal) || dateRe.test(dispVal)) return true;
         }
       }
@@ -906,14 +1497,19 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
     let consecutiveEmpty = 0;
 
     for (let r = 0; r < rowCount; r++) {
-      const aVal = readCellText(r, 0);
       const bVal = readCellText(r, 1);
-      if (aVal || bVal) {
+      if (bVal) {
         lastNonEmptyRow0 = r;
         consecutiveEmpty = 0;
-        if (bVal && r > 0) {
+        if (r > 0) {
           bColEntries.push({ row0: r, topic: bVal });
         }
+        continue;
+      }
+      const aVal = readCellText(r, 0);
+      if (aVal) {
+        lastNonEmptyRow0 = r;
+        consecutiveEmpty = 0;
       } else {
         if (r > 0 && firstEmptyRow0 === -1) {
           firstEmptyRow0 = r;
@@ -948,7 +1544,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
         const cInfo = isTruncated(cStem);
         if (incomingInfo.truncated && incomingInfo.prefix.length >= 6) {
           const minLen = Math.min(incomingInfo.prefix.length, cInfo.prefix.length);
-          if (cStem.startsWith(incomingInfo.prefix) || (cInfo.truncated && cInfo.prefix.startsWith(incomingInfo.prefix.slice(0, minLen)))) {
+          if (cStem.startsWith(incomingInfo.prefix) || (cInfo.truncated && minLen >= 6 && cInfo.prefix.startsWith(incomingInfo.prefix.slice(0, minLen)))) {
             matched = entry;
             break;
           }
@@ -967,22 +1563,134 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
       isUpdate = true;
       targetRow0 = matched.row0;
       const cInfo = isTruncated(cleanStem(matched.topic));
-      if (incomingInfo.truncated && !cInfo.truncated) {
+      if (incomingInfo.truncated && (!cInfo.truncated || cInfo.prefix.length > incomingInfo.prefix.length)) {
         normalizedRow[1] = matched.topic;
       }
       // 更新已有行时仅覆盖业务字段 A,B,C,D,H,I，保留人工填写的 E/F/G 榜位与阅读量
       colsToWrite = [0, 1, 2, 3, 7, 8];
     } else {
       isUpdate = false;
-      targetRow0 = firstEmptyRow0 !== -1 ? firstEmptyRow0 : lastNonEmptyRow0 + 1;
+      // 始终追加到最后一条非空数据之后，避免表格中间偶然出现空行时把新热搜写进历史位置
+      targetRow0 = Math.max(1, lastNonEmptyRow0 + 1);
+      if (targetRow0 >= rowCount) {
+        try {
+          if (typeof targetSheet.insertRows === "function") {
+            await targetSheet.insertRows(rowCount, 10);
+          } else if (typeof targetSheet.appendRows === "function") {
+            await targetSheet.appendRows(10);
+          }
+          if (typeof targetSheet.getRowCount === "function") {
+            rowCount = targetSheet.getRowCount();
+          }
+        } catch (_) {}
+        if (targetRow0 >= rowCount) {
+          return { ok: false, error: `目标工作表行数已满（第 ${targetRow0 + 1} 行超出最大行数 ${rowCount}），请在表格末尾新增空行后重试` };
+        }
+      }
       colsToWrite = [0, 1, 2, 3, 4, 5, 6, 7, 8];
     }
+
+    const waitForCloudSaveAndConfirm = async (colsToCheck) => {
+      if (typeof document !== "undefined" && document.querySelector) {
+        const saveWaitStart = Date.now();
+        while (Date.now() - saveWaitStart < 3000) {
+          const statusEl = document.querySelector('[class*="save-status"], [class*="sync-status"], [data-testid*="save-status"]');
+          const statusText = String(statusEl?.textContent || "").trim();
+          if (!statusText || !/正在保存|保存中|同步中/.test(statusText)) break;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        if (keepTabOpen) {
+          if (isBgTab) {
+            await yieldFast();
+          } else {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      }
+      return colsToCheck.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
+    };
+
+    const refRow0 = lastNonEmptyRow0 > 0 && lastNonEmptyRow0 !== targetRow0
+      ? lastNonEmptyRow0
+      : (targetRow0 > 1 ? targetRow0 - 1 : 1);
+
+    const DROPDOWN_COLS = [2, 3, 7, 8];
+    const findReferenceDropdownCell = (colIdx, includeTarget = true) => {
+      const candidates = [];
+      if (includeTarget) candidates.push(targetRow0);
+      candidates.push(refRow0, targetRow0 - 1, targetRow0 - 2, targetRow0 + 1, targetRow0 + 2, 1);
+      const seen = new Set();
+      for (const r of candidates) {
+        if (!Number.isInteger(r) || r < 1 || r >= rowCount || seen.has(r)) continue;
+        seen.add(r);
+        try {
+          const cell = targetSheet.getCellDataAtPosition(r, colIdx);
+          if (cell && cell.dataValidation) return cell;
+        } catch (_) {}
+      }
+      return null;
+    };
+
+    const dvRestoredCols = new Set();
+    const ensureRowDropdownValidation = async () => {
+      const dvApi = app.behaviorApi && app.behaviorApi.dataValidationApi;
+      const GridRangeCtor = tools && tools.GridRange;
+      if (!dvApi || typeof dvApi.setDataValidation !== "function" || typeof GridRangeCtor !== "function") {
+        return;
+      }
+      for (const colIdx of DROPDOWN_COLS) {
+        try {
+          const targetCell = targetSheet.getCellDataAtPosition(targetRow0, colIdx);
+          if (targetCell && targetCell.dataValidation) continue;
+          const refDvCell = findReferenceDropdownCell(colIdx, false);
+          const refDv = refDvCell && refDvCell.dataValidation;
+          if (!refDv) continue;
+          const dvToApply = typeof refDv.clone === "function" ? refDv.clone() : refDv;
+          const range = new GridRangeCtor({
+            sheetId: sid,
+            startRowIndex: targetRow0,
+            endRowIndex: targetRow0,
+            startColIndex: colIdx,
+            endColIndex: colIdx,
+          });
+          await dvApi.setDataValidation({
+            sheetId: sid,
+            ranges: [range],
+            colIndexes: [],
+            dataValidation: dvToApply,
+          });
+          dvRestoredCols.add(colIdx);
+          await yieldFast();
+        } catch (_) {}
+      }
+    };
+
+    await ensureRowDropdownValidation();
 
     // ── Tier 1: 通过 NameBox 定位到 A{row} 并触发 TSV 粘贴（100% 触发腾讯文档下拉选项胶囊与列样式） ──
     let pasteSkipReason = "";
     const tryTsvPaste = async () => {
       if (typeof document === "undefined" || typeof DataTransfer === "undefined" || typeof ClipboardEvent === "undefined") {
         pasteSkipReason = "no-dom";
+        return false;
+      }
+      // 刚修复过 dataValidation 的行直接走 Tier 2 精确写入 extendedType=1 + extendedValue，避免纯文本粘贴失效
+      if (dvRestoredCols.size > 0) {
+        pasteSkipReason = "dv-restored-use-tier2";
+        return false;
+      }
+      // 后台标签页无真实焦点且定时器会被 Chrome 强制限流，跳过模拟粘贴直接走 Tier 2 setSingleValue
+      if (isBgTab) {
+        pasteSkipReason = "tab-hidden";
+        return false;
+      }
+      // 严禁跨子表粘贴：仅当 targetSheet 就是当前 UI 激活工作表时才允许走 Tier 1 TSV 粘贴
+      const activeSheetObj = wb.worksheetManager?.getActiveWorksheet?.() || wb.getActiveSheet?.();
+      const activeSheetId = String(activeSheetObj?.getSheetId?.() || wb.activeSheetId || "").trim();
+      if ((list.length > 1 && !activeSheetId) || (activeSheetId && activeSheetId !== sid)) {
+        pasteSkipReason = "sheet-not-active";
         return false;
       }
       const nameBox =
@@ -1002,7 +1710,11 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
       try {
         nameBox.focus();
         if ("value" in nameBox) {
-          nameBox.value = targetAddr;
+          const setter = nameBox.tagName === "INPUT" && typeof window !== "undefined" && window.HTMLInputElement?.prototype
+            ? Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set
+            : null;
+          if (setter) setter.call(nameBox, targetAddr);
+          else nameBox.value = targetAddr;
           nameBox.dispatchEvent(new Event("input", { bubbles: true }));
           nameBox.dispatchEvent(new Event("change", { bubbles: true }));
         } else {
@@ -1021,14 +1733,45 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
         pasteSkipReason = `namebox-mismatch:${curAddr}!=${targetAddr}`;
         return false;
       }
+      let activeCellConfirmed = false;
+      try {
+        const sel =
+          (typeof targetSheet.getActiveSelection === "function" && targetSheet.getActiveSelection()) ||
+          (typeof targetSheet.getSelection === "function" && targetSheet.getSelection()) ||
+          (typeof wb.getActiveSelection === "function" && wb.getActiveSelection()) ||
+          (typeof targetSheet.getActiveCell === "function" && targetSheet.getActiveCell()) ||
+          (typeof targetSheet.getActiveRange === "function" && targetSheet.getActiveRange());
+        if (sel && typeof sel === "object") {
+          const rIdx = sel.rowIndex ?? sel.row ?? sel.startRow ?? sel.r ?? sel?.range?.startRow ?? sel?.activeCell?.row;
+          const cIdx = sel.colIndex ?? sel.col ?? sel.column ?? sel.startCol ?? sel.c ?? sel?.range?.startCol ?? sel?.activeCell?.col;
+          if (Number.isInteger(rIdx)) {
+            if (rIdx !== targetRow0 || (Number.isInteger(cIdx) && cIdx !== 0)) {
+              pasteSkipReason = `active-cell-mismatch:${rIdx}:${cIdx ?? "?"}!=${targetRow0}:0`;
+              return false;
+            }
+            activeCellConfirmed = true;
+          }
+        }
+      } catch (_) {}
+      if (!activeCellConfirmed && document.activeElement === nameBox) {
+        pasteSkipReason = "namebox-still-focused";
+        return false;
+      }
 
-      // 若为更新已有行，保留原 E/F/G 列人工数据，避免 TSV 粘贴空串覆盖
+      // 若为更新已有行，保留原 E/F/G 列人工数据，且新值缺失时不清空已有的 C(主持人)/D(榜单类型)
       const tsvCells = normalizedRow.map((v, idx) => {
         if (isUpdate && idx >= 4 && idx <= 6) {
           return readCellText(targetRow0, idx);
         }
+        if (isUpdate && !v && (idx === 2 || idx === 3)) {
+          return readCellText(targetRow0, idx);
+        }
         return v;
       });
+      if (tsvCells.some((cell) => /[\r\n\t]/.test(String(cell ?? "")))) {
+        pasteSkipReason = "multiline-cell";
+        return false;
+      }
       const tsvText = tsvCells.join("\t");
 
       try {
@@ -1047,10 +1790,31 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
       }
 
       const checkCols = [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
-      for (let attempt = 0; attempt < 6; attempt++) {
-        await new Promise((r) => setTimeout(r, attempt === 0 ? 300 : 350));
+      const areDropdownPillsIntact = () => DROPDOWN_COLS.every((c) => {
+        const val = normalizedRow[c];
+        if (!val) return true;
+        const cell = targetSheet.getCellDataAtPosition(targetRow0, c);
+        if (!cell) return false;
+        const refDvCell = findReferenceDropdownCell(c, true);
+        if (!refDvCell || !refDvCell.dataValidation) return true;
+        // 仅当参考列下拉配置包含该选项时，强制要求粘贴后保留胶囊状态，否则降级 Tier 2 补写
+        const opts = Array.isArray(refDvCell.dataValidation.selectConfig) ? refDvCell.dataValidation.selectConfig : [];
+        const isKnownOption = opts.some((o) => String(o?.text ?? o?.value ?? o?.label ?? "").trim() === val);
+        if (!isKnownOption) return true;
+        const extTypeOk = typeof cell.getExtendedType !== "function" || cell.getExtendedType() === 1;
+        return Boolean(cell.dataValidation && extTypeOk && cell.extendedValue);
+      });
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 180 : 200));
         if (checkCols.every((c) => isColValueMatched(targetRow0, c, normalizedRow[c]))) {
-          return true;
+          if (!areDropdownPillsIntact()) {
+            pasteSkipReason = "paste-missing-dropdown-pill";
+            return false;
+          }
+          const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
+          if (rolledBack.length === 0) return true;
+          pasteSkipReason = "paste-rolled-back";
+          return false;
         }
       }
       pasteSkipReason = "paste-unverified";
@@ -1069,10 +1833,6 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
     }
 
     // ── Tier 2: 逐列 setSingleValue 写入（下拉胶囊列 2,3,7,8 不写 richString，避免破坏选项渲染） ──
-    const refRow0 = lastNonEmptyRow0 > 0 && lastNonEmptyRow0 !== targetRow0
-      ? lastNonEmptyRow0
-      : (targetRow0 > 1 ? targetRow0 - 1 : 1);
-
     const extractRPr = (r, c) => {
       try {
         const cell = targetSheet.getCellDataAtPosition(r, c);
@@ -1147,10 +1907,19 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
           colIndex: colIdx,
         },
       };
-      // 若该列为腾讯文档下拉选项胶囊 (dvType=4)，匹配选项 ID 与配色写入 extendedValue
-      const extVal = findDropdownExtendedValue(targetCell, val) || findDropdownExtendedValue(refCell, val);
+      // 若该列为腾讯文档下拉选项胶囊 (dvType=4)，匹配选项 ID 与配色写入 extendedValue + extendedType
+      const refDvCell = findReferenceDropdownCell(colIdx, true);
+      const firstDataCell = targetRow0 > 1 && refRow0 !== 1 ? targetSheet.getCellDataAtPosition(1, colIdx) : null;
+      const extVal = findDropdownExtendedValue(targetCell, val)
+        || findDropdownExtendedValue(refDvCell, val)
+        || findDropdownExtendedValue(refCell, val)
+        || findDropdownExtendedValue(firstDataCell, val);
       if (extVal) {
         payload.extendedValue = extVal;
+        payload.isExtendedValueChanged = true;
+        payload.extendedType = (refDvCell && typeof refDvCell.getExtendedType === "function" ? refDvCell.getExtendedType() : null) || 1;
+      } else if (!val && targetCell && targetCell.extendedValue) {
+        payload.extendedValue = "";
         payload.isExtendedValueChanged = true;
       } else if (colIdx <= 1 && val) {
         // 仅对日期/话题词列 (0, 1) 继承 rPr；下拉选项列不注入 richString，防止覆盖下拉胶囊
@@ -1168,9 +1937,16 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
     const writtenCols = [];
     for (const colIdx of colsToWrite) {
       const val = normalizedRow[colIdx];
-      // 新行 E/F/G 空列跳过；其他列若当前值已完全一致则跳过重复写入
+      // 新行 E/F/G 空列跳过；更新已有行时若新识别的 C(主持人)/D(榜单类型) 为空，保留原列不清空
       if (!val && colIdx >= 4 && colIdx <= 6 && !isUpdate) continue;
-      if (isColValueMatched(targetRow0, colIdx, val)) {
+      if (!val && isUpdate && (colIdx === 2 || colIdx === 3)) continue;
+      const targetCellBefore = targetSheet.getCellDataAtPosition(targetRow0, colIdx);
+      const needsDropdownRepair =
+        dvRestoredCols.has(colIdx) ||
+        (DROPDOWN_COLS.includes(colIdx) &&
+          ((val && targetCellBefore && typeof targetCellBefore.getExtendedType === "function" && targetCellBefore.getExtendedType() !== 1) ||
+            (!val && targetCellBefore && Boolean(targetCellBefore.extendedValue))));
+      if (!needsDropdownRepair && isColValueMatched(targetRow0, colIdx, val)) {
         if (val) writtenCols.push(colIdx);
         continue;
       }
@@ -1182,13 +1958,20 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
         if (writeRes === false || (writeRes && typeof writeRes === "object" && (writeRes.ok === false || writeRes.success === false))) {
           return { ok: false, error: `写入第 ${targetRow0 + 1} 行第 ${colIdx + 1} 列被拒绝: ${writeRes?.error || writeRes?.message || "请检查编辑权限"}` };
         }
-        // 给腾讯文档编辑器事务队列留出落盘间隔，防止连续调用丢弃后续列
-        await new Promise((r) => setTimeout(r, 90));
+        // 使用非限流宏任务让腾讯文档刷新事务队列，避免后台标签页 setTimeout 被 Chrome 限流至 1s/列
+        await yieldFast();
+        if (isColValueMatched(targetRow0, colIdx, val)) {
+          cellWritten = true;
+          if (!isBgTab) {
+            await new Promise((r) => setTimeout(r, 35));
+          }
+          break;
+        }
+        await new Promise((r) => setTimeout(r, isBgTab ? 120 : 90));
         if (isColValueMatched(targetRow0, colIdx, val)) {
           cellWritten = true;
           break;
         }
-        await new Promise((r) => setTimeout(r, 160));
       }
       if (!cellWritten && !isColValueMatched(targetRow0, colIdx, val)) {
         // 暂记待最终统一复核
@@ -1198,24 +1981,64 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
 
     // 核验整行关键字段全部落盘（A, B, C, D, H, I 中所有非空列）
     const checkCols = [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
-    let missingCols = [];
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await new Promise((r) => setTimeout(r, attempt === 0 ? 250 : 400));
-      missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
+    let missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
+    for (let attempt = 0; attempt < 6; attempt++) {
       if (missingCols.length === 0) {
         // 等待腾讯文档云端保存完成，防止最后一列 (I列 热搜) 尚未同步到服务端就被关闭后台标签页
-        if (typeof document !== "undefined" && document.querySelector) {
-          const saveWaitStart = Date.now();
-          while (Date.now() - saveWaitStart < 4000) {
-            const statusEl = document.querySelector('[class*="save-status"], [class*="sync-status"], [data-testid*="save-status"]');
-            const statusText = String(statusEl?.textContent || "").trim();
-            if (!statusText || !/正在保存|保存中|同步中/.test(statusText)) break;
-            await new Promise((r) => setTimeout(r, 250));
-          }
-          await new Promise((r) => setTimeout(r, 1200));
-        }
-        const rolledBack = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
+        const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
         if (rolledBack.length === 0) {
+          try {
+            const triggerCanvasRepaint = (targetApp) => {
+              try {
+                const canvas = targetApp?.view?.canvas;
+                if (canvas && typeof canvas.refresh === "function") {
+                  canvas.refresh();
+                }
+                if (canvas?.renderApi && typeof canvas.renderApi.renderNextTick === "function") {
+                  canvas.renderApi.renderNextTick({ isFreshRender: true });
+                } else if (canvas?.renderApi && typeof canvas.renderApi.renderTable === "function") {
+                  canvas.renderApi.renderTable({ isFreshRender: true });
+                }
+              } catch (_) {}
+            };
+            const curActiveSheetObj = wb?.worksheetManager?.getActiveWorksheet?.() || wb?.getActiveSheet?.();
+            const curActiveSheetId = String(curActiveSheetObj?.getSheetId?.() || wb?.activeSheetId || "").trim();
+            if (!curActiveSheetId || !sid || curActiveSheetId === sid) {
+              triggerCanvasRepaint((typeof window !== "undefined" && window.SpreadsheetApp) || app);
+            }
+            if (
+              typeof document !== "undefined" &&
+              document.visibilityState &&
+              document.visibilityState !== "visible" &&
+              typeof document.addEventListener === "function" &&
+              typeof window !== "undefined"
+            ) {
+              if (!(window.__weiboSyncPendingRepaintSheets instanceof Set)) {
+                window.__weiboSyncPendingRepaintSheets = new Set();
+              }
+              window.__weiboSyncPendingRepaintSheets.add(sid || "");
+              if (!window.__weiboSyncRepaintBound) {
+                window.__weiboSyncRepaintBound = true;
+                const onVisibleRepaint = () => {
+                  if (document.visibilityState !== "visible") return;
+                  document.removeEventListener("visibilitychange", onVisibleRepaint);
+                  window.__weiboSyncRepaintBound = false;
+                  const pending = window.__weiboSyncPendingRepaintSheets;
+                  window.__weiboSyncPendingRepaintSheets = new Set();
+                  try {
+                    const curApp = window.SpreadsheetApp;
+                    const curWb = curApp?.workbook;
+                    const activeObj = curWb?.worksheetManager?.getActiveWorksheet?.() || curWb?.getActiveSheet?.();
+                    const activeId = String(activeObj?.getSheetId?.() || curWb?.activeSheetId || "").trim();
+                    if (!activeId || pending.has("") || pending.has(activeId)) {
+                      triggerCanvasRepaint(curApp);
+                    }
+                  } catch (_) {}
+                };
+                document.addEventListener("visibilitychange", onVisibleRepaint);
+              }
+            }
+          } catch (_) {}
           return {
             ok: true,
             row: targetRow0 + 1,
@@ -1227,6 +2050,10 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
         }
         missingCols = rolledBack;
         break;
+      }
+      if (attempt < 5) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 180 : 280));
+        missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
       }
     }
 
@@ -1241,7 +2068,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData) {
   }
 }
 
-const HOTSEARCH_RECENT_TTL_MS = 120 * 1000;
+const HOTSEARCH_RECENT_TTL_MS = 15 * 1000;
 const recentHotsearchWrites = new Map();
 
 let hotsearchBatchState = {
@@ -1297,7 +2124,7 @@ function broadcastHotsearchProgress(record = null) {
 }
 
 async function testHotsearchEndpoint(endpoint) {
-  const apiBase = String(endpoint?.apiBase || "").trim().replace(/\/+$/, "");
+  const apiBase = normalizeOpenAiApiBase(endpoint?.apiBase);
   const apiKey = String(endpoint?.apiKey || "").trim();
   const model = String(endpoint?.model || "").trim();
   if (!apiBase) throw new Error("请先填写 API 请求地址");
@@ -1326,6 +2153,15 @@ async function testHotsearchEndpoint(endpoint) {
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}: ${text.slice(0, 180)}`);
     }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_) {
+      throw new Error(`接口返回非 JSON 内容，请检查 API 地址是否正确: ${text.slice(0, 120)}`);
+    }
+    if (!parsed || (!Array.isArray(parsed.choices) && !parsed.id)) {
+      throw new Error(`接口返回结构异常（缺少 choices），请检查 API 地址或模型配置`);
+    }
     return {
       ok: true,
       model,
@@ -1341,66 +2177,250 @@ async function testHotsearchEndpoint(endpoint) {
   }
 }
 
-async function writeHotsearchRowToDoc(docUrl, sheetId, rowData) {
+async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
   const cleanUrl = String(docUrl || "").trim();
   if (!cleanUrl.startsWith("http")) {
     throw new Error("请先配置有效的腾讯文档链接");
   }
   const effectiveSheetId = String(sheetId || "").trim() || extractSheetIdFromUrl(cleanUrl);
+  const batchSession = options && typeof options.batchSession === "object" ? options.batchSession : null;
 
   let tempTabId = null;
   let docTab = null;
   let wasCreated = false;
+  let reusedBatchTab = false;
+
+  const trackEphemeralTab = (id) => {
+    if (id != null && typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.add === "function") {
+      ephemeralDocTabIds.add(id);
+    }
+  };
+  const untrackEphemeralTab = (id) => {
+    if (id != null && typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
+      ephemeralDocTabIds.delete(id);
+    }
+  };
 
   try {
-    docTab = await findOrCreateTab(cleanUrl.split("?")[0], cleanUrl, false, () => {
-      wasCreated = true;
-    });
-    if (wasCreated) {
-      tempTabId = docTab.id;
-      await waitForTabLoaded(docTab.id, 15000, true);
-      await new Promise((r) => setTimeout(r, 450));
-    } else {
-      await waitForTabLoaded(docTab.id, 10000);
-      await new Promise((r) => setTimeout(r, 150));
+    const resolveCurTabId = (id) => (id && typeof resolveLiveTabId === "function" ? resolveLiveTabId(id) : id);
+    const cleanBaseUrl = cleanUrl.split("?")[0];
+
+    if (batchSession && batchSession.tabId && batchSession.baseUrl === cleanBaseUrl && typeof chrome?.tabs?.get === "function") {
+      const liveBatchId = resolveCurTabId(batchSession.tabId);
+      const existingBatchTab = await chrome.tabs.get(liveBatchId).catch(() => null);
+      if (existingBatchTab && existingBatchTab.id) {
+        docTab = existingBatchTab;
+        reusedBatchTab = Boolean(!existingBatchTab.discarded && existingBatchTab.status === "complete");
+      } else {
+        untrackEphemeralTab(batchSession.tabId);
+        batchSession.tabId = null;
+        batchSession.isTemp = false;
+      }
     }
 
-    const awake = await holdBackgroundTabAwake(docTab.id);
-    try {
-      let writeRes = null;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        writeRes = await executeInTabDirect(
-          docTab.id,
-          directWriteHotsearchRowToDoc,
-          [effectiveSheetId, rowData],
-          "MAIN",
-          cleanUrl,
-          false
-        );
-        const errText = String(writeRes?.error || "");
-        if (writeRes?.ok || (!errText.includes("尚未就绪") && !errText.includes("未找到指定子表"))) {
-          break;
+    if (!docTab) {
+      docTab = await findOrCreateTab(cleanBaseUrl, cleanUrl, false, () => {
+        wasCreated = true;
+      });
+      if (wasCreated) {
+        if (batchSession) {
+          batchSession.tabId = docTab.id;
+          batchSession.isTemp = true;
+          batchSession.baseUrl = cleanBaseUrl;
+          trackEphemeralTab(docTab.id);
+        } else {
+          tempTabId = docTab.id;
+          trackEphemeralTab(tempTabId);
         }
-        if (attempt < 11) {
-          await new Promise((r) => setTimeout(r, 600));
+      } else if (batchSession && docTab?.id) {
+        batchSession.tabId = docTab.id;
+        batchSession.isTemp = false;
+        batchSession.baseUrl = cleanBaseUrl;
+      }
+    }
+
+    if (reusedBatchTab) {
+      docTab = { ...docTab, id: resolveCurTabId(docTab.id) };
+    } else if (wasCreated || docTab?.discarded || docTab?.status === "unloaded") {
+      const loadedTab = await waitForTabLoaded(docTab.id, 15000, true).catch(() => null);
+      if (loadedTab?.id) docTab = loadedTab;
+      await new Promise((r) => setTimeout(r, 450));
+      docTab = { ...docTab, id: resolveCurTabId(docTab.id) };
+    } else {
+      const loadedTab = await waitForTabLoaded(docTab.id, 10000).catch(() => null);
+      if (loadedTab?.id) docTab = loadedTab;
+      await new Promise((r) => setTimeout(r, 150));
+      docTab = { ...docTab, id: resolveCurTabId(docTab.id) };
+    }
+    if (batchSession && docTab?.id) {
+      batchSession.tabId = docTab.id;
+    }
+
+    const executeSerializedDocWrite = async () => {
+      const runWriteAttempts = async (execTimeoutMs = 25000) => {
+        const keepTabOpen = Boolean(batchSession || !tempTabId);
+        let res = null;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          res = await executeInTabDirect(
+            resolveCurTabId(docTab.id),
+            directWriteHotsearchRowToDoc,
+            [effectiveSheetId, rowData, { keepTabOpen }],
+            "MAIN",
+            cleanUrl,
+            false,
+            null,
+            execTimeoutMs
+          );
+          const errText = String(res?.error || "");
+          if (res?.ok || (!errText.includes("尚未就绪") && !errText.includes("未找到指定子表"))) {
+            break;
+          }
+          if (attempt < 11) {
+            await new Promise((r) => setTimeout(r, 600));
+          }
+        }
+        return res;
+      };
+
+      // 优先无痕直写（不挂 debugger）；仅在未成功且非硬阻断时才挂保活重试，避免平时触发顶部调试横幅
+      let writeRes = null;
+      let firstErr = null;
+      try {
+        writeRes = await runWriteAttempts(25000);
+      } catch (err) {
+        firstErr = err;
+      }
+      if (!writeRes?.ok) {
+        const errText = String(writeRes?.error || firstErr?.message || "");
+        const isTabGone = /No tab with id|已关闭或不存在|不存在或已被关闭|The tab was closed/i.test(errText);
+        const isTransientFrameErr = /Frame with ID \d+ was removed|No frame with id|The frame was removed|Frame with ID \d+ is showing error page|Cannot access contents of|目标标签页 .* 尚未就绪|页面执行函数返回了空结果/i.test(errText);
+        if (isTabGone) {
+          let reopenedCreated = false;
+          docTab = await findOrCreateTab(cleanBaseUrl, cleanUrl, false, () => {
+            reopenedCreated = true;
+          });
+          if (reopenedCreated && docTab?.id) {
+            if (batchSession) {
+              untrackEphemeralTab(batchSession.tabId);
+              batchSession.tabId = docTab.id;
+              batchSession.isTemp = true;
+              batchSession.baseUrl = cleanBaseUrl;
+              trackEphemeralTab(docTab.id);
+            } else {
+              untrackEphemeralTab(tempTabId);
+              tempTabId = docTab.id;
+              trackEphemeralTab(tempTabId);
+            }
+          }
+          if (docTab?.id) {
+            const expectNav = reopenedCreated || Boolean(docTab.discarded || docTab.status === "unloaded");
+            const loadedRetry = await waitForTabLoaded(docTab.id, 15000, expectNav).catch(() => null);
+            if (loadedRetry?.id) docTab = loadedRetry;
+            if (batchSession && docTab?.id) batchSession.tabId = resolveCurTabId(docTab.id);
+            await new Promise((r) => setTimeout(r, 300));
+            try {
+              writeRes = await runWriteAttempts(25000);
+              firstErr = null;
+            } catch (retryErr) {
+              firstErr = retryErr;
+            }
+          }
+        } else if (isTransientFrameErr && docTab?.id) {
+          const liveId = resolveCurTabId(docTab.id);
+          const curTab = typeof chrome?.tabs?.get === "function"
+            ? await chrome.tabs.get(liveId).catch(() => null)
+            : docTab;
+          if (!curTab) {
+            let reopenedCreated = false;
+            docTab = await findOrCreateTab(cleanBaseUrl, cleanUrl, false, () => {
+              reopenedCreated = true;
+            });
+            if (reopenedCreated && docTab?.id) {
+              if (batchSession) {
+                untrackEphemeralTab(batchSession.tabId);
+                batchSession.tabId = docTab.id;
+                batchSession.isTemp = true;
+                batchSession.baseUrl = cleanBaseUrl;
+                trackEphemeralTab(docTab.id);
+              } else {
+                untrackEphemeralTab(tempTabId);
+                tempTabId = docTab.id;
+                trackEphemeralTab(tempTabId);
+              }
+            }
+            if (docTab?.id) {
+              const expectNav = reopenedCreated || Boolean(docTab.discarded || docTab.status === "unloaded");
+              const loadedRetry = await waitForTabLoaded(docTab.id, 15000, expectNav).catch(() => null);
+              if (loadedRetry?.id) docTab = loadedRetry;
+            }
+          } else {
+            docTab = curTab;
+            const curUrl = String(curTab.url || "").trim().toLowerCase();
+            const isProtected = typeof isProtectedBrowserUrl === "function"
+              ? (curTab.url ? isProtectedBrowserUrl(curTab.url) : false)
+              : /^(chrome|edge|about|chrome-extension|chrome-error|devtools|view-source):/i.test(curUrl);
+            if (curTab.discarded || curTab.status === "unloaded" || isProtected) {
+              if (typeof chrome?.tabs?.update === "function") {
+                await chrome.tabs.update(curTab.id, { url: cleanUrl }).catch(() => {});
+              } else if (typeof chrome?.tabs?.reload === "function") {
+                await chrome.tabs.reload(curTab.id).catch(() => {});
+              }
+              const loadedRetry = await waitForTabLoaded(curTab.id, 15000, true).catch(() => null);
+              if (loadedRetry?.id) docTab = loadedRetry;
+            } else {
+              const loadedRetry = await waitForTabLoaded(curTab.id, 15000, false).catch(() => null);
+              if (loadedRetry?.id) docTab = loadedRetry;
+            }
+          }
+          if (batchSession && docTab?.id) batchSession.tabId = resolveCurTabId(docTab.id);
+          await new Promise((r) => setTimeout(r, 300));
+          if (docTab?.id) {
+            try {
+              writeRes = await runWriteAttempts(25000);
+              firstErr = null;
+            } catch (retryErr) {
+              firstErr = retryErr;
+            }
+          }
         }
       }
+      if (!writeRes?.ok) {
+        const errText = String(writeRes?.error || firstErr?.message || "");
+        const isHardBlock = /只读|格式无效|未找到指定子表|被拒绝/.test(errText);
+        const awakeId = resolveCurTabId(docTab?.id);
+        if (!isHardBlock && awakeId) {
+          const awake = await holdBackgroundTabAwake(awakeId);
+          try {
+            writeRes = await runWriteAttempts(45000);
+            firstErr = null;
+          } finally {
+            if (awake) await releaseBackgroundTab(awakeId);
+          }
+        }
+      }
+      if (firstErr) throw firstErr;
       if (!writeRes?.ok) {
         throw new Error(writeRes?.error || "写入腾讯文档失败");
       }
       return writeRes;
-    } finally {
-      if (awake) await releaseBackgroundTab(docTab.id);
-    }
+    };
+
+    const lockedTabId = resolveCurTabId(docTab.id);
+    return typeof withTencentTabWriteLock === "function"
+      ? await withTencentTabWriteLock(lockedTabId, executeSerializedDocWrite)
+      : await executeSerializedDocWrite();
   } finally {
     if (tempTabId) {
-      await chrome.tabs.remove(tempTabId).catch(() => {});
+      const removeId = typeof resolveLiveTabId === "function" ? resolveLiveTabId(tempTabId) : tempTabId;
+      untrackEphemeralTab(tempTabId);
+      untrackEphemeralTab(removeId);
+      await chrome.tabs.remove(removeId).catch(() => {});
     }
   }
 }
 
 async function processHotsearchImageTask(payload = {}) {
-  const { id, fileName = "截图.png", imageDataUrl, previewDataUrl = "", business, autoWrite = true } = payload;
+  const { id, fileName = "截图.png", imageDataUrl, previewDataUrl = "", business, autoWrite = true, batchSession = null } = payload;
   if (!imageDataUrl) {
     throw new Error("缺少图片数据");
   }
@@ -1415,7 +2435,7 @@ async function processHotsearchImageTask(payload = {}) {
     if (cached) {
       const dupRecord = { ...cached, id: itemId, duplicate: true, createdAt: Date.now(), elapsedMs: 0 };
       await appendHotsearchHistory(dupRecord);
-      hotsearchLog(`${fileName} 120s内重复提交，已复用第 ${dupRecord.rowNum} 行结果`, "info");
+      hotsearchLog(`${fileName} 15s内重复提交，已复用第 ${dupRecord.rowNum} 行结果`, "info");
       return { ok: true, duplicate: true, record: dupRecord };
     }
   }
@@ -1453,8 +2473,12 @@ async function processHotsearchImageTask(payload = {}) {
     }
 
     const writeRes = await withHotsearchWriteLock(() =>
-      writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row)
+      writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row, batchSession ? { batchSession } : {})
     );
+
+    const effectiveTopic = writeRes.topic || row[1];
+    const effectiveRow = [...row];
+    effectiveRow[1] = effectiveTopic;
 
     const record = {
       id: itemId,
@@ -1465,12 +2489,12 @@ async function processHotsearchImageTask(payload = {}) {
       rowNum: writeRes.row,
       isUpdate: Boolean(writeRes.isUpdate),
       sheetName: writeRes.sheetName || cfg.sheetId || "",
-      row,
-      topic: row[1],
-      host: row[2],
-      boardType: row[3],
-      topicType: row[7],
-      listType: row[8],
+      row: effectiveRow,
+      topic: effectiveTopic,
+      host: effectiveRow[2],
+      boardType: effectiveRow[3],
+      topicType: effectiveRow[7],
+      listType: effectiveRow[8],
       notice,
       providerName: rec.providerName,
       model: rec.model,
@@ -1482,7 +2506,7 @@ async function processHotsearchImageTask(payload = {}) {
     putRecentHotsearchWrite(cacheKey, record);
     await appendHotsearchHistory(record);
     hotsearchLog(
-      `${writeRes.isUpdate ? "更新" : "新增"}第 ${writeRes.row} 行: ${row[1]} (${row[7]}/${row[8]}) [${rec.model}]`,
+      `${writeRes.isUpdate ? "更新" : "新增"}第 ${writeRes.row} 行: ${effectiveTopic} (${effectiveRow[7]}/${effectiveRow[8]}) [${rec.model}]`,
       "success"
     );
     return { ok: true, record };
@@ -1509,7 +2533,7 @@ async function processHotsearchImageTask(payload = {}) {
 }
 
 async function writeHotsearchPreparedRowTask(payload = {}) {
-  const { id, row, fileName = "人工确认", previewDataUrl = "", model = "", providerName = "", usedFallback = false } = payload;
+  const { id, kind = "image", sourceText = "", row, fileName = "人工确认", previewDataUrl = "", model = "", providerName = "", usedFallback = false } = payload;
   if (!Array.isArray(row) || row.length < 2) {
     throw new Error("缺少待写入行数据");
   }
@@ -1517,22 +2541,30 @@ async function writeHotsearchPreparedRowTask(payload = {}) {
   const startedAt = Date.now();
   const itemId = id || `hs_${startedAt}_${Math.random().toString(36).slice(2, 7)}`;
   const normalized = Array.from({ length: 9 }, (_, i) => String(row[i] ?? "").trim());
+  normalized[0] = normalized[0] || formatHotsearchToday();
   normalized[1] = normalizeHotsearchTopic(normalized[1]);
+  normalized[2] = normalizeHotsearchHost(normalized[2]);
+  normalized[3] = normalizeHotsearchBoardType(normalized[3]);
+  normalized[7] = normalized[7] || "热点";
+  normalized[8] = normalized[8] || "热搜";
 
   const writeRes = await withHotsearchWriteLock(() =>
     writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, normalized)
   );
+  const effectiveTopic = writeRes.topic || normalized[1];
+  normalized[1] = effectiveTopic;
   const record = {
     id: itemId,
-    kind: "image",
+    kind: kind === "text" ? "text" : "image",
     fileName,
+    ...(sourceText ? { sourceText: String(sourceText) } : {}),
     previewDataUrl,
     status: writeRes.isUpdate ? "updated" : "written",
     rowNum: writeRes.row,
     isUpdate: Boolean(writeRes.isUpdate),
     sheetName: writeRes.sheetName || cfg.sheetId || "",
     row: normalized,
-    topic: normalized[1],
+    topic: effectiveTopic,
     host: normalized[2],
     boardType: normalized[3],
     topicType: normalized[7] || "热点",
@@ -1545,31 +2577,63 @@ async function writeHotsearchPreparedRowTask(payload = {}) {
     error: "",
   };
   await appendHotsearchHistory(record);
-  hotsearchLog(`确认写入第 ${writeRes.row} 行: ${normalized[1]} (${normalized[7]}/${normalized[8]})`, "success");
+  hotsearchLog(`确认写入第 ${writeRes.row} 行: ${effectiveTopic} (${normalized[7]}/${normalized[8]})`, "success");
   return { ok: true, record };
 }
 
 async function processHotsearchTextTask(payload = {}) {
-  const { id, text = "", business } = payload;
+  const { id, text = "", business, autoWrite = true, batchSession = null } = payload;
   const cfg = await getHotsearchConfig();
   const useBusiness = business !== undefined ? Boolean(business) : cfg.businessDefault;
+  const shouldAutoWrite = autoWrite !== false;
   const startedAt = Date.now();
   const itemId = id || `hs_txt_${startedAt}_${Math.random().toString(36).slice(2, 7)}`;
 
   const cacheKey = `txt:${computeHotsearchFingerprint(text.trim())}:biz=${useBusiness}:doc=${cfg.docUrl}:${cfg.sheetId}`;
-  const cached = getRecentHotsearchWrite(cacheKey);
-  if (cached) {
-    const dupRecord = { ...cached, id: itemId, duplicate: true, createdAt: Date.now(), elapsedMs: 0 };
-    await appendHotsearchHistory(dupRecord);
-    hotsearchLog(`文字通知 120s 内重复提交，已复用第 ${dupRecord.rowNum} 行结果`, "info");
-    return { ok: true, duplicate: true, record: dupRecord };
+  if (shouldAutoWrite) {
+    const cached = getRecentHotsearchWrite(cacheKey);
+    if (cached) {
+      const dupRecord = { ...cached, id: itemId, duplicate: true, createdAt: Date.now(), elapsedMs: 0 };
+      await appendHotsearchHistory(dupRecord);
+      hotsearchLog(`文字通知 15s 内重复提交，已复用第 ${dupRecord.rowNum} 行结果`, "info");
+      return { ok: true, duplicate: true, record: dupRecord };
+    }
   }
 
   try {
     const { row, notice } = parseHotsearchText(text, { business: useBusiness });
+    if (!shouldAutoWrite) {
+      const reviewRecord = {
+        id: itemId,
+        kind: "text",
+        fileName: text.trim().slice(0, 40),
+        sourceText: text.trim(),
+        status: "review",
+        rowNum: null,
+        isUpdate: false,
+        sheetName: cfg.sheetId || "",
+        row,
+        topic: row[1],
+        host: row[2],
+        boardType: row[3],
+        topicType: row[7],
+        listType: row[8],
+        notice,
+        providerName: "规则直解析",
+        model: "本地正则",
+        usedFallback: false,
+        elapsedMs: Date.now() - startedAt,
+        createdAt: Date.now(),
+        error: "",
+      };
+      await appendHotsearchHistory(reviewRecord);
+      return { ok: true, review: true, record: reviewRecord };
+    }
     const writeRes = await withHotsearchWriteLock(() =>
-      writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row)
+      writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row, batchSession ? { batchSession } : {})
     );
+    const effectiveTopic = writeRes.topic || row[1];
+    row[1] = effectiveTopic;
     const record = {
       id: itemId,
       kind: "text",
@@ -1580,7 +2644,7 @@ async function processHotsearchTextTask(payload = {}) {
       isUpdate: Boolean(writeRes.isUpdate),
       sheetName: writeRes.sheetName || cfg.sheetId || "",
       row,
-      topic: row[1],
+      topic: effectiveTopic,
       host: row[2],
       boardType: row[3],
       topicType: row[7],
@@ -1625,15 +2689,39 @@ async function processHotsearchTextTask(payload = {}) {
 async function processHotsearchBatchTask(payload = {}) {
   const items = Array.isArray(payload.items) ? payload.items : [];
   const text = String(payload.text || "").trim();
-  const business = Boolean(payload.business);
+  const business = payload.business !== undefined ? Boolean(payload.business) : undefined;
   const autoWrite = payload.autoWrite !== undefined ? Boolean(payload.autoWrite) : true;
 
   const total = items.length + (text ? 1 : 0);
   if (total === 0) {
     return { ok: false, error: "没有可处理的图片或文字" };
   }
+  if (hotsearchBatchState && hotsearchBatchState.isRunning) {
+    return { ok: false, busy: true, error: "上一批热搜识别任务仍在处理中，请稍候完成再提交" };
+  }
 
   const batchId = `hs_batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const txtId = text ? `hs_txt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` : "";
+  const pendingList = items.map((it) => ({
+    id: it.id,
+    kind: "image",
+    fileName: it.fileName || "截图.jpg",
+    previewDataUrl: it.previewDataUrl || "",
+    status: "pending",
+    topic: it.fileName || "识别中...",
+    createdAt: Date.now(),
+  }));
+  if (txtId) {
+    pendingList.push({
+      id: txtId,
+      kind: "text",
+      fileName: text.slice(0, 40),
+      previewDataUrl: "",
+      status: "pending",
+      topic: text.slice(0, 40),
+      createdAt: Date.now(),
+    });
+  }
   hotsearchBatchState = {
     isRunning: true,
     batchId,
@@ -1642,21 +2730,15 @@ async function processHotsearchBatchTask(payload = {}) {
     written: 0,
     skipped: 0,
     error: 0,
-    pendingItems: items.map((it) => ({
-      id: it.id,
-      kind: "image",
-      fileName: it.fileName || "截图.jpg",
-      previewDataUrl: it.previewDataUrl || "",
-      status: "pending",
-      topic: it.fileName || "识别中...",
-      createdAt: Date.now(),
-    })),
+    pendingItems: pendingList,
   };
   broadcastHotsearchProgress();
 
   // 后台异步执行整批任务，弹窗关闭也不会中断
   (async () => {
+    const isCurrentBatch = () => hotsearchBatchState && hotsearchBatchState.batchId === batchId;
     const markDone = (itemId, resRecord) => {
+      if (!isCurrentBatch()) return;
       hotsearchBatchState.completed += 1;
       hotsearchBatchState.pendingItems = hotsearchBatchState.pendingItems.filter((p) => p.id !== itemId);
       const st = resRecord?.status;
@@ -1666,42 +2748,70 @@ async function processHotsearchBatchTask(payload = {}) {
       broadcastHotsearchProgress(resRecord || null);
     };
 
-    const jobs = [];
-    if (items.length) {
-      const concurrency = Math.min(3, items.length);
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < items.length) {
-          const cur = items[cursor++];
+    const batchDocSession = { tabId: null, isTemp: false, baseUrl: "" };
+    const swKeepAliveTimer = typeof setInterval === "function"
+      ? setInterval(() => {
           try {
-            const res = await processHotsearchImageTask({ ...cur, business, autoWrite });
-            markDone(cur.id, res?.record);
-          } catch (err) {
-            markDone(cur.id, {
-              id: cur.id,
-              kind: "image",
-              fileName: cur.fileName,
-              status: "error",
-              error: err?.message || String(err),
-              createdAt: Date.now(),
-            });
-          }
-        }
-      };
-      jobs.push(...Array.from({ length: concurrency }, () => worker()));
-    }
-    if (text) {
-      const txtId = `hs_txt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      jobs.push(
-        processHotsearchTextTask({ id: txtId, text, business })
-          .then((res) => markDone(txtId, res?.record))
-          .catch((err) => markDone(txtId, { id: txtId, kind: "text", status: "error", error: err?.message || String(err) }))
-      );
+            chrome?.runtime?.getPlatformInfo?.(() => {});
+          } catch (_) {}
+        }, 20000)
+      : null;
+    if (swKeepAliveTimer && typeof swKeepAliveTimer.unref === "function") {
+      swKeepAliveTimer.unref();
     }
 
-    await Promise.all(jobs);
-    hotsearchBatchState.isRunning = false;
-    broadcastHotsearchProgress();
+    try {
+      const jobs = [];
+      if (items.length) {
+        const cfg = await getHotsearchConfig().catch(() => ({ ocrMode: "local_only" }));
+        const concurrency = cfg.ocrMode === "cloud_only" ? Math.min(3, items.length) : Math.min(2, items.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < items.length) {
+            const cur = items[cursor++];
+            try {
+              const res = await processHotsearchImageTask({ ...cur, business, autoWrite, batchSession: batchDocSession });
+              markDone(cur.id, res?.record);
+            } catch (err) {
+              markDone(cur.id, {
+                id: cur.id,
+                kind: "image",
+                fileName: cur.fileName,
+                status: "error",
+                error: err?.message || String(err),
+                createdAt: Date.now(),
+              });
+            }
+          }
+        };
+        jobs.push(...Array.from({ length: concurrency }, () => worker()));
+      }
+      if (txtId) {
+        jobs.push(
+          processHotsearchTextTask({ id: txtId, text, business, autoWrite, batchSession: batchDocSession })
+            .then((res) => markDone(txtId, res?.record))
+            .catch((err) => markDone(txtId, { id: txtId, kind: "text", status: "error", error: err?.message || String(err) }))
+        );
+      }
+
+      await Promise.all(jobs);
+    } finally {
+      if (swKeepAliveTimer) clearInterval(swKeepAliveTimer);
+      if (batchDocSession.isTemp && batchDocSession.tabId) {
+        // 整批写完后留足云端落盘时间再统一关闭临时标签页
+        await new Promise((r) => setTimeout(r, 1500));
+        const rmId = typeof resolveLiveTabId === "function" ? resolveLiveTabId(batchDocSession.tabId) : batchDocSession.tabId;
+        if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
+          ephemeralDocTabIds.delete(batchDocSession.tabId);
+          ephemeralDocTabIds.delete(rmId);
+        }
+        await chrome?.tabs?.remove?.(rmId)?.catch?.(() => {});
+      }
+      if (isCurrentBatch()) {
+        hotsearchBatchState.isRunning = false;
+        broadcastHotsearchProgress();
+      }
+    }
   })();
 
   return { ok: true, batchId, total };
@@ -1731,5 +2841,6 @@ if (typeof module !== "undefined" && module.exports) {
     testHotsearchEndpoint,
     computeHotsearchFingerprint,
     directWriteHotsearchRowToDoc,
+    writeHotsearchRowToDoc,
   };
 }

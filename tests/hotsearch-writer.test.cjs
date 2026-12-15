@@ -223,6 +223,17 @@ test("directWriteHotsearchRowToDoc 支持新增空行、同话题更新及只读
   assert.equal(cells.get("1:1"), "#这是一个很长的完整话题截断测试完整版#");
   assert.equal(cells.get("1:4"), "第3名");
 
+  // 2b. 二次更新若新截图缺失主持人(C列)或榜单类型(D列)，保留原非空单元格不清空
+  const partialUpdRes = await hw.directWriteHotsearchRowToDoc("lqs80s", [
+    "11月20日", "#这是一个很长的完整话题截断测试完整版#", "", "", "", "", "", "热点", "实时",
+  ]);
+  assert.equal(partialUpdRes.ok, true);
+  assert.equal(partialUpdRes.isUpdate, true);
+  assert.equal(partialUpdRes.row, 2);
+  assert.equal(cells.get("1:2"), "新浪热点");
+  assert.equal(cells.get("1:3"), "文娱");
+  assert.equal(cells.get("1:8"), "实时");
+
   // 3. 只读状态阻断写入
   mockSheet.isReadOnly = () => true;
   const roRes = await hw.directWriteHotsearchRowToDoc("lqs80s", [
@@ -361,4 +372,614 @@ test("默认配置 (local_only) 下即使本地 OCR 失败也绝不调用外部�
     /Offscreen/
   );
   assert.equal(fetchCalled, 0);
+});
+
+test("writeHotsearchRowToDoc 优先无痕写入不挂调试器，软失败按需挂载重试、硬阻断不重试", async () => {
+  const prevTabs = global.chrome.tabs;
+  let awakeCalls = 0;
+  let releaseCalls = 0;
+  let execCalls = 0;
+  let mode = "ok";
+
+  global.chrome.tabs = { remove: async () => {} };
+  global.findOrCreateTab = async (_m, _u, _a, onCreate) => {
+    const tab = { id: 55 };
+    if (onCreate) onCreate(tab);
+    return tab;
+  };
+  global.waitForTabLoaded = async () => {};
+  global.holdBackgroundTabAwake = async () => {
+    awakeCalls += 1;
+    return true;
+  };
+  global.releaseBackgroundTab = async () => {
+    releaseCalls += 1;
+  };
+  global.executeInTabDirect = async () => {
+    execCalls += 1;
+    if (mode === "ok") return { ok: true, row: 2 };
+    if (mode === "retry_ok") {
+      if (execCalls === 1) return { ok: false, error: "第 2 行部分列未写入成功" };
+      return { ok: true, row: 2 };
+    }
+    return { ok: false, error: "当前腾讯文档处于只读/无编辑权限状态，已阻断写入" };
+  };
+
+  try {
+    const res1 = await hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月2日", "#测试#"]);
+    assert.equal(res1.ok, true);
+    assert.equal(awakeCalls, 0);
+    assert.equal(releaseCalls, 0);
+    assert.equal(execCalls, 1);
+
+    execCalls = 0;
+    mode = "retry_ok";
+    const res2 = await hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月2日", "#测试2#"]);
+    assert.equal(res2.ok, true);
+    assert.equal(awakeCalls, 1);
+    assert.equal(releaseCalls, 1);
+    assert.equal(execCalls, 2);
+
+    awakeCalls = 0;
+    releaseCalls = 0;
+    execCalls = 0;
+    mode = "readonly";
+    await assert.rejects(
+      () => hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月2日", "#只读#"]),
+      /只读/
+    );
+    assert.equal(awakeCalls, 0);
+    assert.equal(releaseCalls, 0);
+    assert.equal(execCalls, 1);
+  } finally {
+    global.chrome.tabs = prevTabs;
+    delete global.findOrCreateTab;
+    delete global.waitForTabLoaded;
+    delete global.holdBackgroundTabAwake;
+    delete global.releaseBackgroundTab;
+    delete global.executeInTabDirect;
+  }
+});
+
+test("writeHotsearchRowToDoc 遇到 Frame with ID 0 was removed 时恢复并完成写入", async () => {
+  const prevTabs = global.chrome.tabs;
+  let execCalls = 0;
+  let waitCalls = 0;
+
+  global.chrome.tabs = {
+    get: async (id) => ({ id, url: "https://docs.qq.com/sheet/MOCK", status: "complete", discarded: false }),
+    remove: async () => {},
+  };
+  global.findOrCreateTab = async (_m, _u, _a, onCreate) => {
+    const tab = { id: 56, url: "https://docs.qq.com/sheet/MOCK", status: "complete" };
+    if (onCreate) onCreate(tab);
+    return tab;
+  };
+  global.waitForTabLoaded = async () => { waitCalls += 1; };
+  global.holdBackgroundTabAwake = async () => false;
+  global.releaseBackgroundTab = async () => {};
+  global.executeInTabDirect = async () => {
+    execCalls += 1;
+    if (execCalls === 1) throw new Error("executeScript 注入异常: Frame with ID 0 was removed.");
+    return { ok: true, row: 2 };
+  };
+
+  try {
+    const res = await hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月2日", "#Frame恢复#"]);
+    assert.equal(res.ok, true);
+    assert.equal(res.row, 2);
+    assert.equal(execCalls, 2);
+    assert.ok(waitCalls >= 2);
+  } finally {
+    global.chrome.tabs = prevTabs;
+    delete global.findOrCreateTab;
+    delete global.waitForTabLoaded;
+    delete global.holdBackgroundTabAwake;
+    delete global.releaseBackgroundTab;
+    delete global.executeInTabDirect;
+  }
+});
+
+test("parseHotsearchOcrLines 与 buildHotsearchRow 自动清洗媒体数误识后缀、拼接空格拆分并兜底新浪热点", () => {
+  const fixedDate = new Date("2026-12-02T12:00:00+08:00");
+
+  // 1. "|" 被 OCR 误识为 "一" 导致出现 "新浪热点一1家媒体发布"
+  const mediaNoise = hw.parseHotsearchOcrLines([
+    { text: "#杨毅转发篮协声明#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪热点一1家媒体发布", frame: { top: 60, left: 40 } },
+    { text: "体育TOP12", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(mediaNoise.host, "新浪热点");
+  assert.equal(hw.buildHotsearchRow(mediaNoise, { now: fixedDate }).row[2], "新浪热点");
+
+  // 2. 同行空格或分框拆分 "新浪" + "体育"
+  const splitBoxes = hw.parseHotsearchOcrLines([
+    { text: "#王楚钦说在场上非常兴奋#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪", frame: { top: 60, left: 40 } },
+    { text: "体育", frame: { top: 62, left: 140 } },
+    { text: "体育榜第5位", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(splitBoxes.host, "新浪体育");
+
+  // 3. 仅识别出 "新浪" 时按默认规则兜底为 "新浪热点"
+  const truncatedHost = hw.parseHotsearchOcrLines([
+    { text: "#王楚钦说在场上非常兴奋#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪", frame: { top: 60, left: 40 } },
+    { text: "体育榜第5位", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(truncatedHost.host, "新浪热点");
+  assert.equal(hw.buildHotsearchRow({ topic: "#测试#", host: "新浪 热点", has_hotsearch: true }, { now: fixedDate }).row[2], "新浪热点");
+
+  // 4. 头像内 "新浪" 二字与右侧 "新浪热点/新浪体育" 拼接成 "新浪新浪热点" 时自动去重
+  const avatarDupHost = hw.parseHotsearchOcrLines([
+    { text: "#王楚钦说在场上非常兴奋#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪 新浪热点", frame: { top: 60, left: 40 } },
+    { text: "体育TOP5", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(avatarDupHost.host, "新浪热点");
+
+  const avatarDupSeparateBoxes = hw.parseHotsearchOcrLines([
+    { text: "#测试分开头像#", frame: { top: 20, left: 40 } },
+    { text: "主持人：", frame: { top: 60, left: 20 } },
+    { text: "新浪", frame: { top: 60, left: 80 } },
+    { text: "新浪体育", frame: { top: 60, left: 130 } },
+    { text: "体育TOP5", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(avatarDupSeparateBoxes.host, "新浪体育");
+});
+
+test("parseHotsearchOcrLines 防止正文子话题与实时上升/热搜词误伤，并准确提取通知宿主与导航栏不误判", () => {
+  // 1. 顶部主话题漏右 # 且正文里含 #副话题# 与 "热度实时上升，大家快看" 时，不被正文抢占
+  const postNoise = hw.parseHotsearchOcrLines([
+    { text: "#顶部主话题漏右井号", frame: { top: 20, left: 30 } },
+    { text: "主持人：新浪热点", frame: { top: 60, left: 30 } },
+    { text: "体育 第9位", frame: { top: 90, left: 30 } },
+    { text: "综合", frame: { top: 130, left: 20 } },
+    { text: "实时", frame: { top: 130, left: 80 } },
+    { text: "热门", frame: { top: 130, left: 140 } },
+    { text: "娱乐", frame: { top: 130, left: 200 } },
+    { text: "网友发文：今天热度实时上升，太精彩了！#微博体育#", frame: { top: 200, left: 30 } },
+  ]);
+  assert.equal(postNoise.topic, "#顶部主话题漏右井号#");
+  assert.equal(postNoise.board_type, "体育");
+  assert.equal(postNoise.has_rising, false);
+  assert.equal(postNoise.has_hotsearch, true);
+
+  // 2. 导航栏里出现独立 "娱乐" 不应被误抓成榜单；普通正文提 "没上热搜" 也不误判已上热搜
+  const nonHotsearch = hw.parseHotsearchOcrLines([
+    { text: "#普通讨论话题#", frame: { top: 20, left: 30 } },
+    { text: "综合", frame: { top: 80, left: 20 } },
+    { text: "实时", frame: { top: 80, left: 80 } },
+    { text: "娱乐", frame: { top: 80, left: 140 } },
+    { text: "这话题怎么还没上热搜？", frame: { top: 140, left: 30 } },
+  ]);
+  assert.equal(nonHotsearch.board_type, null);
+  assert.equal(nonHotsearch.has_hotsearch, false);
+
+  // 3. 通知截图上方存在无关 @路人 时，优先匹配 "亲爱的@xxx，您主持的"
+  const noticeWithExtraAt = hw.parseHotsearchOcrLines([
+    { text: "上条消息 @无关账号 谢谢", frame: { top: 10, left: 20 } },
+    { text: "亲爱的@新浪热点，您主持的#真正通知话题#已经成功登上微博热搜！", frame: { top: 60, left: 20 } },
+  ]);
+  assert.equal(noticeWithExtraAt.notice, true);
+  assert.equal(noticeWithExtraAt.notice_host, "新浪热点");
+  assert.equal(noticeWithExtraAt.notice_topic, "#真正通知话题#");
+
+  const noticeTextRow = hw.parseHotsearchText(
+    "前面@无关路人 回复\n亲爱的@新浪体育，您主持的#文字通知话题#已经成功登上微博热搜！"
+  );
+  assert.equal(noticeTextRow.row[2], "新浪体育");
+
+  // 4. "主持人" 之后若紧跟带闭合 #子话题# 的导语/博文行（无 "综合/热门" 标签行），仍优先取 "主持人" 之前的单边左 # 主话题
+  const preHostLeftHash = hw.parseHotsearchOcrLines([
+    { text: "#王楚钦说在场上非常兴奋", frame: { top: 20, left: 30 } },
+    { text: "主持人：新浪热点", frame: { top: 60, left: 30 } },
+    { text: "体育TOP5", frame: { top: 90, left: 30 } },
+    { text: "导语：网友热议 #王楚钦# 赛场表现", frame: { top: 130, left: 30 } },
+  ]);
+  assert.equal(preHostLeftHash.topic, "#王楚钦说在场上非常兴奋#");
+  assert.equal(preHostLeftHash.board_type, "体育");
+
+  // 5. 通用重复前缀/整串重复（如 微博微博体育 / 新浪热点新浪热点）、加V图标噪点、间隔 "主 持 人" 及搜索框截断择优
+  const extraNoise = hw.parseHotsearchOcrLines([
+    { text: "#这是一个很长的话题...#", frame: { top: 10, left: 30 } },
+    { text: "#这是一个很长的话题完整版#", frame: { top: 45, left: 30 } },
+    { text: "主 持 人：V", frame: { top: 80, left: 30 } },
+    { text: "微博微博体育 已认领", frame: { top: 82, left: 130 } },
+    { text: "体育TOP3", frame: { top: 120, left: 30 } },
+  ]);
+  assert.equal(extraNoise.topic, "#这是一个很长的话题完整版#");
+  assert.equal(extraNoise.host, "微博体育");
+  assert.equal(
+    hw.buildHotsearchRow({ topic: "#测试#", host: "新浪热点新浪热点>", has_hotsearch: true }).row[2],
+    "新浪热点"
+  );
+
+  // 6. 同行文本框 top 抖动数像素时，按水平行聚类后再从左到右排序，不打乱 "主持人：" 与右侧账号顺序
+  const jitterRowParsed = hw.parseHotsearchOcrLines([
+    { text: "#同行坐标抖动测试#", frame: { top: 15, left: 30, height: 26 } },
+    { text: "| 1家媒体发布", frame: { top: 56, left: 260, height: 18 } },
+    { text: "新浪热点", frame: { top: 57, left: 165, height: 22 } },
+    { text: "新浪", frame: { top: 58, left: 130, height: 22 } },
+    { text: "主持人：", frame: { top: 60, left: 30, height: 22 } },
+    { text: "体育TOP8", frame: { top: 96, left: 30, height: 20 } },
+  ]);
+  assert.equal(jitterRowParsed.topic, "#同行坐标抖动测试#");
+  assert.equal(jitterRowParsed.host, "新浪热点");
+  assert.equal(jitterRowParsed.board_type, "体育");
+
+  // 7. 通知截图支持全角 ＠ 主持人提取
+  const fullwidthAtNotice = hw.parseHotsearchOcrLines([
+    { text: "亲爱的＠新浪体育，您主持的#全角艾特通知#已经成功登上微博热搜！", frame: { top: 40, left: 20 } },
+  ]);
+  assert.equal(fullwidthAtNotice.notice, true);
+  assert.equal(fullwidthAtNotice.notice_host, "新浪体育");
+});
+
+test("directWriteHotsearchRowToDoc 在后台标签页跳过模拟粘贴并兼容多日期格式", async () => {
+  const cells = new Map([
+    ["0:0", "日期"],
+    ["0:1", "话题词"],
+  ]);
+  let pasteDispatched = 0;
+  const mockSheet = {
+    getSheetId: () => "lqs80s",
+    getSheetName: () => "2026",
+    getRowCount: () => 20,
+    getIsInitialized: () => true,
+    isReadOnly: () => false,
+    getCellDataAtPosition: (r, c) => {
+      const v = cells.get(`${r}:${c}`);
+      return v === undefined ? null : { text: v };
+    },
+  };
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  global.document = {
+    hidden: true,
+    visibilityState: "hidden",
+    querySelector: () => ({ focus: () => {}, dispatchEvent: () => { pasteDispatched += 1; } }),
+  };
+  global.window = {
+    SpreadsheetApp: {
+      workbook: {
+        isReadOnly: () => false,
+        worksheetManager: { sheetList: [mockSheet], getActiveWorksheet: () => mockSheet },
+      },
+      e2eTools: {
+        getCellEditValue: (_wb, _r, _c, _sid, cell) => (cell ? cell.text : ""),
+      },
+      behaviorApi: {
+        cellApi: {
+          setSingleValue: async (payload) => {
+            // 模拟腾讯文档把 "12月9日" 转成带时间后缀的日期格式
+            const val = payload.colIndex === 0 ? "2026-12-09 0:00:00" : payload.text;
+            cells.set(`${payload.rowIndex}:${payload.colIndex}`, val);
+            return { ok: true };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const start = Date.now();
+    const res = await hw.directWriteHotsearchRowToDoc(
+      "lqs80s",
+      ["12月9日", "#后台极速写入#", "新浪热点", "主榜", "", "", "", "热点", "热搜"],
+      { keepTabOpen: true }
+    );
+    const elapsed = Date.now() - start;
+    assert.equal(res.ok, true);
+    assert.equal(res.provider, "setSingleValue");
+    assert.equal(pasteDispatched, 0);
+    assert.ok(elapsed < 1000, `后台直写耗时过长: ${elapsed}ms`);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("writeHotsearchRowToDoc 批量写入时复用同一临时标签页，避免每行重复开关腾讯文档", async () => {
+  const prevTabs = global.chrome.tabs;
+  let createCalls = 0;
+  let removeCalls = 0;
+  let execCalls = 0;
+
+  global.chrome.tabs = {
+    get: async (id) => ({ id, url: "https://docs.qq.com/sheet/MOCK", status: "complete", discarded: false }),
+    remove: async () => { removeCalls += 1; },
+  };
+  global.findOrCreateTab = async (_m, _u, _a, onCreate) => {
+    createCalls += 1;
+    const tab = { id: 88, url: "https://docs.qq.com/sheet/MOCK", status: "complete" };
+    if (onCreate) onCreate(tab);
+    return tab;
+  };
+  global.waitForTabLoaded = async () => ({ id: 88, url: "https://docs.qq.com/sheet/MOCK", status: "complete" });
+  global.holdBackgroundTabAwake = async () => false;
+  global.releaseBackgroundTab = async () => {};
+  global.executeInTabDirect = async () => {
+    execCalls += 1;
+    return { ok: true, row: execCalls + 1 };
+  };
+
+  const batchSession = { tabId: null, isTemp: false, baseUrl: "" };
+  try {
+    const r1 = await hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月9日", "#批量1#"], { batchSession });
+    const r2 = await hw.writeHotsearchRowToDoc("https://docs.qq.com/sheet/MOCK", "s1", ["12月9日", "#批量2#"], { batchSession });
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(createCalls, 1);
+    assert.equal(removeCalls, 0);
+    assert.equal(execCalls, 2);
+    assert.equal(batchSession.tabId, 88);
+    assert.equal(batchSession.isTemp, true);
+  } finally {
+    global.chrome.tabs = prevTabs;
+    delete global.findOrCreateTab;
+    delete global.waitForTabLoaded;
+    delete global.holdBackgroundTabAwake;
+    delete global.releaseBackgroundTab;
+    delete global.executeInTabDirect;
+  }
+});
+
+test("parseHotsearchOcrLines 搜索框右侧渐隐截断且末尾误识时，自动用正文置顶折行完整闭合话题补全", () => {
+  const parsed = hw.parseHotsearchOcrLines([
+    { text: "11:15 83", frame: { left: 75, top: 44, width: 768, height: 42 } },
+    { text: "#杀害华人女工男子被捕时带色性", frame: { left: 152, top: 151, width: 511, height: 31 } },
+    { text: "#杀害华人女工男子被捕.. 印热搜", frame: { left: 251, top: 280, width: 630, height: 39 } },
+    { text: "阅读量61.2万讨论量87", frame: { left: 252, top: 361, width: 343, height: 30 } },
+    { text: "主持人：新浪热点|1家媒体发布", frame: { left: 252, top: 418, width: 451, height: 30 } },
+    { text: "社会T0P42> 事件一法拉盛华人女工被捅约77刀身亡", frame: { left: 53, top: 495, width: 728, height: 30 } },
+    { text: "综合 智搜 实时 视频 图片 关注十", frame: { left: 43, top: 579, width: 856, height: 43 } },
+    { text: "【#遇害华人女工遭嫌犯强制猥亵#】#杀害华人女工", frame: { left: 35, top: 853, width: 859, height: 33 } },
+    { text: "男子被捕时带色情物品#中国公民梁杰财在美国纽约", frame: { left: 34, top: 909, width: 859, height: 33 } },
+  ]);
+  assert.equal(parsed.topic, "#杀害华人女工男子被捕时带色情物品#");
+  assert.equal(parsed.host, "新浪热点");
+  assert.equal(parsed.board_type, "社会");
+  assert.equal(parsed.has_hotsearch, true);
+  assert.equal(parsed.has_rising, false);
+
+  // 无垂直榜单角标时，大标题右侧 "[🔥热搜]" 被 PP-OCRv4 误识为 "印热搜" 也应判定为已上热搜
+  const iconBadgeOnly = hw.parseHotsearchOcrLines([
+    { text: "#纯热搜角标测试# 印热搜", frame: { left: 40, top: 60, width: 500, height: 36 } },
+    { text: "主持人：新浪热点", frame: { left: 40, top: 120, width: 300, height: 28 } },
+  ]);
+  assert.equal(iconBadgeOnly.topic, "#纯热搜角标测试#");
+  assert.equal(iconBadgeOnly.has_hotsearch, true);
+  assert.equal(iconBadgeOnly.has_rising, false);
+});
+
+test("directWriteHotsearchRowToDoc 在目标行缺失下拉 dataValidation 时自动补齐并携带 extendedType=1 与清理陈旧 extendedValue", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+
+  const makeDv = (options) => ({
+    type: 4,
+    withColor: true,
+    selectConfig: options,
+    clone() {
+      return makeDv(options.map((o) => ({ ...o })));
+    },
+  });
+
+  const dvMap = {
+    2: makeDv([{ id: "2064566856", text: "新浪热点", textColor: "#000000E0", bgColor: "#D6E5FF" }]),
+    3: makeDv([{ id: "5275604317", text: "社会", textColor: "#000000E0", bgColor: "#D6F1FF" }]),
+    7: makeDv([{ id: "6247421256", text: "热点", textColor: "#FFFFFF", bgColor: "#DE3C36" }]),
+    8: makeDv([
+      { id: "5566268737", text: "热搜", textColor: "#000000E0", bgColor: "#f88825" },
+      { id: "6967611515", text: "实时", textColor: "#000000E0", bgColor: "#00a3f5" },
+    ]),
+  };
+
+  // 行 1 (row0=1) 拥有完整下拉 dataValidation；行 2 (row0=2) 缺失 dataValidation 且已写入纯文本 + 残留 c3 extendedValue
+  const grid = new Map([
+    ["0:0", { text: "日期" }],
+    ["0:1", { text: "话题" }],
+    ["1:0", { text: "12月10日" }],
+    ["1:1", { text: "#已有完整胶囊行#" }],
+    ["1:2", { text: "新浪热点", dataValidation: dvMap[2], extendedValue: '[["2064566856","新浪热点","#000000E0","#D6E5FF"]]', getExtendedType: () => 1 }],
+    ["1:3", { text: "社会", dataValidation: dvMap[3], extendedValue: '[["5275604317","社会","#000000E0","#D6F1FF"]]', getExtendedType: () => 1 }],
+    ["1:7", { text: "热点", dataValidation: dvMap[7], extendedValue: '[["6247421256","热点","#FFFFFF","#DE3C36"]]', getExtendedType: () => 1 }],
+    ["1:8", { text: "热搜", dataValidation: dvMap[8], extendedValue: '[["5566268737","热搜","#000000E0","#f88825"]]', getExtendedType: () => 1 }],
+    // 行 2：无 dataValidation（模拟 5602 行纯文本现象）
+    ["2:0", { text: "12月10日" }],
+    ["2:1", { text: "#待修复胶囊话题#" }],
+    ["2:2", { text: "新浪热点", getExtendedType: () => undefined }],
+    ["2:3", { text: "", extendedValue: '[["5275604317","社会","#000000E0","#D6F1FF"]]', getExtendedType: () => undefined }],
+    ["2:7", { text: "热点", getExtendedType: () => undefined }],
+    ["2:8", { text: "实时", getExtendedType: () => undefined }],
+  ]);
+
+  const dvCalls = [];
+  const valuePayloads = [];
+
+  class FakeGridRange {
+    constructor(opts) {
+      Object.assign(this, opts);
+    }
+  }
+
+  const sheet = {
+    getSheetId: () => "lqs80s",
+    getSheetName: () => "热搜+实时",
+    getIsInitialized: () => true,
+    getRowCount: () => 20,
+    getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+  };
+
+  global.document = { hidden: true, visibilityState: "hidden" };
+  global.window = {
+    SpreadsheetApp: {
+      workbook: {
+        isReadOnly: () => false,
+        worksheetManager: { sheetList: [sheet] },
+      },
+      e2eTools: {
+        GridRange: FakeGridRange,
+        getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+      },
+      behaviorApi: {
+        dataValidationApi: {
+          setDataValidation: async (opts) => {
+            dvCalls.push(opts);
+            const r = opts.ranges[0].startRowIndex;
+            const c = opts.ranges[0].startColIndex;
+            const cur = grid.get(`${r}:${c}`) || { text: "" };
+            cur.dataValidation = opts.dataValidation;
+            grid.set(`${r}:${c}`, cur);
+          },
+        },
+        cellApi: {
+          setSingleValue: async (payload) => {
+            valuePayloads.push(payload);
+            const key = `${payload.rowIndex}:${payload.colIndex}`;
+            const cur = grid.get(key) || {};
+            cur.text = payload.userEnterValue;
+            if (payload.extendedValue !== undefined) cur.extendedValue = payload.extendedValue;
+            if (payload.extendedType !== undefined) {
+              const extT = payload.extendedType;
+              cur.getExtendedType = () => extT;
+            }
+            grid.set(key, cur);
+            return { ok: true };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    // 1. 更新已有行 2（已有纯文本 "新浪热点"/"热点"/"实时"），应补齐 4 个下拉列的 dataValidation 并重新带 extendedType=1 写入
+    const resRepair = await hw.directWriteHotsearchRowToDoc("lqs80s", [
+      "12月10日",
+      "#待修复胶囊话题#",
+      "新浪热点",
+      "",
+      "",
+      "",
+      "",
+      "热点",
+      "实时",
+    ]);
+    assert.equal(resRepair.ok, true);
+    assert.equal(resRepair.row, 3);
+    assert.deepEqual(dvCalls.map((d) => d.ranges[0].startColIndex), [2, 3, 7, 8]);
+    const c2Payload = valuePayloads.find((p) => p.rowIndex === 2 && p.colIndex === 2);
+    const c7Payload = valuePayloads.find((p) => p.rowIndex === 2 && p.colIndex === 7);
+    const c8Payload = valuePayloads.find((p) => p.rowIndex === 2 && p.colIndex === 8);
+    assert.equal(c2Payload?.extendedType, 1);
+    assert.ok(c2Payload?.extendedValue?.includes("2064566856"));
+    assert.equal(c7Payload?.extendedType, 1);
+    assert.ok(c7Payload?.extendedValue?.includes("6247421256"));
+    assert.equal(c8Payload?.extendedType, 1);
+    assert.ok(c8Payload?.extendedValue?.includes("6967611515"));
+
+    // 2. 新增行 3（行 3 完全空白且无 dataValidation），应自动补齐 dataValidation 且清理 c3 若有残留
+    dvCalls.length = 0;
+    valuePayloads.length = 0;
+    grid.set("3:3", { text: "", extendedValue: '[["5275604317","社会","#000000E0","#D6F1FF"]]' });
+    const resNew = await hw.directWriteHotsearchRowToDoc("lqs80s", [
+      "12月10日",
+      "#新增实时上升话题#",
+      "新浪热点",
+      "",
+      "",
+      "",
+      "",
+      "热点",
+      "实时",
+    ]);
+    assert.equal(resNew.ok, true);
+    assert.equal(resNew.row, 4);
+    assert.deepEqual(dvCalls.map((d) => d.ranges[0].startColIndex), [2, 3, 7, 8]);
+    const newC3 = valuePayloads.find((p) => p.rowIndex === 3 && p.colIndex === 3);
+    assert.equal(newC3?.extendedValue, "");
+    const newC8 = valuePayloads.find((p) => p.rowIndex === 3 && p.colIndex === 8);
+    assert.equal(newC8?.extendedType, 1);
+    assert.ok(newC8?.extendedValue?.includes("6967611515"));
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("directWriteHotsearchRowToDoc 新增行始终追加到表尾（不被中间空行劫持）", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+
+  // 行 1 有数据，行 2 为中间空行，行 3 有数据
+  const grid = new Map([
+    ["0:0", { text: "日期" }],
+    ["0:1", { text: "话题" }],
+    ["1:0", { text: "12月9日" }],
+    ["1:1", { text: "#历史话题#" }],
+    ["3:0", { text: "12月10日" }],
+    ["3:1", { text: "#已上热搜话题#" }],
+    ["3:2", { text: "新浪热点" }],
+    ["3:3", { text: "社会" }],
+    ["3:7", { text: "热点" }],
+    ["3:8", { text: "热搜" }],
+  ]);
+
+  const sheet = {
+    getSheetId: () => "lqs80s",
+    getSheetName: () => "热搜+实时",
+    getIsInitialized: () => true,
+    getRowCount: () => 20,
+    getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+  };
+
+  global.document = { hidden: true, visibilityState: "hidden" };
+  global.window = {
+    SpreadsheetApp: {
+      workbook: {
+        isReadOnly: () => false,
+        worksheetManager: { sheetList: [sheet] },
+      },
+      e2eTools: {
+        getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+      },
+      behaviorApi: {
+        cellApi: {
+          setSingleValue: async (payload) => {
+            grid.set(`${payload.rowIndex}:${payload.colIndex}`, { text: payload.userEnterValue });
+            return { ok: true };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    // 新增话题应写到第 5 行（row0=4），不能写进中间空行第 3 行（row0=2）
+    const resAppend = await hw.directWriteHotsearchRowToDoc("lqs80s", [
+      "12月10日",
+      "#新热搜话题#",
+      "新浪热点",
+      "主榜",
+      "",
+      "",
+      "",
+      "热点",
+      "热搜",
+    ]);
+    assert.equal(resAppend.ok, true);
+    assert.equal(resAppend.row, 5);
+    assert.equal(grid.get("2:1"), undefined);
+    assert.equal(grid.get("4:1")?.text, "#新热搜话题#");
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
 });
