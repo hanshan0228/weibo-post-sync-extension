@@ -15,34 +15,50 @@
         <div class="logo-dot"></div>
         <h1>微博智能中台</h1>
         <span class="version-tag" id="extVersionTag" title="当前插件版本">v1.0.46</span>
+        <span class="author-tag">by hanzhe</span>
       </div>
       <div class="header-right" style="display:flex;align-items:center;gap:6px;">
+        <button id="tabNavLogs" class="btn-icon-link btn-header-logs" title="查看运行状态日志">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+          日志
+          <span class="header-error-badge" id="headerLogErrorBadge" style="display:none;">0</span>
+        </button>
         <button id="btnOpenInTab" class="btn-icon-link" title="在新标签页以独立大屏模式打开">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
             <polyline points="15 3 21 3 21 9"></polyline>
             <line x1="10" y1="14" x2="21" y2="3"></line>
           </svg>
-          大屏模式
+          大屏
         </button>
-        <span class="author-tag">by hanzhe</span>
+        <button id="tabNavSettings" class="btn-icon-link btn-header-settings" title="系统设置">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          设置
+        </button>
       </div>
     </header>
 
     <!-- 统一全局 Segmented 导航栏 -->
     <nav class="nav-tabs" aria-label="主功能导航">
       <div class="nav-tab-indicator" id="navTabIndicator" aria-hidden="true"></div>
-      <button class="nav-tab" id="tabNavSync">📋 同步发布</button>
+      <button class="nav-tab" id="tabNavSync">同步发布</button>
       <button class="nav-tab" id="tabNavSchedule">
-        ⏰ 定时管理 <span class="nav-badge" id="schedBadge" style="display:none;">0</span>
+        定时管理 <span class="nav-badge" id="schedBadge" style="display:none;">0</span>
       </button>
-      <button class="nav-tab active" id="tabNavParser">✨ 任务解析</button>
-      <button class="nav-tab" id="tabNavLedger">📚 发博记录</button>
+      <button class="nav-tab active" id="tabNavParser">任务解析</button>
+      <button class="nav-tab" id="tabNavLedger">发博记录</button>
       <button class="nav-tab" id="tabNavTopicPin">
-        📌 话题置顶 <span class="nav-badge" id="topicPinBadge" style="display:none;">0</span>
+        话题置顶 <span class="nav-badge" id="topicPinBadge" style="display:none;">0</span>
       </button>
-      <button class="nav-tab" id="tabNavHotsearch">🔥 热搜写入</button>
-      <button class="nav-tab" id="tabNavSettings">⚙️ 系统设置</button>
+      <button class="nav-tab" id="tabNavHotsearch">
+        热搜写入 <span class="nav-badge" id="hotsearchBadge" style="display:none;">0</span>
+      </button>
     </nav>
 
     <!-- 面板 1：同步发布 -->
@@ -50,11 +66,11 @@
       <section class="card config-card">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">📚 多文档发布卡槽</span>
+            <span class="section-title">多文档发布卡槽</span>
             <span class="count-pill" id="docSlotsCount">2 个卡槽</span>
           </div>
           <div class="section-actions">
-            <button type="button" id="btnToggleDocSlots" class="btn-xs btn-outline" title="折叠或展开文档卡槽配置">🔼 收起</button>
+            <button type="button" id="btnToggleDocSlots" class="btn-xs btn-outline" title="折叠或展开文档卡槽配置">收起</button>
             <button type="button" id="btnAddDocSlot" class="btn-xs btn-outline">＋ 添加卡槽</button>
           </div>
         </div>
@@ -70,29 +86,36 @@
             <span class="count-pill" id="taskCountBadge">未扫描</span>
           </div>
           <div class="section-actions">
+            <button type="button" id="btnToggleTeamFilter" class="btn-xs btn-outline" title="按分组或团队筛选扫表">分组过滤</button>
             <button id="btnToggleSelectAll" class="btn-xs btn-outline" style="display: none;">全选/反选</button>
-            <button id="btnDeleteSelectedTasks" class="btn-xs btn-outline danger-text" style="display: none;" title="从清单中删除当前已勾选的任务">🗑️ 删除已选</button>
-            <button id="btnClearScannedTasks" class="btn-xs btn-outline danger-text" style="display: none;" title="清空当前已抓取的任务清单">🧹 清空</button>
-            <button id="btnScanTasks" class="btn-sm btn-primary-outline">🔍 扫描全部文档</button>
+            <button id="btnDeleteSelectedTasks" class="btn-xs btn-outline danger-text" style="display: none;" title="从清单中删除当前已勾选的任务">删除已选</button>
+            <button id="btnClearScannedTasks" class="btn-xs btn-outline danger-text" style="display: none;" title="清空当前已抓取的任务清单">清空</button>
+            <button id="btnScanTasks" class="btn-sm btn-primary-outline">扫描全部文档</button>
           </div>
         </div>
 
         <div id="scanWriteColBanner" class="scan-write-col-banner" style="display: none;"></div>
 
+        <div id="docTeamFilterRow" class="form-row" style="display: none; gap: 6px; margin-bottom: 8px; align-items: center;">
+          <span style="font-size: 11.5px; color: var(--text-sub); white-space: nowrap;">分组过滤：</span>
+          <input type="text" id="docTeamFilterInput" class="ui-input flex-1" style="height: 26px; font-size: 11.5px;" placeholder="指定分组/团队（如 内容运营，逗号分隔；留空扫全部）">
+        </div>
+
         <div id="taskFilterBar" style="display: none; margin-bottom: 8px;">
-          <input type="text" id="taskSearchInput" class="ui-input" style="height: 28px;" placeholder="🔍 搜索账号、来源文档或正文关键词...">
+          <input type="text" id="taskSearchInput" class="ui-input" style="height: 28px;" placeholder="搜索账号、分组、来源文档或正文关键词...">
           <div id="taskDocFilterChips" class="filter-chips-bar" style="display: none; margin-top: 6px;"></div>
+          <div id="taskTeamFilterChips" class="filter-chips-bar" style="display: none; margin-top: 6px;"></div>
         </div>
 
         <div class="list-scroll large-list" id="taskListContainer" style="max-height: 270px;">
           <div class="empty-placeholder" id="taskEmptyPlaceholder">
-            填入在线表格链接后点击【🔍 扫描全部文档】<br>自动识别表头、账号、正文与九宫格配图素材
+            填入在线表格链接后点击「扫描全部文档」
           </div>
         </div>
       </section>
 
       <!-- 控制按钮与进度条 -->
-      <section class="card action-card">
+      <section class="card action-card sticky-action-bar">
         <div id="dryRunActiveBanner" class="notice-banner warning" style="display: none; gap: 8px; margin-bottom: 10px;">
           <span>🛡️ 当前处于<b>【安全演练调试模式】</b>，不会真实发博</span>
           <button type="button" id="btnDisableDryRunQuick" class="btn-xs btn-outline">关闭演练</button>
@@ -197,29 +220,29 @@
       <section class="card parser-card">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">✨ 智能任务解析</span>
+            <span class="section-title">智能任务解析</span>
             <span class="count-pill" id="parserCountBadge">尚未解析</span>
           </div>
           <div class="section-actions">
-            <button id="btnToggleParserInput" class="btn-xs btn-outline" title="收起或展开派单原文输入框">🔼 收起原文</button>
-            <button id="btnGoToSettingsFromParser" class="btn-xs btn-outline">过滤词/投票设置 ⚙️</button>
-            <button id="btnClearParser" class="btn-xs btn-outline">🗑️ 清空输入</button>
+            <button id="btnToggleParserInput" class="btn-xs btn-outline" title="收起或展开派单原文输入框">收起原文</button>
+            <button id="btnGoToSettingsFromParser" class="btn-xs btn-outline">过滤词/投票设置</button>
+            <button id="btnClearParser" class="btn-xs btn-outline">清空输入</button>
           </div>
         </div>
 
-        <textarea id="taskParserInput" rows="7" class="ui-textarea" placeholder="粘贴整段群聊派单文案，或单条微博投票链接 (https://weibo.com/UID/MID)..."></textarea>
+        <textarea id="taskParserInput" rows="7" class="ui-textarea" placeholder="粘贴派单文案或微博投票链接..."></textarea>
 
         <div id="parserImagesDropzone" class="parser-images-box">
           <input type="file" id="parserSharedFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display: none;">
           <input type="file" id="parserTaskFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display: none;">
           <div class="parser-images-toolbar">
             <div class="parser-images-left">
-              <button type="button" id="btnParserPickImages" class="btn-xs btn-outline" title="选择本地配图（最多9张），自动附带到全部解析任务">🖼️ 上传配图</button>
-              <span id="parserImagesHint" class="parser-images-hint">支持多选、拖拽或 Ctrl+V 粘贴（最多 9 张，自动同步到全部任务）</span>
+              <button type="button" id="btnParserPickImages" class="btn-xs btn-outline" title="选择本地配图（最多9张），自动附带到全部解析任务">＋ 添加配图</button>
+              <span id="parserImagesHint" class="parser-images-hint">支持多选、拖拽或 Ctrl+V（最多 9 张）</span>
             </div>
             <div class="parser-images-actions">
-              <button type="button" id="btnParserApplySharedImages" class="btn-xs btn-outline" style="display: none;" title="将上方配图同步覆盖到全部解析任务">📌 同步到全部</button>
-              <button type="button" id="btnParserClearSharedImages" class="btn-xs btn-outline danger-text" style="display: none;" title="清空通用配图并从任务中移除">🗑️ 清空配图</button>
+              <button type="button" id="btnParserApplySharedImages" class="btn-xs btn-outline" style="display: none;" title="将上方配图同步覆盖到全部解析任务">同步到全部</button>
+              <button type="button" id="btnParserClearSharedImages" class="btn-xs btn-outline danger-text" style="display: none;" title="清空通用配图并从任务中移除">清空配图</button>
             </div>
           </div>
           <div id="parserSharedThumbsList" class="hs-thumbs-list parser-shared-thumbs" style="display: none;"></div>
@@ -229,26 +252,26 @@
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
             <label class="checkbox-label highlight">
               <input type="checkbox" id="taskParserPollQuickToggle">
-              <span>📊 优先作为投票任务解析</span>
+              <span>优先作为投票任务解析</span>
             </label>
             <label class="checkbox-label" title="仅本次执行跳过15分钟并发锁与12小时同文案拦截，执行完成后自动关闭">
               <input type="checkbox" id="parserAllowDuplicateOnceToggle">
-              <span>🔓 本次放行重发</span>
+              <span>本次放行重发</span>
             </label>
           </div>
           <div style="display: flex; align-items: center; gap: 6px;">
-            <button id="btnPasteParser" class="btn-sm btn-primary btn-paste-highlight" title="一键粘贴剪贴板内容并立即智能解析预览">📋 一键粘贴解析</button>
-            <button id="btnParseTasks" class="btn-sm btn-outline">🔍 智能解析预览</button>
+            <button id="btnPasteParser" class="btn-sm btn-primary btn-paste-highlight" title="一键粘贴剪贴板内容并立即智能解析预览">一键粘贴解析</button>
+            <button id="btnParseTasks" class="btn-sm btn-outline">智能解析预览</button>
           </div>
         </div>
 
         <div class="list-scroll large-list" id="parsedTasksPreviewContainer">
-          <div class="empty-placeholder">粘贴任务文本或微博投票链接后，点击【🔍 智能解析预览】</div>
+          <div class="empty-placeholder">粘贴任务文本或微博投票链接后，点击「智能解析预览」</div>
         </div>
 
-        <div class="btn-group mt-10">
-          <button id="btnParserToSchedule" class="btn btn-secondary" disabled>⏰ 一键转入定时队列</button>
-          <button id="btnParserRunNow" class="btn btn-primary" disabled>🚀 立即批量执行</button>
+        <div class="btn-group mt-10 sticky-action-bar parser-sticky-actions">
+          <button id="btnParserToSchedule" class="btn btn-secondary" disabled>一键转入定时队列</button>
+          <button id="btnParserRunNow" class="btn btn-primary" disabled>立即批量执行</button>
         </div>
       </section>
     </main>
@@ -417,8 +440,7 @@
 
       <section class="card mb-10">
         <div class="section-header">
-          <span class="section-title">✋ 手动置顶 / 申请主持人</span>
-          <span class="count-pill">手动模式</span>
+          <span class="section-title">手动置顶 / 主持人管理</span>
         </div>
         <div style="display:flex; flex-direction:column; gap:8px;">
           <div class="topic-action-block">
@@ -475,13 +497,13 @@
       <section class="card mb-10">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">📋 置顶任务队列</span>
+            <span class="section-title">置顶任务队列</span>
             <span class="count-pill" id="topicPinQueueCount">0 条</span>
           </div>
           <div class="section-actions">
-            <button type="button" id="btnRefreshTopicPins" class="btn-xs btn-outline" title="刷新置顶队列与巡检状态">🔄 刷新</button>
-            <button type="button" id="btnRetryAllErrorTopicPins" class="btn-xs btn-outline" style="display:none;" title="一键重试全部异常任务">🔁 重试异常</button>
-            <button type="button" id="btnClearDoneTopicPins" class="btn-xs btn-outline">🧹 清理已完成</button>
+            <button type="button" id="btnRefreshTopicPins" class="btn-xs btn-outline" title="刷新置顶队列与巡检状态">刷新</button>
+            <button type="button" id="btnRetryAllErrorTopicPins" class="btn-xs btn-outline" style="display:none;" title="一键重试全部异常任务">重试异常</button>
+            <button type="button" id="btnClearDoneTopicPins" class="btn-xs btn-outline">清理已完成</button>
           </div>
         </div>
         <div class="filter-toolbar" style="margin-bottom: 6px;">
@@ -704,10 +726,10 @@
           <!-- 底部统一操作栏：添加图片 + 商业勾选紧邻写入按钮 -->
           <div class="hs-composer-footer">
             <div class="hs-action-btns">
-              <button type="button" id="btnHsPickImages" class="btn-xs btn-outline" title="选择本地多张截图">📎 添加图片</button>
+              <button type="button" id="btnHsPickImages" class="btn-xs btn-outline" title="选择本地多张截图">＋ 添加图片</button>
               <label class="hs-business-pill" id="hsBusinessPill" title="勾选后 H 列写入「商业」，不勾选默认写入「热点」（对截图和文字均生效）">
                 <input type="checkbox" id="hsBusinessToggle">
-                <span>💼 商业</span>
+                <span>商业</span>
                 <span class="hs-business-tag" id="hsBusinessTag">热点</span>
               </label>
               <label class="checkbox-label" style="font-size: 11px;" title="开启后识图完立即写入表格；关闭后可先预览修改再确认写表">
@@ -715,7 +737,7 @@
                 <span>自动写入</span>
               </label>
             </div>
-            <button type="button" id="btnHsProcessText" class="btn-sm btn-primary" style="white-space: nowrap;">🚀 立即写入</button>
+            <button type="button" id="btnHsProcessText" class="btn-sm btn-primary" style="white-space: nowrap;">立即写入</button>
           </div>
         </div>
 
@@ -736,12 +758,12 @@
       <section class="card">
         <div class="section-header" style="margin-bottom: 6px;">
           <div class="section-title-group">
-            <span class="section-title">📋 识别与写表记录</span>
+            <span class="section-title">识别与写表记录</span>
             <span class="count-pill" id="hsHistoryCount">0 条</span>
           </div>
           <div class="section-actions">
-            <button type="button" id="btnHsRetryAllFailed" class="btn-xs btn-outline" style="display: none;">🔁 重试失败</button>
-            <button type="button" id="btnHsClearHistory" class="btn-xs btn-outline danger-text">🧹 清空记录</button>
+            <button type="button" id="btnHsRetryAllFailed" class="btn-xs btn-outline" style="display: none;">重试失败</button>
+            <button type="button" id="btnHsClearHistory" class="btn-xs btn-outline danger-text">清空记录</button>
           </div>
         </div>
         <div class="filter-chips" id="hsFilterChips" style="margin-bottom: 8px;">
@@ -810,6 +832,33 @@
               <input type="checkbox" id="allowDuplicateBypassToggle">
               <span class="slider"></span>
             </label>
+          </div>
+
+          <div class="switch-row custom-bg-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div class="switch-label-group">
+                <span class="switch-title">自定义背景（纯色 / 壁纸）</span>
+                <span class="switch-desc">选择高级低饱和纯色，或上传本地壁纸实时开启液态玻璃模式</span>
+              </div>
+              <div class="custom-bg-controls">
+                <input type="file" id="customBgFileInput" accept="image/png,image/jpeg,image/webp" style="display: none;">
+                <img id="customBgThumb" class="custom-bg-thumb" alt="当前背景预览" style="display: none;">
+                <button type="button" id="btnPickCustomBg" class="btn-xs btn-outline">上传壁纸</button>
+                <button type="button" id="btnClearCustomBg" class="btn-xs btn-outline danger-text" style="display: none;">恢复默认</button>
+              </div>
+            </div>
+            <div class="bg-swatch-row" id="bgSwatchRow">
+              <button type="button" class="bg-swatch active" data-bg-color="" style="background:#F0F2F8;" title="冰川冷白（默认）"><span>冷白</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="#F3EFEA" style="background:#F3EFEA;" title="燕麦暖白"><span>燕麦</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="#E8EFEA" style="background:#E8EFEA;" title="晨雾鼠尾草绿"><span>鼠尾草</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="#EAF0F6" style="background:#EAF0F6;" title="海盐浅雾蓝"><span>海盐雾</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="#EFEDF5" style="background:#EFEDF5;" title="烟紫丁香灰"><span>烟紫雾</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="#F1ECE4" style="background:#F1ECE4;" title="暖砂米杏"><span>暖砂</span></button>
+              <label class="bg-swatch-picker" title="自选任意纯色">
+                <input type="color" id="customBgColorPicker" value="#F0F2F8">
+                <span>自选</span>
+              </label>
+            </div>
           </div>
         </div>
       </section>
@@ -1059,6 +1108,28 @@
       </div>
     </div>
 
+    <!-- 独立面板：运行状态日志 -->
+    <main id="panelLogs" class="tab-panel" style="display: none;">
+      <section class="card log-card log-page-card" id="logSection">
+        <div class="log-header" id="logHeaderToggle">
+          <div class="log-header-left">
+            <span>运行状态日志</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="log-filter-group" id="logFilterGroup">
+              <button type="button" id="btnLogFilterAll" class="log-filter-btn active">全部</button>
+              <button type="button" id="btnLogFilterError" class="log-filter-btn" title="仅查看最近7天持久化错误日志">仅异常 (0)</button>
+            </div>
+            <button id="btnCopyLog" class="btn-text" title="复制当前视图日志">复制</button>
+            <button id="btnClearLog" class="btn-text">清空</button>
+          </div>
+        </div>
+        <div class="log-window log-window-page" id="logWindow">
+          <div class="log-item info">系统已就绪，支持在线表格直读、发稿中台图文分发与微博首页投票准备。</div>
+        </div>
+      </section>
+    </main>
+
     <!-- 底部全局任务进度条与停止按钮 -->
     <div class="bottom-global-controls">
       <div class="global-progress-wrap" id="globalProgressWrap" style="display: none;">
@@ -1078,30 +1149,9 @@
       <button id="btnGlobalStop" class="btn-global-stop bottom-global-stop" style="display:none;" title="立即停止当前正在执行的任务流水线">⏹ 停止任务</button>
     </div>
 
-    <!-- 底部可折叠日志视窗 -->
-    <section class="card log-card collapsible" id="logSection">
-      <div class="log-header" id="logHeaderToggle">
-        <div class="log-header-left">
-          <span class="log-collapse-arrow collapsed" id="logArrow">▼</span>
-          <span>运行状态日志</span>
-          <span class="log-status-peek" id="logStatusPeek">就绪</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <div class="log-filter-group" id="logFilterGroup">
-            <button type="button" id="btnLogFilterAll" class="log-filter-btn active">全部</button>
-            <button type="button" id="btnLogFilterError" class="log-filter-btn" title="仅查看最近7天持久化错误日志">仅异常 (0)</button>
-          </div>
-          <button id="btnCopyLog" class="btn-text" title="复制当前视图日志">📋 复制</button>
-          <button id="btnClearLog" class="btn-text">清空</button>
-        </div>
-      </div>
-      <div class="log-window collapsed" id="logWindow">
-        <div class="log-item info">系统已就绪，支持在线表格直读、发稿中台图文分发与微博首页投票准备。</div>
-      </div>
-    </section>
-
-    <footer class="app-footer">
-      <span>云文档直读 · 中台静默发博 · 原生闹钟调度</span>
+    <footer class="app-footer app-footer-status" id="footerLogStatus" title="点击查看完整运行日志">
+      <span class="footer-status-dot" id="footerStatusDot"></span>
+      <span class="footer-status-text" id="logStatusPeek">系统就绪 · 点击查看运行日志</span>
     </footer>
   </div>
 

@@ -597,7 +597,7 @@ async function executeInTabDirect(tabId, func, args = [], world = "MAIN", reload
 // ─────────────────────────────────────────────────────────────
 // 直通函数 1：云文档待发内容提取 (直接注入到腾讯文档/钉钉页面运行)
 // ─────────────────────────────────────────────────────────────
-function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, strictRead = false, forceLinkCol = false) {
+function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, strictRead = false, forceLinkCol = false, filterTeam = "") {
   try {
     const app = window.SpreadsheetApp;
     const wb = app && app.workbook;
@@ -626,6 +626,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
         let bestHeaderLinkScore = -10000;
         let timeCol = -1;
         let materialCol = -1;
+        let teamCol = -1;
 
         const _BRIEF_EXCLUDE = [
           "brief", "bf", "方向", "要求", "说明", "分类", "标签",
@@ -730,6 +731,16 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             return ["时间", "发布时间", "排期", "日期", "时刻"].some((k) => n.includes(k));
           });
 
+          // 评估分组/团队列（用于大表按团队筛选，如「分组」「团队」「部门」「负责团队」「所属团队」「组别」）
+          const reservedForTeam = new Set(
+            [cCol, bestAcctCol >= 0 ? String(bestAcctCol) : undefined, lCol, mCol, tCol].filter((x) => x !== undefined)
+          );
+          let tmCol = Object.keys(rowHeaders).find((c) => {
+            if (reservedForTeam.has(c)) return false;
+            const n = normHeader(rowHeaders[c]);
+            return ["分组", "团队", "所属团队", "负责团队", "执行团队", "部门", "组别", "team", "group"].some((k) => n === k || n.endsWith(k));
+          });
+
           let rowScore = 0;
           if (cCol !== undefined) rowScore += 50;
           if (maxAcctScore > 0) rowScore += 40;
@@ -746,6 +757,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
             bestHeaderLinkScore = bestLinkScore;
             materialCol = mCol !== undefined ? parseInt(mCol, 10) : -1;
             timeCol = tCol !== undefined ? parseInt(tCol, 10) : -1;
+            teamCol = tmCol !== undefined ? parseInt(tmCol, 10) : -1;
           }
         }
 
@@ -851,8 +863,14 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
         const tasks = [];
         let carriedAccount = "";
         let carriedTime = "";
+        let carriedTeam = "";
         let skippedByLink = 0;
         let skippedByEmptyContent = 0;
+        let skippedByTeam = 0;
+        const teamFilterTokens = String(filterTeam || "")
+          .split(/[,，、/|\s]+/)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
 
         // 收集页面已加载的 drive.docs.qq.com 带签名图片资源（用于把单元格 drive://<obj_key>/... 转成可下载的 https 图片）
         const driveSignedUrlMap = new Map();
@@ -1186,6 +1204,16 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           if (acctVal) carriedAccount = acctVal;
           else acctVal = carriedAccount;
 
+          let teamVal = "";
+          if (teamCol !== -1) {
+            const teamCell = target.getCellDataAtPosition(r, teamCol);
+            try {
+              teamVal = (tools.getCellEditValue(wb, r, teamCol, sid, teamCell) || "").toString().trim();
+            } catch (_) {}
+            if (teamVal) carriedTeam = teamVal;
+            else teamVal = carriedTeam;
+          }
+
           const formatTimeSerial = (value, forceZero = false, fromFormula = false) => {
             if (!Number.isFinite(value)) return "";
             if (value === 0 && !forceZero) return "";
@@ -1464,6 +1492,14 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           if (filterAccount) {
             if (!acctVal || (!acctVal.includes(filterAccount) && !filterAccount.includes(acctVal))) continue;
           }
+          if (teamCol !== -1 && teamFilterTokens.length > 0) {
+            const teamLower = String(teamVal || "").trim().toLowerCase();
+            const teamHit = Boolean(teamLower && teamFilterTokens.some((tok) => teamLower.includes(tok) || tok.includes(teamLower)));
+            if (!teamHit) {
+              skippedByTeam++;
+              continue;
+            }
+          }
 
           // 提取该行的配图与物料 (多图与全行探测支持)
           const readExtendedCellImages = (rowIdx, colIdx) => {
@@ -1537,6 +1573,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
           tasks.push({
             row: r + 1,
             account: acctVal,
+            team: teamVal,
             content: contentVal,
             time: timeVal,
             targetCell: `${colLetter(linkCol)}${r + 1}`,
@@ -1559,7 +1596,7 @@ function directExtractDocTasks(targetSheetId, linkColLetter, filterAccount, stri
 
         const totalScannedRows = Math.max(0, rowCount - headerRow);
         const sheetLabel = target.getSheetName ? target.getSheetName() : sid;
-        const scanSummary = `${sheetLabel}(总${totalScannedRows}行/已填链接跳过${skippedByLink}/空正文跳过${skippedByEmptyContent}/命中${tasks.length})`;
+        const scanSummary = `${sheetLabel}(总${totalScannedRows}行/${skippedByTeam > 0 ? `非目标分组跳过${skippedByTeam}/` : ""}已填链接跳过${skippedByLink}/空正文跳过${skippedByEmptyContent}/命中${tasks.length})`;
         let linkColWarning = "";
         if (forceLinkCol && skippedByLink === 0 && inferredLinkInfo.inferredCol !== -1 && inferredLinkInfo.inferredCol !== linkCol) {
           linkColWarning = `当前手动指定回写列 ${colLetter(linkCol)} 为空，但检测到列 ${colLetter(inferredLinkInfo.inferredCol)} 存在已有链接，请确认是否误设了回写列`;
@@ -3892,62 +3929,8 @@ async function directWriteCellToDoc(cellAddr, linkValue, targetSheetId, snapshot
               }
             }
             try {
-              const triggerCanvasRepaint = (targetApp) => {
-                try {
-                  const canvas = targetApp?.view?.canvas;
-                  let repainted = false;
-                  if (canvas && typeof canvas.refresh === "function") {
-                    canvas.refresh();
-                    repainted = true;
-                  }
-                  if (canvas?.renderApi && typeof canvas.renderApi.renderNextTick === "function") {
-                    canvas.renderApi.renderNextTick({ isFreshRender: true });
-                    repainted = true;
-                  } else if (canvas?.renderApi && typeof canvas.renderApi.renderTable === "function") {
-                    canvas.renderApi.renderTable({ isFreshRender: true });
-                    repainted = true;
-                  }
-                  if (!repainted && typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof Event === "function") {
-                    window.dispatchEvent(new Event("resize"));
-                  }
-                } catch (_) {}
-              };
-              const activeSheetObj = wb?.worksheetManager?.getActiveWorksheet?.() || wb?.getActiveSheet?.();
-              const activeSheetId = String(activeSheetObj?.getSheetId?.() || wb?.activeSheetId || "").trim();
-              if (!activeSheetId || !sid || activeSheetId === sid) {
-                triggerCanvasRepaint((typeof window !== "undefined" && window.SpreadsheetApp) || app);
-              }
-              if (
-                typeof document !== "undefined" &&
-                document.visibilityState &&
-                document.visibilityState !== "visible" &&
-                typeof document.addEventListener === "function" &&
-                typeof window !== "undefined"
-              ) {
-                if (!(window.__weiboSyncPendingRepaintSheets instanceof Set)) {
-                  window.__weiboSyncPendingRepaintSheets = new Set();
-                }
-                window.__weiboSyncPendingRepaintSheets.add(sid || "");
-                if (!window.__weiboSyncRepaintBound) {
-                  window.__weiboSyncRepaintBound = true;
-                  const onVisibleRepaint = () => {
-                    if (document.visibilityState !== "visible") return;
-                    document.removeEventListener("visibilitychange", onVisibleRepaint);
-                    window.__weiboSyncRepaintBound = false;
-                    const pending = window.__weiboSyncPendingRepaintSheets;
-                    window.__weiboSyncPendingRepaintSheets = new Set();
-                    try {
-                      const curApp = window.SpreadsheetApp;
-                      const curWb = curApp?.workbook;
-                      const curActiveObj = curWb?.worksheetManager?.getActiveWorksheet?.() || curWb?.getActiveSheet?.();
-                      const curActiveId = String(curActiveObj?.getSheetId?.() || curWb?.activeSheetId || "").trim();
-                      if (!curActiveId || pending.has("") || pending.has(curActiveId)) {
-                        triggerCanvasRepaint(curApp);
-                      }
-                    } catch (_) {}
-                  };
-                  document.addEventListener("visibilitychange", onVisibleRepaint);
-                }
+              if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof Event === "function") {
+                window.dispatchEvent(new Event("resize"));
               }
             } catch (_) {}
             return {
@@ -5907,7 +5890,11 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
     }
     const timeCol = matchColumn(headers, ["time", "时间", "日期", "发布时间", "排期"]);
     const materialCol = matchColumn(headers, ["素材", "物料", "图片", "配图", "image", "photo", "media"]);
-    const teamCol = teamFilter ? matchColumn(headers, ["团队"]) : -1;
+    const teamCol = matchColumn(headers, ["分组", "团队", "所属团队", "负责团队", "执行团队", "部门", "组别", "team", "group"]);
+    const effectiveTeamFilterTokens = String(options.filterTeam || teamFilter || "")
+      .split(/[,，、/|\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
 
     if (linkCol === -1 && accountCol === 2 && contentCol === 4 && headers.length >= 7 && timeCol !== 6 && materialCol !== 6) {
       linkCol = 6;
@@ -5953,12 +5940,15 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
     for (let i = headerIdx + 1; i < matrix.length; i++) {
       const rowNum = rowNumbers[i] || i + 1;
       const row = matrix[i] || [];
-      if (teamCol !== -1 && teamFilter) {
+      if (teamCol !== -1) {
         const teamVal = String(row[teamCol] || "").trim();
         if (teamVal) currentTeam = teamVal;
-        if (currentTeam !== teamFilter) {
-          skippedByTeam++;
-          continue;
+        if (effectiveTeamFilterTokens.length > 0) {
+          const teamLower = String(currentTeam || "").toLowerCase();
+          if (!teamLower || !effectiveTeamFilterTokens.some((tok) => teamLower.includes(tok) || tok.includes(teamLower))) {
+            skippedByTeam++;
+            continue;
+          }
         }
       }
       const acctVal = String(row[accountCol] || "").trim();
@@ -6020,6 +6010,7 @@ function parseDingTalkDocumentPayload(payload, options = {}) {
       tasks.push({
         row: rowNum,
         account: currentAccount,
+        team: currentTeam,
         content: contentVal,
         time: timeVal,
         targetCell: `${colNumToLetters(linkCol + 1)}${rowNum}`,
@@ -8638,6 +8629,7 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
           linkColLetter: dLinkCol,
           forceLinkCol: Boolean(docItem.manualLinkCol),
           filterAccount: config.filterAccount || "",
+          filterTeam: config.filterTeam || "",
         };
         try {
           res = await scanDingTalkDocTab(docTab.id, dtOpts);
@@ -8660,7 +8652,7 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
             res = await executeInTabDirect(
               docTab.id,
               directExtractDocTasks,
-              [targetSheetId, dLinkCol, config.filterAccount || "", false, Boolean(docItem.manualLinkCol)],
+              [targetSheetId, dLinkCol, config.filterAccount || "", false, Boolean(docItem.manualLinkCol), config.filterTeam || ""],
               "MAIN",
               dUrl,
               true,

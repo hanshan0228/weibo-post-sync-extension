@@ -19,6 +19,162 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  // ── 1b. 自定义背景（精选高级纯色 + 自定义壁纸实时切换） ──
+  const customBgFileInput = document.getElementById("customBgFileInput");
+  const customBgThumb = document.getElementById("customBgThumb");
+  const btnPickCustomBg = document.getElementById("btnPickCustomBg");
+  const btnClearCustomBg = document.getElementById("btnClearCustomBg");
+  const bgSwatchRow = document.getElementById("bgSwatchRow");
+  const customBgColorPicker = document.getElementById("customBgColorPicker");
+
+  const syncBgSwatches = (activeColor = "", hasImage = false) => {
+    if (!bgSwatchRow || typeof bgSwatchRow.querySelectorAll !== "function") return;
+    const norm = String(activeColor || "").trim().toUpperCase();
+    bgSwatchRow.querySelectorAll(".bg-swatch").forEach((btn) => {
+      const val = String(btn.getAttribute("data-bg-color") || "").trim().toUpperCase();
+      btn.classList?.toggle("active", !hasImage && val === norm);
+    });
+    if (customBgColorPicker && /^#[0-9A-F]{6}$/i.test(norm)) {
+      customBgColorPicker.value = norm;
+    }
+  };
+
+  const applyCustomBgToUI = (dataUrl, solidColor = "") => {
+    const cleanImg = typeof dataUrl === "string" && dataUrl.startsWith("data:image/") ? dataUrl : "";
+    const cleanColor = !cleanImg && typeof solidColor === "string" && /^#[0-9a-fA-F]{6}$/.test(solidColor.trim())
+      ? solidColor.trim()
+      : "";
+    if (cleanImg) {
+      document.documentElement?.style?.setProperty?.("--custom-bg-url", `url("${cleanImg}")`);
+      document.documentElement?.style?.removeProperty?.("--custom-bg-color");
+      document.body?.classList?.add("has-custom-bg");
+      document.body?.classList?.remove("has-custom-bg-color");
+      if (customBgThumb) {
+        customBgThumb.src = cleanImg;
+        customBgThumb.style.display = "inline-block";
+      }
+      if (btnClearCustomBg) btnClearCustomBg.style.display = "inline-flex";
+      syncBgSwatches("", true);
+    } else if (cleanColor) {
+      document.documentElement?.style?.removeProperty?.("--custom-bg-url");
+      document.documentElement?.style?.setProperty?.("--custom-bg-color", cleanColor);
+      document.body?.classList?.remove("has-custom-bg");
+      document.body?.classList?.add("has-custom-bg-color");
+      if (customBgThumb) {
+        customBgThumb.removeAttribute?.("src");
+        customBgThumb.style.display = "none";
+      }
+      if (btnClearCustomBg) btnClearCustomBg.style.display = "inline-flex";
+      syncBgSwatches(cleanColor, false);
+    } else {
+      document.documentElement?.style?.removeProperty?.("--custom-bg-url");
+      document.documentElement?.style?.removeProperty?.("--custom-bg-color");
+      document.body?.classList?.remove("has-custom-bg", "has-custom-bg-color");
+      if (customBgThumb) {
+        customBgThumb.removeAttribute?.("src");
+        customBgThumb.style.display = "none";
+      }
+      if (btnClearCustomBg) btnClearCustomBg.style.display = "none";
+      syncBgSwatches("", false);
+    }
+  };
+
+  if (chrome?.storage?.local?.get) {
+    chrome.storage.local.get(["customBgImage", "customBgColor"]).then((res) => {
+      if (res?.customBgImage) applyCustomBgToUI(res.customBgImage, "");
+      else if (res?.customBgColor) applyCustomBgToUI("", res.customBgColor);
+    }).catch(() => {});
+  }
+
+  if (bgSwatchRow && typeof bgSwatchRow.querySelectorAll === "function") {
+    bgSwatchRow.querySelectorAll(".bg-swatch").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const color = String(btn.getAttribute("data-bg-color") || "").trim();
+        applyCustomBgToUI("", color);
+        try {
+          if (color) {
+            await chrome.storage.local.remove("customBgImage");
+            await chrome.storage.local.set({ customBgColor: color });
+          } else {
+            await chrome.storage.local.remove(["customBgImage", "customBgColor"]);
+          }
+        } catch (_) {}
+      });
+    });
+  }
+
+  customBgColorPicker?.addEventListener("input", (e) => {
+    const color = String(e?.target?.value || "").trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(color)) {
+      applyCustomBgToUI("", color);
+    }
+  });
+  customBgColorPicker?.addEventListener("change", async (e) => {
+    const color = String(e?.target?.value || "").trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(color)) return;
+    applyCustomBgToUI("", color);
+    try {
+      await chrome.storage.local.remove("customBgImage");
+      await chrome.storage.local.set({ customBgColor: color });
+    } catch (_) {}
+  });
+
+  btnPickCustomBg?.addEventListener("click", () => {
+    customBgFileInput?.click?.();
+  });
+
+  customBgFileInput?.addEventListener("change", async (e) => {
+    const file = e?.target?.files?.[0];
+    if (customBgFileInput) customBgFileInput.value = "";
+    if (!file || !/^image\//i.test(file.type || "")) return;
+    try {
+      const rawUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      });
+      let finalUrl = rawUrl;
+      if (typeof Image !== "undefined" && typeof document !== "undefined") {
+        finalUrl = await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const maxW = 1920;
+              const scale = img.width > maxW ? maxW / img.width : 1;
+              const w = Math.max(1, Math.round(img.width * scale));
+              const h = Math.max(1, Math.round(img.height * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(img, 0, 0, w, h);
+              resolve(canvas.toDataURL("image/jpeg", 0.82));
+            } catch (_) {
+              resolve(rawUrl);
+            }
+          };
+          img.onerror = () => resolve(rawUrl);
+          img.src = rawUrl;
+        });
+      }
+      applyCustomBgToUI(finalUrl, "");
+      await chrome.storage.local.remove("customBgColor");
+      await chrome.storage.local.set({ customBgImage: finalUrl });
+      showToast("已切换自定义壁纸，液态玻璃效果已生效", "success");
+    } catch (err) {
+      showToast(`背景图设置失败: ${err?.message || err}`, "error");
+    }
+  });
+
+  btnClearCustomBg?.addEventListener("click", async () => {
+    applyCustomBgToUI("", "");
+    try {
+      await chrome.storage.local.remove(["customBgImage", "customBgColor"]);
+    } catch (_) {}
+    showToast("已恢复默认冷白背景", "info");
+  });
+
   // ── 2. 多 Tab 导航切换 ──
   const tabNavSync = document.getElementById("tabNavSync");
   const tabNavSchedule = document.getElementById("tabNavSchedule");
@@ -27,6 +183,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const tabNavTopicPin = document.getElementById("tabNavTopicPin");
   const tabNavHotsearch = document.getElementById("tabNavHotsearch");
   const tabNavSettings = document.getElementById("tabNavSettings");
+  const tabNavLogs = document.getElementById("tabNavLogs");
 
   const panelSync = document.getElementById("panelSync");
   const panelSchedule = document.getElementById("panelSchedule");
@@ -35,12 +192,64 @@ document.addEventListener("DOMContentLoaded", async () => {
   const panelTopicPin = document.getElementById("panelTopicPin");
   const panelHotsearch = document.getElementById("panelHotsearch");
   const panelSettings = document.getElementById("panelSettings");
+  const panelLogs = document.getElementById("panelLogs");
   const schedBadge = document.getElementById("schedBadge");
   const topicPinBadge = document.getElementById("topicPinBadge");
+  const hotsearchBadge = document.getElementById("hotsearchBadge");
+  const headerLogErrorBadge = document.getElementById("headerLogErrorBadge");
+
+  const NAV_ERROR_ALERT_TTL_MS = 15 * 60 * 1000; // 红色异常提醒限时 15 分钟，超时自动消退
+  const isWithinNavErrorWindow = (ts) => {
+    const n = Number(ts || 0);
+    if (!Number.isFinite(n) || n <= 0) return false;
+    const age = Date.now() - n;
+    return age >= -60000 && age <= NAV_ERROR_ALERT_TTL_MS;
+  };
+  const navBadgeExpireTimers = new Map();
+
+  const updateNavBadge = (badgeEl, normalCount = 0, errorCount = 0, { asString = true, latestErrorTs = 0 } = {}) => {
+    if (!badgeEl) return;
+    const key = badgeEl.id || badgeEl;
+    const prevTimer = navBadgeExpireTimers.get(key);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      navBadgeExpireTimers.delete(key);
+    }
+    const norm = Math.max(0, Number(normalCount) || 0);
+    const err = Math.max(0, Number(errorCount) || 0);
+    if (err > 0) {
+      const displayVal = norm > 0 ? norm : err;
+      badgeEl.style.display = "inline-block";
+      badgeEl.textContent = asString ? String(displayVal) : displayVal;
+      badgeEl.classList?.add("is-error");
+      badgeEl.title = norm > 0 ? `待处理 ${norm} 条 · 近15分钟异常 ${err} 条` : `近15分钟异常 ${err} 条`;
+      if (isBrowserPaint && latestErrorTs > 0) {
+        const remainMs = Math.max(1000, NAV_ERROR_ALERT_TTL_MS - (Date.now() - latestErrorTs) + 500);
+        const timer = setTimeout(() => {
+          navBadgeExpireTimers.delete(key);
+          updateNavBadge(badgeEl, norm, 0, { asString });
+        }, remainMs);
+        navBadgeExpireTimers.set(key, timer);
+      }
+    } else if (norm > 0) {
+      badgeEl.style.display = "inline-block";
+      badgeEl.textContent = asString ? String(norm) : norm;
+      badgeEl.classList?.remove("is-error");
+      badgeEl.title = `待处理 ${norm} 条`;
+    } else {
+      badgeEl.style.display = "none";
+      badgeEl.classList?.remove("is-error");
+      badgeEl.title = "";
+    }
+  };
+  const footerLogStatus = document.getElementById("footerLogStatus");
+  const footerStatusDot = document.getElementById("footerStatusDot");
 
   const navTabIndicator = document.getElementById("navTabIndicator");
-  const tabOrder = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch", "settings"];
+  const tabOrder = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch", "settings", "logs"];
+  const mainTabNames = new Set(["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch"]);
   let activeTabName = "parser";
+  let lastMainTabName = "parser";
   const isBrowserPaint = typeof requestAnimationFrame === "function";
   let logsRenderDirty = false;
   let syncSlotsDirty = false;
@@ -57,7 +266,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   let scheduleBadgeLoadPromise = null;
 
   const syncNavIndicator = (activeBtn, instant = false, measuredRect = null) => {
-    if (!navTabIndicator || !activeBtn) return;
+    if (!navTabIndicator) return;
+    if (!activeBtn || !activeBtn.classList?.contains?.("nav-tab")) {
+      navTabIndicator.style.opacity = "0";
+      return;
+    }
     const width = measuredRect ? measuredRect.width : (activeBtn.offsetWidth || 0);
     const left = measuredRect ? measuredRect.left : (activeBtn.offsetLeft || 0);
     if (width <= 0) {
@@ -105,6 +318,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const prevIdx = tabOrder.indexOf(activeTabName);
     const nextIdx = tabOrder.indexOf(tabName);
     const dir = prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx ? (nextIdx > prevIdx ? 1 : -1) : 0;
+    if (mainTabNames.has(tabName)) {
+      lastMainTabName = tabName;
+    }
     activeTabName = tabName;
     document.documentElement?.removeAttribute?.("data-boot-tab");
     try {
@@ -124,16 +340,17 @@ document.addEventListener("DOMContentLoaded", async () => {
       topicPin: [tabNavTopicPin, panelTopicPin],
       hotsearch: [tabNavHotsearch, panelHotsearch],
       settings: [tabNavSettings, panelSettings],
+      logs: [tabNavLogs, panelLogs],
     };
     const [activeBtn, activePanel] = tabMap[tabName] || [null, null];
 
     // 先在任何 DOM 写操作前读取按钮几何尺寸，避免强制同步回流（Layout Thrashing）
     const measuredRect = activeBtn ? { width: activeBtn.offsetWidth || 0, left: activeBtn.offsetLeft || 0 } : null;
 
-    [tabNavSync, tabNavSchedule, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavSettings].forEach((btn) => {
+    [tabNavSync, tabNavSchedule, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavSettings, tabNavLogs].forEach((btn) => {
       btn?.classList.remove("active", "is-fallback-bg");
     });
-    [panelSync, panelSchedule, panelParser, panelLedger, panelTopicPin, panelHotsearch, panelSettings].forEach((p) => {
+    [panelSync, panelSchedule, panelParser, panelLedger, panelTopicPin, panelHotsearch, panelSettings, panelLogs].forEach((p) => {
       if (p) {
         p.style.display = "none";
         p.classList.remove("is-entering");
@@ -190,6 +407,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         renderSupportedAccountsList();
         renderAliasList();
         updateSchedulePauseUI(initialSchedulePausedFlag);
+      } else if (tabName === "logs") {
+        if (logsRenderDirty) {
+          renderLogsByFilter();
+        }
       }
     };
 
@@ -207,15 +428,39 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  const toggleUtilityTab = (tabName) => {
+    if (activeTabName === tabName) {
+      switchTab(mainTabNames.has(lastMainTabName) ? lastMainTabName : "parser");
+    } else {
+      switchTab(tabName);
+    }
+  };
+
   tabNavSync?.addEventListener("click", () => switchTab("sync"));
   tabNavSchedule?.addEventListener("click", () => switchTab("schedule"));
   tabNavParser?.addEventListener("click", () => switchTab("parser"));
   tabNavLedger?.addEventListener("click", () => switchTab("ledger"));
   tabNavTopicPin?.addEventListener("click", () => switchTab("topicPin"));
   tabNavHotsearch?.addEventListener("click", () => switchTab("hotsearch"));
-  tabNavSettings?.addEventListener("click", () => switchTab("settings"));
+  tabNavSettings?.addEventListener("click", () => toggleUtilityTab("settings"));
+  tabNavLogs?.addEventListener("click", () => toggleUtilityTab("logs"));
+  footerLogStatus?.addEventListener("click", () => toggleUtilityTab("logs"));
 
-  // ── 3. 折叠日志面板 ──
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (e) => {
+      if (e?.key !== "Escape") return;
+      if (activeTabName !== "logs" && activeTabName !== "settings") return;
+      const tag = String(document.activeElement?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const openModal = typeof document.querySelector === "function"
+        ? document.querySelector(".modal-overlay[style*='flex'], .modal-overlay[style*='block']")
+        : null;
+      if (openModal) return;
+      toggleUtilityTab(activeTabName);
+    });
+  }
+
+  // ── 3. 运行日志面板 ──
   const logHeaderToggle = document.getElementById("logHeaderToggle");
   const logArrow = document.getElementById("logArrow");
   const logWindow = document.getElementById("logWindow");
@@ -229,14 +474,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   let allRunLogs = [];
   let persistedErrorLogs = [];
 
-  logHeaderToggle.addEventListener("click", (e) => {
-    if (["btnClearLog", "btnCopyLog", "btnLogFilterAll", "btnLogFilterError"].includes(e.target?.id)) return;
-    logWindow.classList.toggle("collapsed");
-    logArrow.classList.toggle("collapsed");
-    if (!logWindow.classList.contains("collapsed") && logsRenderDirty) {
-      renderLogsByFilter();
-    }
-  });
+  if (logHeaderToggle && logArrow) {
+    logHeaderToggle.addEventListener("click", (e) => {
+      if (["btnClearLog", "btnCopyLog", "btnLogFilterAll", "btnLogFilterError"].includes(e.target?.id)) return;
+      logWindow?.classList.toggle("collapsed");
+      logArrow.classList.toggle("collapsed");
+      if (!logWindow?.classList.contains("collapsed") && logsRenderDirty) {
+        renderLogsByFilter();
+      }
+    });
+  }
 
   // ── 4. 核心控件绑定 ──
   const docSlotsContainer = document.getElementById("docSlotsContainer");
@@ -535,7 +782,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   let currentSchedFilter = "pending";
   let currentSchedDoc = "all";
   let currentTaskDocFilter = "all";
+  let currentTaskTeamFilter = "all";
   let currentLedgerFilter = "all";
+  const docTeamFilterInput = document.getElementById("docTeamFilterInput");
+  const docTeamFilterRow = document.getElementById("docTeamFilterRow");
+  const btnToggleTeamFilter = document.getElementById("btnToggleTeamFilter");
+  const syncTeamFilterVisibility = (forceShow = false) => {
+    const hasVal = Boolean(String(docTeamFilterInput?.value || "").trim());
+    if (btnToggleTeamFilter) {
+      btnToggleTeamFilter.classList?.toggle("is-active", hasVal);
+      btnToggleTeamFilter.textContent = hasVal ? "分组过滤 · 已设" : "分组过滤";
+    }
+    if (docTeamFilterRow && (forceShow || hasVal)) {
+      docTeamFilterRow.style.display = "flex";
+    }
+  };
+  btnToggleTeamFilter?.addEventListener("click", () => {
+    if (!docTeamFilterRow) return;
+    const isHidden = docTeamFilterRow.style.display === "none";
+    docTeamFilterRow.style.display = isHidden ? "flex" : "none";
+    if (isHidden) docTeamFilterInput?.focus?.();
+  });
+  docTeamFilterInput?.addEventListener("input", () => {
+    syncTeamFilterVisibility(true);
+  });
+  const taskTeamFilterChips = document.getElementById("taskTeamFilterChips");
   let selectedSchedIds = new Set();
   let pendingEnqueueSource = "sync";
   let pipelineRunning = false;
@@ -621,14 +892,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     scheduleDirty = true;
     preloadedScheduleData = { scheduledTasks: cachedScheduledTasks, schedulePaused: schedPausedFlag };
     const pendingCnt = cachedScheduledTasks.filter((t) => t.status === "pending" || t.status === "firing").length;
-    if (schedBadge) {
-      if (pendingCnt > 0) {
-        schedBadge.style.display = "inline-block";
-        schedBadge.textContent = pendingCnt;
-      } else {
-        schedBadge.style.display = "none";
-      }
-    }
+    const recentAbnormalTasks = cachedScheduledTasks.filter(
+      (t) =>
+        (t.status === "error" ||
+          t.needsManualWrite ||
+          t.writebackStatus === "failed" ||
+          (t.status === "done" && (t.missingReceiptCount > 0 || t.writebackFailedCount > 0))) &&
+        isWithinNavErrorWindow(t.executedAt || t.updatedAt || t.fireAtTimestamp || t.createdAt)
+    );
+    const latestSchedErrTs = recentAbnormalTasks.reduce(
+      (mx, t) => Math.max(mx, Number(t.executedAt || t.updatedAt || t.fireAtTimestamp || t.createdAt || 0)),
+      0
+    );
+    updateNavBadge(schedBadge, pendingCnt, recentAbnormalTasks.length, { asString: false, latestErrorTs: latestSchedErrTs });
     if (activeTabName === "sync" && scannedTasks.length > 0) {
       renderTaskList(scannedTasks);
     }
@@ -754,7 +1030,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const LIGHT_INIT_KEYS = [
     "docPresets", "docUrl", "linkCol", "dryRun", "silentMode", "allowDuplicateBypass",
-    "schedulePaused", "stripKeywords", "lastActivePopupTab",
+    "schedulePaused", "stripKeywords", "lastActivePopupTab", "docTeamFilter",
     "cachedPlatformAccounts", "customAccounts", "disabledAccounts", "docSlotsCollapsed",
   ];
   const FULL_INIT_KEYS = [
@@ -773,6 +1049,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     if (Array.isArray(stored.disabledAccounts)) {
       disabledAccounts = Array.from(new Set(stored.disabledAccounts.map((n) => String(n || "").trim()).filter(Boolean)));
+    }
+    if (docTeamFilterInput && typeof stored.docTeamFilter === "string") {
+      docTeamFilterInput.value = stored.docTeamFilter;
+      syncTeamFilterVisibility();
     }
 
     const savedTab = stored.lastActivePopupTab;
@@ -1182,6 +1462,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  docTeamFilterInput?.addEventListener("change", () => {
+    chrome.storage.local.set({ docTeamFilter: docTeamFilterInput.value.trim() }).catch?.(() => {});
+  });
+  docTeamFilterInput?.addEventListener("input", () => {
+    chrome.storage.local.set({ docTeamFilter: docTeamFilterInput.value.trim() }).catch?.(() => {});
+  });
+
   // ── 6. 扫描全部文档与待发任务列表 ──
   btnScanTasks.addEventListener("click", async () => {
     const validSlots = docSlots.filter((s) => s.url && s.url.trim().startsWith("http"));
@@ -1198,10 +1485,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnScanTasks.textContent = "扫描中...";
     appendLog(`正在连接云文档，准备联合扫描 ${targetSlots.length} 个文档卡槽...`, "info");
 
+    const filterTeam = String(docTeamFilterInput?.value || "").trim();
+    if (filterTeam) {
+      chrome.storage.local.set({ docTeamFilter: filterTeam }).catch?.(() => {});
+    }
     try {
       const resp = await chrome.runtime.sendMessage({
         action: "SCAN_DOC_TASKS",
         config: {
+          filterTeam,
           docs: targetSlots.map((s, idx) => ({
             id: s.id,
             name: s.name || `文档 ${idx + 1}`,
@@ -1544,6 +1836,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       row: t.row,
       targetCell: t.targetCell,
       account: t.account,
+      team: t.team || "",
       content: t.content,
       time: t.time,
       imgUrls: Array.isArray(t.imgUrls) ? t.imgUrls.slice(0, 9) : [],
@@ -1621,6 +1914,44 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
+    const teamCounts = new Map();
+    tasks.forEach((t) => {
+      const tm = String(t.team || "").trim();
+      if (tm) teamCounts.set(tm, (teamCounts.get(tm) || 0) + 1);
+    });
+    const distinctTeams = Array.from(teamCounts.keys());
+    if (currentTaskTeamFilter !== "all" && !distinctTeams.includes(currentTaskTeamFilter)) {
+      currentTaskTeamFilter = "all";
+    }
+    if (taskTeamFilterChips) {
+      if (distinctTeams.length >= 1) {
+        taskTeamFilterChips.style.display = "flex";
+        taskTeamFilterChips.innerHTML = ["all", ...distinctTeams]
+          .map((tm) => {
+            const label = tm === "all" ? `全部分组 (${tasks.length})` : `🏷️ ${escapeHtml(tm)} (${teamCounts.get(tm)})`;
+            return `<button type="button" class="filter-chip ${currentTaskTeamFilter === tm ? "active" : ""}" data-team="${escapeHtml(tm)}">${label}</button>`;
+          })
+          .join("");
+        taskTeamFilterChips.querySelectorAll(".filter-chip").forEach((chip) => {
+          chip.addEventListener("click", () => {
+            currentTaskTeamFilter = chip.dataset.team || "all";
+            // 切换到特定分组时，将非该分组的任务取消勾选，防止误发其他团队账号
+            if (currentTaskTeamFilter !== "all") {
+              scannedTasks.forEach((item) => {
+                const itemTeam = String(item.team || "").trim();
+                taskSelectionOverrides.set(getTaskCardId(item), itemTeam === currentTaskTeamFilter);
+              });
+            }
+            renderTaskList(scannedTasks);
+            updateDryRunUI(dryRunToggle.checked);
+          });
+        });
+      } else {
+        taskTeamFilterChips.style.display = "none";
+        taskTeamFilterChips.innerHTML = "";
+      }
+    }
+
     const activeSchedKeys = new Set(
       (cachedScheduledTasks || [])
         .filter((s) => s && (s.status === "pending" || s.status === "firing") && s.docUrl && s.row != null)
@@ -1635,11 +1966,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     tasks.forEach((t, index) => {
       const docName = t.docName || `文档 ${t.docIndex || 1}`;
       if (currentTaskDocFilter !== "all" && docName !== currentTaskDocFilter) return;
+      if (currentTaskTeamFilter !== "all" && String(t.team || "").trim() !== currentTaskTeamFilter) return;
       if (taskQuery) {
         const hitAcct = String(t.account || "").toLowerCase().includes(taskQuery);
+        const hitTeam = String(t.team || "").toLowerCase().includes(taskQuery);
         const hitContent = String(t.content || "").toLowerCase().includes(taskQuery);
         const hitDoc = String(docName).toLowerCase().includes(taskQuery);
-        if (!hitAcct && !hitContent && !hitDoc) return;
+        if (!hitAcct && !hitTeam && !hitContent && !hitDoc) return;
       }
       renderedTaskCount += 1;
 
@@ -1655,6 +1988,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         : "";
 
       const cellHint = t.targetCell ? ` · ${escapeHtml(t.targetCell)}` : "";
+      const teamTag = t.team ? `<span class="sched-sub-meta" title="所属分组/团队：${escapeHtml(t.team)}">🏷️ ${escapeHtml(t.team)}</span>` : "";
       const charCountTag = `<span class="sched-sub-meta">${String(t.content || "").length}字</span>`;
       const pollTag = t.poll && Array.isArray(t.poll.options) && t.poll.options.length >= 2
         ? `<span class="sched-sub-meta is-poll" title="${escapeHtml(`投票标题：${t.poll.title || "参与投票"}\n选项：${t.poll.options.join(" / ")}`)}">📊 投票(${t.poll.options.length}项)</span>`
@@ -1718,6 +2052,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           <div class="sched-card-header task-card-header">
             <div class="sched-card-left-meta task-card-left-meta">
               <span class="sched-acct-name" title="${escapeHtml(t.account || "默认账号")}">👤 ${escapeHtml(t.account || "默认账号")}</span>
+              ${teamTag}
               <span class="sched-sub-meta is-doc-name" title="${escapeHtml(docName)}">📄 ${escapeHtml(docName)}</span>
               <span class="sched-sub-meta">行 ${escapeHtml(t.row)}${cellHint}</span>
               ${pollTag}
@@ -2668,11 +3003,20 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
-    // 统计各状态数量
+    // 统计各状态数量（将「已提交缺回执」及「真实发布写回失败」归入异常视图，避免藏在已完成里遗漏）
+    const isScheduleTaskAbnormal = (t) => {
+      if (!t) return false;
+      if (t.status === "error") return true;
+      if (t.submittedWithoutReceipt && !t.postUrl && !t.scatterPublish) return true;
+      if (t.status === "done" && !t.dryRun && !t.preparedOnly && !t.scatterPublish && t.writeBackOk === false && Boolean(t.writeBackError)) {
+        return true;
+      }
+      return false;
+    };
     const countAll = scheduledTasks.length;
     const countPending = scheduledTasks.filter((t) => t.status === "pending" || t.status === "firing").length;
     const countDone = scheduledTasks.filter((t) => t.status === "done").length;
-    const countError = scheduledTasks.filter((t) => t.status === "error").length;
+    const countError = scheduledTasks.filter((t) => isScheduleTaskAbnormal(t)).length;
 
     schedFilterChips.forEach((chip) => {
       const f = chip.dataset.filter;
@@ -2682,12 +3026,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (f === "error") chip.textContent = `异常 (${countError})`;
     });
 
-    if (countPending > 0) {
-      schedBadge.style.display = "inline-block";
-      schedBadge.textContent = countPending;
-    } else {
-      schedBadge.style.display = "none";
-    }
+    const recentAbnormalList = scheduledTasks.filter(
+      (t) => isScheduleTaskAbnormal(t) && isWithinNavErrorWindow(t.executedAt || t.updatedAt || t.fireAtTimestamp || t.createdAt)
+    );
+    const latestSchedErrTs = recentAbnormalList.reduce(
+      (mx, t) => Math.max(mx, Number(t.executedAt || t.updatedAt || t.fireAtTimestamp || t.createdAt || 0)),
+      0
+    );
+    updateNavBadge(schedBadge, countPending, recentAbnormalList.length, { asString: false, latestErrorTs: latestSchedErrTs });
 
     // 更新来源文档下拉选项 (精简文案防挤压)
     if (schedDocFilter) {
@@ -2725,7 +3071,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       .filter((t) => {
         if (currentSchedFilter === "pending" && t.status !== "pending" && t.status !== "firing") return false;
         if (currentSchedFilter === "done" && t.status !== "done") return false;
-        if (currentSchedFilter === "error" && t.status !== "error") return false;
+        if (currentSchedFilter === "error" && !isScheduleTaskAbnormal(t)) return false;
 
         if (currentSchedDoc !== "all" && String(t.docUrl || "").trim() !== currentSchedDoc) return false;
         if (schedQuery) {
@@ -3401,11 +3747,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function updateFooterStatusDot(level = "info") {
+    if (!footerStatusDot) return;
+    footerStatusDot.classList?.remove("is-success", "is-warn", "is-error");
+    if (level === "error") footerStatusDot.classList?.add("is-error");
+    else if (level === "warn") footerStatusDot.classList?.add("is-warn");
+    else if (level === "success") footerStatusDot.classList?.add("is-success");
+  }
+
   function updateErrorLogBadge() {
-    if (!btnLogFilterError) return;
     const count = persistedErrorLogs.length;
-    btnLogFilterError.textContent = `仅异常 (${count})`;
-    btnLogFilterError.classList?.toggle("has-errors", count > 0);
+    if (btnLogFilterError) {
+      btnLogFilterError.textContent = `仅异常 (${count})`;
+      btnLogFilterError.classList?.toggle("has-errors", count > 0);
+    }
+    if (headerLogErrorBadge) {
+      headerLogErrorBadge.textContent = count > 99 ? "99+" : String(count);
+      headerLogErrorBadge.style.display = count > 0 ? "inline-flex" : "none";
+    }
+    tabNavLogs?.classList?.toggle("has-errors", count > 0);
   }
 
   function buildLogItemElement(msg, type = "info", timeStr = null) {
@@ -3421,9 +3781,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     const list = currentLogFilter === "error" ? persistedErrorLogs : allRunLogs;
     if (logStatusPeek && list.length > 0) {
       const latest = list[list.length - 1];
-      if (latest) logStatusPeek.textContent = String(latest.detail || "").substring(0, 30);
+      if (latest) {
+        logStatusPeek.textContent = String(latest.detail || "").substring(0, 48);
+        updateFooterStatusDot(latest.level);
+      }
     }
-    if (isBrowserPaint && logWindow.classList?.contains("collapsed")) {
+    const isLogHidden = (panelLogs && panelLogs.style.display === "none") || logWindow.classList?.contains("collapsed");
+    if (isBrowserPaint && isLogHidden) {
       logsRenderDirty = true;
       return;
     }
@@ -3480,7 +3844,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         updateErrorLogBadge();
       }
     }
-    if (logStatusPeek) logStatusPeek.textContent = String(msg || "").substring(0, 30);
+    if (logStatusPeek) logStatusPeek.textContent = String(msg || "").substring(0, 48);
+    updateFooterStatusDot(type);
     if (currentLogFilter === "error" && type !== "error") {
       return;
     }
@@ -4830,9 +5195,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     return 0;
   }
 
-  const SMALL_ALL_RE = /(?:其他所有|其余所有|其他全部|全部|所有|其余|剩下的?)\s*小号/;
-  const SMALL_COUNT_BEFORE_RE = /(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名)?\s*小号/;
-  const SMALL_COUNT_AFTER_RE = /小号(?:[^0-9一二两三四五六七八九十\n]{0,4})?(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名|条)?/;
+  const SMALL_ALL_RE = /(?:其他所有|其余所有|其他全部|全部|所有|其余|剩下的?)\s*[中小]号/;
+  const SMALL_COUNT_BEFORE_RE = /(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名)?\s*[中小]号/;
+  const SMALL_COUNT_AFTER_RE = /[中小]号(?:[^0-9一二两三四五六七八九十\n]{0,4})?(\d+|[一二两三四五六七八九十]+)(?![0-9一二两三四五六七八九十点分时秒月日号年])\s*(?:个|家|名|条)?/;
   const DISPATCH_DUTY_MENTION_RE = /@\s*[^\s、，,：:。！!~～)）；;]*值班(?:老师)?/;
   const DISPATCH_ACTION_CUE_RE = /(?:辛苦|麻烦|劳驾|拜托|帮忙|帮我|谢谢|感谢|值班|老师|安排|散列|错峰|分批|分散|轮流|批量|原发|直发|主发|转评|评转|仅转发|仅原发|转发博文|转发微博|转发评论|转发并评论|发布投票|发投票|补发|加发|多发|同步发|带图发|配图发|图文发|视频发|定时发|直接发|切一下|换一下|切换|切|换|挑|选|抽|推一下|推一波|走一波|发一下|发下|发吧|发这条|发微博|发稿|发布|转发)/;
   const DISPATCH_STRONG_CUE_RE = /(?:辛苦|麻烦|劳驾|拜托|帮忙|帮我|谢谢|感谢|老师|安排|散列|错峰|分批|原发|直发|转评|评转|仅转发|仅原发|发布投票|发投票|发一下|发下|发吧|发这条|发微博|发稿|转发博文|转发微博|转发评论|转发并评论|切换|带图|配图|补发|加发|推一下|推一波|走一波)/;
@@ -4845,11 +5210,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       SMALL_COUNT_BEFORE_RE.test(text) ||
       SMALL_COUNT_AFTER_RE.test(text) ||
       SMALL_ALL_RE.test(text);
+    // 剔除 “2中号+3小号” 这类小号/中号内部相加，避免误判成 “大号+小号”
+    const textWithoutPoolAddition = text.replace(
+      new RegExp(`[中小]号\\s*(?:[+＋]|和|与|跟|及|加上|以及|还有)\\s*(?=(?:${numPat}\\s*(?:个|家|名)?|其他所有|全部)?\\s*[中小]号)`, "g"),
+      " "
+    );
     const hasSmallAccountsOnly =
       hasSmallAccountsIntent &&
       !/大号/.test(text) &&
-      !new RegExp(`[+＋]\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text) &&
-      !new RegExp(`(?:和|与|跟|及|加上|带着|以及|还有|另外)\\s*(?:${numPat}\\s*(?:个)?|其他所有|全部)?\\s*小号`).test(text);
+      !new RegExp(`[+＋]\\s*(?:${numPat}\\s*(?:个|家|名)?|其他所有|全部)?\\s*[中小]号`).test(textWithoutPoolAddition) &&
+      !new RegExp(`(?:和|与|跟|及|加上|带着|以及|还有|另外)\\s*(?:${numPat}\\s*(?:个|家|名)?|其他所有|全部)?\\s*[中小]号`).test(textWithoutPoolAddition);
 
     // 1. 先按最长完整账号/别名匹配（支持 "@BOOM 视频" 这类中间带空格的账号写法），并按文本出现顺序排列
     const { map, keysSorted } = buildKnownAccountLookup(aliases);
@@ -4896,15 +5266,23 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
-    // 4. 支持 "+其他所有小号" / "+全部小号" / "N个小号" / "小号切N个" 随机抽号（对齐 instant.html:6890-6908）
+    // 4. 支持 "+其他所有小号" / "+全部小号" / "N个小号" / "N个中号" / "2中号+3小号" / "小号切N个" 随机抽号（中号默认等同小号）
     const pool = getActiveOfficialAccounts().filter((n) => n !== "新浪热点" && n !== "新浪军事" && !found.includes(n));
     if (new RegExp(`(?:[+＋]\\s*)?${SMALL_ALL_RE.source}`).test(text)) {
       for (const n of pool) {
         if (!found.includes(n)) found.push(n);
       }
     } else {
-      const smallMatch = text.match(SMALL_COUNT_BEFORE_RE) || text.match(SMALL_COUNT_AFTER_RE);
-      const smallCount = smallMatch ? parseSmallAccountCountToken(smallMatch[1]) : 0;
+      let smallCount = 0;
+      const beforeGlobalRe = new RegExp(SMALL_COUNT_BEFORE_RE.source, "g");
+      const afterGlobalRe = new RegExp(SMALL_COUNT_AFTER_RE.source, "g");
+      const consumedText = text.replace(beforeGlobalRe, (_full, token) => {
+        smallCount += parseSmallAccountCountToken(token);
+        return " ";
+      });
+      for (const m of consumedText.matchAll(afterGlobalRe)) {
+        smallCount += parseSmallAccountCountToken(m[1]);
+      }
       if (smallCount > 0 && pool.length > 0) {
         const shuffled = [...pool];
         for (let i = shuffled.length - 1; i > 0; i--) {
@@ -4938,7 +5316,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!text) return false;
     if (/#.+?#/.test(text) || /https?:\/\/\S+/i.test(text)) return false;
 
-    const hasAccountHint = /(?:@|大号|小号|^(?:位置|账号|发稿账号|发博账号|微博账号|发布账号|账户)[：:])/i.test(text);
+    const hasAccountHint = /(?:@|大号|中号|小号|^(?:位置|账号|发稿账号|发博账号|微博账号|发布账号|账户)[：:])/i.test(text);
     const { keysSorted } = buildKnownAccountLookup(aliases);
     let residue = text;
     let matchedKnownAccount = false;
@@ -4954,7 +5332,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       .replace(new RegExp(`[+＋]?\\s*${SMALL_COUNT_BEFORE_RE.source}`, "g"), " ")
       .replace(new RegExp(SMALL_COUNT_AFTER_RE.source, "g"), " ")
       .replace(new RegExp(`[+＋]?\\s*${SMALL_ALL_RE.source}`, "g"), " ")
-      .replace(/[+＋]?\s*小号/g, " ")
+      .replace(/[+＋]?\s*[中小]号/g, " ")
       .replace(/[+＋]?\s*大号/g, " ")
       .replace(/\d{1,2}\s*[点时:：]\s*\d{0,2}\s*分?|今天|明天|今晚|今早|上午|中午|下午|晚上|晚点|马上|尽快|抓紧|立即|现在|稍后|待会|一会/g, " ")
       .replace(/\b\d+\b/g, " ")
@@ -4970,12 +5348,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     // 2. 含 @值班 / @值班老师 的群内派单呼叫行（天然对口语表达免疫）
     if (DISPATCH_DUTY_MENTION_RE.test(text) && text.length <= 80) return true;
 
-    // 3. 显式号池指令（如 “切换3小号发”、“挑3个小号推一波”、“大号+换2小号发”）
+    // 3. 显式号池指令（如 “切换3小号发”、“挑3个小号推一波”、“大号+换2中号发”）
     const hasExplicitSmallPool =
       SMALL_COUNT_BEFORE_RE.test(text) ||
       SMALL_COUNT_AFTER_RE.test(text) ||
       SMALL_ALL_RE.test(text) ||
-      /[+＋]\s*小号/.test(text);
+      /[+＋]\s*[中小]号/.test(text);
     const hasBigWithDispatch = /大号/.test(text) && (DISPATCH_ACTION_CUE_RE.test(text) || /[+＋@]/.test(text));
     if (
       (hasExplicitSmallPool || hasBigWithDispatch) &&
@@ -6123,6 +6501,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderParserSharedImages();
       renderParsedTasksPreview();
       saveParsedTasksDraft();
+      if (parsedTaskGroups.length > 0 && taskParserInput) {
+        taskParserInput.style.display = "none";
+        if (btnToggleParserInput) btnToggleParserInput.textContent = "🔽 展开原文";
+      }
       const imgSuffix = sharedImgUrls.length > 0 ? `（已自动附带 ${sharedImgUrls.length} 张通用配图）` : "";
       appendLog(`✨ 任务智能解析完成，共拆分出 ${parsedTaskGroups.length} 条独立发博任务${imgSuffix}`, "success");
     } catch (err) {
@@ -6130,7 +6512,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderParsedTasksPreview();
       saveParsedTasksDraft();
       appendLog(`任务解析失败: ${err.message}`, "warn");
-      alert(err.message);
+      showToast(err.message, "warn");
     } finally {
       if (btnParseTasks) btnParseTasks.disabled = false;
     }
@@ -6233,7 +6615,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   btnClearParser?.addEventListener("click", () => {
     parserImageGen += 1;
-    if (taskParserInput) taskParserInput.value = "";
+    if (taskParserInput) {
+      taskParserInput.value = "";
+      taskParserInput.style.display = "block";
+    }
+    if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
     parsedTaskGroups = [];
     parserSharedImages = [];
     clearParsedTasksDraftStorage();
@@ -6315,7 +6701,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           parserSharedImages = [];
           renderParserSharedImages();
           parsedTaskGroups = [];
-          if (taskParserInput) taskParserInput.value = "";
+          if (taskParserInput) {
+            taskParserInput.value = "";
+            taskParserInput.style.display = "block";
+          }
+          if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
           renderParsedTasksPreview();
         }
         appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
@@ -6446,10 +6836,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       cachedTopicPinTasks = list;
 
       const activeCount = list.filter((t) => ["pending", "running", "waiting_review"].includes(t.status)).length;
-      if (topicPinBadge) {
-        topicPinBadge.textContent = String(activeCount);
-        topicPinBadge.style.display = activeCount > 0 ? "inline-block" : "none";
-      }
+      updateNavBadge(topicPinBadge, activeCount, 0);
 
       if (tasksOnly) {
         const autoPub = document.getElementById("topicAutoPublishToggle");
@@ -7181,12 +7568,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     // 浏览器模式下仅在空闲时轻量读取 topicPinTasks 更新导航角标，不再无条件唤醒 SW 或传输含 Base64 头像的完整配置
     setTimeout(() => {
       if (topicPinLoaded || !topicPinBadge) return;
-      chrome.storage.local.get(["topicPinTasks"]).then((res) => {
-        if (topicPinLoaded) return;
-        const tasks = Array.isArray(res?.topicPinTasks) ? res.topicPinTasks : [];
-        const activeCount = tasks.filter((t) => t && ["pending", "running", "waiting_review"].includes(t.status)).length;
-        topicPinBadge.textContent = String(activeCount);
-        topicPinBadge.style.display = activeCount > 0 ? "inline-block" : "none";
+      chrome.storage.local.get(["topicPinTasks", "hotsearchHistory"]).then((res) => {
+        if (!topicPinLoaded) {
+          const tasks = Array.isArray(res?.topicPinTasks) ? res.topicPinTasks : [];
+          const activeCount = tasks.filter((t) => t && ["pending", "running", "waiting_review"].includes(t.status)).length;
+          updateNavBadge(topicPinBadge, activeCount, 0);
+        }
+        if (hotsearchBadge) {
+          const hsHist = Array.isArray(res?.hotsearchHistory) ? res.hotsearchHistory : [];
+          const recentHsErrs = hsHist.filter((h) => h && h.status === "error" && isWithinNavErrorWindow(h.updatedAt || h.createdAt));
+          const latestHsErrTs = recentHsErrs.reduce((mx, h) => Math.max(mx, Number(h.updatedAt || h.createdAt || 0)), 0);
+          updateNavBadge(hotsearchBadge, 0, recentHsErrs.length, { latestErrorTs: latestHsErrTs });
+        }
       }).catch(() => {});
     }, 220);
   } else {
@@ -7323,6 +7716,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       skipped: merged.filter((m) => m.status === "skipped").length,
       error: merged.filter((m) => m.status === "error").length,
     };
+    const recentHsErrs = merged.filter((m) => m && m.status === "error" && isWithinNavErrorWindow(m.updatedAt || m.createdAt));
+    const latestHsErrTs = recentHsErrs.reduce((mx, m) => Math.max(mx, Number(m.updatedAt || m.createdAt || 0)), 0);
+    updateNavBadge(hotsearchBadge, 0, recentHsErrs.length, { latestErrorTs: latestHsErrTs });
     document.querySelectorAll("#hsFilterChips .filter-chip").forEach((chip) => {
       const f = chip.getAttribute("data-hs-filter") || "all";
       const labelMap = { all: "全部", success: "成功", skipped: "跳过", error: "失败" };
@@ -8134,8 +8530,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       .filter((it) => it.kind === "file" && /^image\//i.test(it.type))
       .map((it) => it.getAsFile())
       .filter(Boolean);
-    if (!imgFiles.length) return;
     if (activeTabName === "parser") {
+      if (!imgFiles.length) return;
       const plainText = String(e.clipboardData?.getData?.("text/plain") || "").trim();
       const inDropzone = Boolean(
         parserImagesDropzone &&
@@ -8149,9 +8545,59 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       return;
     }
-    e.preventDefault?.();
-    stageHotsearchFiles(imgFiles);
+
+    // 热搜写入页：排除配置抽屉和审核编辑框，其他区域（含无焦点）均直接接管图片或纯文本粘贴
+    const targetEl = e.target;
+    const hsConfigDrawer = document.getElementById("hsConfigDrawer");
+    if (hsConfigDrawer && typeof hsConfigDrawer.contains === "function" && targetEl && hsConfigDrawer.contains(targetEl)) {
+      return;
+    }
+    if (targetEl && typeof targetEl.closest === "function" && targetEl.closest(".hs-review-editor")) {
+      return;
+    }
+    const hsTextInput = document.getElementById("hsTextInput");
+    const targetTag = String(targetEl?.tagName || "").toUpperCase();
+    const isOtherFormField =
+      (targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT") && targetEl !== hsTextInput;
+    if (isOtherFormField) return;
+
+    if (imgFiles.length > 0) {
+      e.preventDefault?.();
+      stageHotsearchFiles(imgFiles);
+      hsTextInput?.focus?.();
+      return;
+    }
+
+    // 无焦点（不在 hsTextInput 内）粘贴纯文本时自动填入热搜输入框并聚焦
+    if (targetEl !== hsTextInput && hsTextInput) {
+      const plainText = String(e.clipboardData?.getData?.("text/plain") || "").trim();
+      if (plainText) {
+        e.preventDefault?.();
+        hsTextInput.value = hsTextInput.value ? `${hsTextInput.value}\n${plainText}` : plainText;
+        hsTextInput.focus?.();
+        updateHotsearchSubmitBtn();
+      }
+    }
   });
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (e) => {
+      if (activeTabName !== "hotsearch") return;
+      if (!(e?.ctrlKey || e?.metaKey) || e?.key !== "Enter") return;
+      const targetEl = e.target;
+      const hsConfigDrawer = document.getElementById("hsConfigDrawer");
+      if (hsConfigDrawer && typeof hsConfigDrawer.contains === "function" && targetEl && hsConfigDrawer.contains(targetEl)) {
+        return;
+      }
+      if (targetEl && typeof targetEl.closest === "function" && targetEl.closest(".hs-review-editor")) {
+        return;
+      }
+      const hsTextInput = document.getElementById("hsTextInput");
+      if (targetEl === hsTextInput) return; // 已由 hsTextInput 自身 keydown 处理
+      e.preventDefault?.();
+      document.getElementById("btnHsProcessText")?.click();
+    });
+  }
 
   document.getElementById("btnHsClearStaged")?.addEventListener("click", () => {
     for (const item of hsStagedImages) {

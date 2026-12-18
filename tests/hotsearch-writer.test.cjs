@@ -267,6 +267,27 @@ test("parseHotsearchOcrLines 正确解析热搜详情页、实时上升页与主
   assert.equal(mainAndVerticalParsed.board_type, "主榜");
   assert.equal(mainAndVerticalParsed.has_hotsearch, true);
 
+  // 同行事件标签含小数点（如 "社会TOP 1 > 事件|甘肃会宁5.8级地震"）不得把整行误判为带句号的正文
+  const decimalBadgeParsed = hw.parseHotsearchOcrLines([
+    { text: "#甘肃红十字会已报警#", frame: { top: 20, left: 40 } },
+    { text: "#甘肃红十字会已报警# 甲热搜", frame: { top: 60, left: 40 } },
+    { text: "阅读量892.6万 讨论量1029", frame: { top: 90, left: 40 } },
+    { text: "主持人：新浪热点 | 24家媒体发布", frame: { top: 115, left: 40 } },
+    { text: "社会TOP 1 > 事件|甘肃会宁5.8级地震", frame: { top: 145, left: 40 } },
+  ]);
+  assert.equal(decimalBadgeParsed.topic, "#甘肃红十字会已报警#");
+  assert.equal(decimalBadgeParsed.host, "新浪热点");
+  assert.equal(decimalBadgeParsed.board_type, "社会");
+  assert.equal(decimalBadgeParsed.has_hotsearch, true);
+
+  // 独立胶囊带 > 且数字 1 误识为 I 时仍能识别「社会」
+  const topMisreadParsed = hw.parseHotsearchOcrLines([
+    { text: "#测试社会榜#", frame: { top: 20, left: 40 } },
+    { text: "主持人：新浪热点", frame: { top: 60, left: 40 } },
+    { text: "社会TOP I >", frame: { top: 100, left: 40 } },
+  ]);
+  assert.equal(topMisreadParsed.board_type, "社会");
+
   const risingParsed = hw.parseHotsearchOcrLines([
     { text: "#实时上升测试话题#", frame: { top: 20, left: 40 } },
     { text: "实时上升", frame: { top: 60, left: 40 } },
@@ -982,4 +1003,43 @@ test("directWriteHotsearchRowToDoc 新增行始终追加到表尾（不被中间
     if (prevDocument === undefined) delete global.document;
     else global.document = prevDocument;
   }
+});
+
+test("isFastCropResultComplete 仅在核心字段全部齐备时放行上半区极速结果，缺任意项必回退全图", () => {
+  assert.equal(hw.isFastCropResultComplete({ topic: "#测试#", host: "新浪热点", board_type: "社会" }), true);
+  assert.equal(hw.isFastCropResultComplete({ topic: "#测试#", host: "新浪热点", has_rising: true }), true);
+  assert.equal(hw.isFastCropResultComplete({ notice: true, notice_topic: "#通知#", notice_host: "新浪热点" }), true);
+  // 缺任意关键字段必须返回 false 触发全图回退
+  assert.equal(hw.isFastCropResultComplete({ topic: "#测试#", host: "新浪热点", board_type: null, has_rising: false }), false);
+  assert.equal(hw.isFastCropResultComplete({ topic: "#测试#", host: null, board_type: "社会" }), false);
+  assert.equal(hw.isFastCropResultComplete({ topic: null, host: "新浪热点", board_type: "社会" }), false);
+});
+
+test("parseHotsearchOcrLines 用正文闭合话题自动补全头部缺字与纠正搜索框单字误识", () => {
+  // 1. 头部大标题省略号被误识成 # 导致缺尾字（#吴宜泽保底奖金增至13200英#），由正文置顶折行补全为 英镑#
+  const truncatedClosed = hw.parseHotsearchOcrLines([
+    { text: "#吴宜泽保底奖金增至13200英# 热搜", frame: { left: 215, top: 256, width: 652, height: 32 } },
+    { text: "阅读量15.9万讨论量149", frame: { left: 218, top: 335, width: 348, height: 24 } },
+    { text: "主持人：新浪热点|1家媒体发布", frame: { left: 216, top: 379, width: 396, height: 26 } },
+    { text: "体育TOP46> 赛事|2026斯诺克苏格兰公开赛", frame: { left: 46, top: 444, width: 540, height: 27 } },
+    { text: "综合 智搜 实时 视频 图片 关注 热门+", frame: { left: 35, top: 516, width: 849, height: 37 } },
+    { text: "#吴宜泽锁定年终世界第一##吴宜泽保底奖金增至13200", frame: { left: 28, top: 743, width: 841, height: 29 } },
+    { text: "英镑#【世界第一之争暂时落幕！】", frame: { left: 27, top: 788, width: 836, height: 29 } },
+  ]);
+  assert.equal(truncatedClosed.topic, "#吴宜泽保底奖金增至13200英镑#");
+  assert.equal(truncatedClosed.board_type, "体育");
+  assert.equal(truncatedClosed.host, "新浪热点");
+
+  // 2. 顶部搜索框小字将 "镑" 误识为 "榜"（#吴宜泽保底奖金增至13200英榜#），由正文大字蓝字自动纠偏
+  const singleCharMisread = hw.parseHotsearchOcrLines([
+    { text: "#吴宜泽保底奖金增至13200英榜#", frame: { left: 129, top: 149, width: 478, height: 26 } },
+    { text: "#吴宜泽保底奖金增至13200英 热搜", frame: { left: 215, top: 256, width: 652, height: 32 } },
+    { text: "阅读量15.9万讨论量149", frame: { left: 218, top: 335, width: 348, height: 24 } },
+    { text: "主持人：新浪热点|1家媒体发布", frame: { left: 216, top: 379, width: 396, height: 26 } },
+    { text: "体育TOP46> 赛事|2026斯诺克苏格兰公开赛", frame: { left: 46, top: 444, width: 540, height: 27 } },
+    { text: "综合 智搜 实时 视频 图片 关注 热门+", frame: { left: 35, top: 516, width: 849, height: 37 } },
+    { text: "#吴宜泽锁定年终世界第一##吴宜泽保底奖金增至13200", frame: { left: 28, top: 743, width: 841, height: 29 } },
+    { text: "英镑#【世界第一之争暂时落幕！】", frame: { left: 27, top: 788, width: 836, height: 29 } },
+  ]);
+  assert.equal(singleCharMisread.topic, "#吴宜泽保底奖金增至13200英镑#");
 });

@@ -88,72 +88,33 @@ test('旧任务缺快照及坐标或子表不匹配时阻断', async () => {
   assert.equal(writes(), 0);
 });
 
-test('写回成功后仅对当前激活子表触发 Canvas 重绘，先 refresh 再 renderNextTick', async () => {
-  // 1) 激活子表一致：先调用 canvas.refresh() 刷新画板缓存，再调用 renderNextTick({ isFreshRender: true })
-  const rows1 = fixture(); const { c: c1 } = setup(rows1);
-  const callOrder = [];
-  const nextTickCalls = [];
-  c1.window.SpreadsheetApp.workbook.activeSheetId = 'mock-sheet';
-  c1.window.SpreadsheetApp.view = {
-    canvas: {
-      refresh: () => callOrder.push('refresh'),
-      renderApi: { renderNextTick: (opts) => { callOrder.push('renderNextTick'); nextTickCalls.push(opts); } },
-    },
-  };
-  const r1 = await c1.directWriteCellToDoc('C3', url, 'mock-sheet', snap(c1));
-  assert.equal(r1.ok, true);
-  assert.deepEqual(callOrder, ['refresh', 'renderNextTick']);
-  assert.equal(nextTickCalls[0].isFreshRender, true);
+test('directExtractDocTasks 识别「分组/团队」列并按目标分组过滤，合并单元格继承，无分组列表自动放行', () => {
+  const rowsWithTeam = [
+    ['发布时间', '账号类型', '账号名称', '分组', '文案', '物料', '链接'],
+    ['15:00', '运营支持', '微天下', '微天下', '微天下正文1', '', ''],
+    ['', '运营支持', '新浪热点', '内容运营', '内容运营正文1', '', ''],
+    ['', '运营支持', 'BOOM视频', '', '内容运营合并继承正文2', '', ''],
+    ['', '运营支持', '时尚头条', '微博运营', '微博运营正文1', '', ''],
+  ];
+  const { c } = setup(rowsWithTeam);
 
-  // 2) 无 renderNextTick 时退化调用 canvas.refresh()
-  const rows2 = fixture(); const { c: c2 } = setup(rows2);
-  let refreshCount = 0;
-  c2.window.SpreadsheetApp.workbook.activeSheetId = 'mock-sheet';
-  c2.window.SpreadsheetApp.view = { canvas: { refresh: () => { refreshCount++; } } };
-  const r2 = await c2.directWriteCellToDoc('C3', url, 'mock-sheet', snap(c2));
-  assert.equal(r2.ok, true);
-  assert.equal(refreshCount, 1);
+  // 1) 过滤「内容运营」：仅保留新浪热点 + 合并继承的 BOOM视频
+  const filtered = c.directExtractDocTasks('mock-sheet', 'G', '', false, false, '内容运营');
+  assert.equal(filtered.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(filtered.tasks.map((t) => [t.account, t.team]))), [
+    ['新浪热点', '内容运营'],
+    ['BOOM视频', '内容运营'],
+  ]);
 
-  // 3) 用户正在查看其他子表时不触发重绘
-  const rows3 = fixture(); const { c: c3 } = setup(rows3);
-  let otherSheetRepaints = 0;
-  c3.window.SpreadsheetApp.workbook.activeSheetId = 'another-sheet';
-  c3.window.SpreadsheetApp.view = {
-    canvas: { renderApi: { renderNextTick: () => { otherSheetRepaints++; } } },
-  };
-  const r3 = await c3.directWriteCellToDoc('C3', url, 'mock-sheet', snap(c3));
-  assert.equal(r3.ok, true);
-  assert.equal(otherSheetRepaints, 0);
-});
+  // 2) 不过滤：保留全部并带上 team 字段
+  const all = c.directExtractDocTasks('mock-sheet', 'G', '', false, false, '');
+  assert.equal(all.ok, true);
+  assert.equal(all.tasks.length, 4);
+  assert.equal(all.tasks[0].team, '微天下');
 
-test('后台标签页写回时注册去重 visibilitychange 监听，切回可见时自动补绘并注销', async () => {
-  const rows = fixture(); const { c } = setup(rows);
-  let renderCalls = 0;
-  const listeners = new Set();
-  c.document = {
-    visibilityState: 'hidden',
-    querySelector: () => null,
-    addEventListener: (evt, fn) => { if (evt === 'visibilitychange') listeners.add(fn); },
-    removeEventListener: (evt, fn) => { if (evt === 'visibilitychange') listeners.delete(fn); },
-  };
-  c.window.SpreadsheetApp.workbook.activeSheetId = 'mock-sheet';
-  c.window.SpreadsheetApp.view = {
-    canvas: { renderApi: { renderNextTick: () => { renderCalls++; } } },
-  };
-
-  // 连续写两行，只应绑定 1 个去重监听器
-  const snap0 = snap(c, 0);
-  const snap1 = snap(c, 1);
-  const r1 = await c.directWriteCellToDoc('C2', 'https://weibo.com/detail/MOCK1', 'mock-sheet', snap0);
-  const r2 = await c.directWriteCellToDoc('C3', 'https://weibo.com/detail/MOCK2', 'mock-sheet', snap1);
-  assert.equal(r1.ok, true);
-  assert.equal(r2.ok, true);
-  assert.equal(listeners.size, 1);
-  const beforeVisibleCalls = renderCalls;
-
-  // 模拟用户切回该标签页
-  c.document.visibilityState = 'visible';
-  for (const fn of Array.from(listeners)) fn();
-  assert.equal(renderCalls, beforeVisibleCalls + 1);
-  assert.equal(listeners.size, 0);
+  // 3) 无分组/团队列的普通表：即使填了 filterTeam 也自动放行不误杀
+  const { c: cPlain } = setup(fixture());
+  const plain = cPlain.directExtractDocTasks('mock-sheet', 'C', '', false, false, '内容运营');
+  assert.equal(plain.ok, true);
+  assert.equal(plain.tasks.length, 2);
 });

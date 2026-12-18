@@ -1335,8 +1335,8 @@ test('点击智能解析预览左侧的一键粘贴解析按钮可将剪贴板�
   input.style.display = 'none';
   await app.elements.get('btnPasteParser').click();
   assert.equal(input.value, clipText);
-  assert.equal(input.style.display, 'block');
-  assert.equal(app.elements.get('btnToggleParserInput').textContent, '🔼 收起原文');
+  assert.equal(input.style.display, 'none');
+  assert.equal(app.elements.get('btnToggleParserInput').textContent, '🔽 展开原文');
   assert.equal(app.elements.get('parserCountBadge').textContent, '已解析 4 条任务');
 });
 
@@ -2316,6 +2316,70 @@ test('扫表加入定时切到定时页时，不被旧 preloadedScheduleData 覆
   const cards = app.elements.get('schedListContainer').children;
   assert.equal(cards.length, 1);
   assert.match(cards[0].innerHTML, /测试立即出现在待触发列表中/);
+});
+
+test('定时管理异常筛选包含已提交缺回执和写回失败任务，不遗漏人工核对项', async () => {
+  const app = await loadPopup({
+    scheduledTasks: [
+      {
+        id: 'sched_missing_receipt',
+        status: 'done',
+        account: '硬核大脑',
+        content: '已提交但缺回执的正文',
+        submittedWithoutReceipt: true,
+        postUrl: '',
+        writeBackOk: false,
+        writeBackError: '已提交但缺少回执，请人工核对，禁止自动重发',
+        fireAtTimestamp: Date.now() - 60000,
+      },
+      {
+        id: 'sched_wb_fail',
+        status: 'done',
+        account: '新浪热点',
+        content: '已发但写回失败的正文',
+        postUrl: 'https://weibo.com/2318910945/TestWbFail',
+        writeBackOk: false,
+        writeBackError: '回写超时',
+        fireAtTimestamp: Date.now() - 50000,
+      },
+      {
+        id: 'sched_ok',
+        status: 'done',
+        account: '瑞峰财经',
+        content: '完全成功的正文',
+        postUrl: 'https://weibo.com/123456/TestOk',
+        writeBackOk: true,
+        fireAtTimestamp: Date.now() - 40000,
+      },
+    ],
+  });
+
+  const errorChip = app.schedFilterChips.find((c) => c.dataset.filter === 'error');
+  assert.ok(errorChip);
+  assert.equal(errorChip.textContent, '异常 (2)');
+  await errorChip.click();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const cards = app.elements.get('schedListContainer').children;
+  assert.equal(cards.length, 2);
+  const allHtml = cards.map((c) => c.innerHTML).join('\n');
+  assert.match(allHtml, /硬核大脑/);
+  assert.match(allHtml, /新浪热点/);
+  assert.doesNotMatch(allHtml, /完全成功的正文/);
+});
+
+test('任务解析将「中号」默认视为「小号」，支持「大号+3中号」与「2中号+3小号散列发布」累加', async () => {
+  const app = await loadPopup();
+
+  const tasks1 = await app.api.parseBatchTaskText('辛苦大号+3中号\u2005@新浪热点值班\n#测试大号加中号# 这是一条测试正文内容');
+  assert.equal(tasks1.length, 4);
+  assert.equal(tasks1[0].account, '新浪热点');
+  assert.equal(tasks1.every((t) => t.content === '#测试大号加中号# 这是一条测试正文内容'), true);
+
+  const tasks2 = await app.api.parseBatchTaskText('@新浪热点值班\u2005辛苦2中号+3小号散列发布\n#测试中号加小号# 这是散列发布正文内容');
+  assert.equal(tasks2.length, 5);
+  assert.equal(tasks2.some((t) => t.account === '新浪热点'), false);
+  assert.equal(tasks2.every((t) => t.scatterPublish === true), true);
 });
 
 

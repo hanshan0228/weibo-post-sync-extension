@@ -1066,6 +1066,48 @@ function extractHotsearchTopicsFromLines(lineTexts) {
         return [fuller, ...headRes.filter((t) => t !== fuller)];
       }
     }
+
+    // 即使头部看似完整闭合，也用下方正文闭合话题做交叉校验：
+    // 1) 头部省略号被 OCR 吞掉或误识为 # 导致尾部缺字（如 "#...13200英#" vs 正文 "#...13200英镑#"）
+    // 2) 顶部搜索框小字单字误识（如 "#...13200英榜#" vs 正文清晰大字 "#...13200英镑#"）
+    if (!firstInfo.truncated && firstStem.length >= 6 && headerLimit < lineTexts.length) {
+      const bodyTopics = collectAllClosedTopics(headerLimit, lineTexts.length);
+      if (bodyTopics.length > 0) {
+        const longerMatch = bodyTopics.find((cand) => {
+          const cStem = cleanHotsearchStem(cand);
+          return (
+            cStem &&
+            !isTruncatedHotsearchStem(cStem).truncated &&
+            cStem.startsWith(firstStem) &&
+            cStem.length > firstStem.length &&
+            cStem.length <= firstStem.length + 12
+          );
+        });
+        if (longerMatch) {
+          return [longerMatch, ...headRes.filter((t) => t !== longerMatch)];
+        }
+        if (firstStem.length >= 8) {
+          const firstChars = [...firstStem];
+          const oneCharFix = bodyTopics.find((cand) => {
+            const cStem = cleanHotsearchStem(cand);
+            if (!cStem || isTruncatedHotsearchStem(cStem).truncated) return false;
+            const cChars = [...cStem];
+            if (cChars.length !== firstChars.length) return false;
+            let diffs = 0;
+            for (let k = 0; k < firstChars.length; k++) {
+              if (firstChars[k] !== cChars[k]) {
+                diffs += 1;
+                if (diffs > 1) return false;
+              }
+            }
+            return diffs === 1;
+          });
+          if (oneCharFix) {
+            return [oneCharFix, ...headRes.filter((t) => t !== oneCharFix)];
+          }
+        }
+      }
+    }
     return headRes;
   }
 
@@ -1220,10 +1262,12 @@ function parseHotsearchOcrLines(lines) {
   }
 
   // 剥离 #话题# 文本后再匹配榜单/实时上升/热搜标签，防止话题词或长段博文正文误触发
+  // 注意：排除数字小数点（如 "社会TOP 1 > 事件|甘肃会宁5.8级地震" 中的 5.8），避免把带小数点的胶囊行误当成正文句号过滤掉
+  const hasSentencePunct = (s) => /[，。！？,!?]/.test(s) || /(?:^|[^\d])\.(?:$|[^\d])/.test(s);
   const nonTopicLines = lineTexts
     .map((t) => t.replace(/[#＃][^#＃\r\n]{1,80}[#＃]?/g, " ").replace(/\s+/g, " ").trim())
     .filter(Boolean);
-  const badgeCandidateLines = nonTopicLines.filter((t) => t.length <= 32 && !/[，。！？,.!?]/.test(t));
+  const badgeCandidateLines = nonTopicLines.filter((t) => t.length <= 48 && !hasSentencePunct(t));
   const badgeText = badgeCandidateLines.join("\n");
   const badgeCompact = badgeCandidateLines.join("");
 
@@ -1233,7 +1277,7 @@ function parseHotsearchOcrLines(lines) {
   );
   let boardType = "";
   // 主榜（如“热搜榜第20位”）优先级高于“科技榜第6位”等垂直分榜
-  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*\d+)|热搜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*\d+)|主榜)/i.test(badgeText)) {
+  if (/(?:热搜榜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*(?:\d+|[Il|]))|热搜\s*(?:最高位置|第\s*\d+\s*位|T[O0DQ]P\s*(?:\d+|[Il|]))|主榜)/i.test(badgeText)) {
     boardType = "主榜";
   }
   const verticalBoardGroup = HOTSEARCH_BOARD_TYPE_KEYWORDS
@@ -1241,7 +1285,7 @@ function parseHotsearchOcrLines(lines) {
     .map(([kw]) => kw)
     .join("|");
   const boardPatterns = [
-    new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|[·•]?\\s*第\\s*\\d+\\s*位|[·•\\s]?T[O0DQ]P\\s*\\d+)`, "i"),
+    new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|[·•]?\\s*第\\s*\\d+\\s*位|[·•\\s]?T[O0DQ]P\\s*(?:\\d+|[Il|])(?:\\s*[>›》])?)`, "i"),
     new RegExp(`话题分类\\s*[:：]?\\s*(${verticalBoardGroup})`, "i"),
   ];
   if (!boardType) {
@@ -1257,11 +1301,11 @@ function parseHotsearchOcrLines(lines) {
   if (!boardType && !hasRising) {
     for (let i = 0; i < Math.min(ordered.length, 14); i++) {
       const rawLine = ordered[i].text.replace(/[#＃][^#＃\r\n]{1,80}[#＃]?/g, " ").trim();
-      if (!rawLine || rawLine.length > 24 || /[，。！？,.!?]/.test(rawLine)) continue;
+      if (!rawLine || rawLine.length > 28 || hasSentencePunct(rawLine)) continue;
       const sameRowCount = ordered.filter((o) => Math.abs(o.top - ordered[i].top) <= 14 && navWordsRe.test(o.text)).length;
       if (sameRowCount >= 2) continue;
       for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
-        if (rawLine === kw || rawLine === `${kw}榜` || new RegExp(`^${kw}(?:榜|T[O0DQ]P\\s*\\d+|第\\s*\\d+\\s*位)?$`, "i").test(rawLine)) {
+        if (rawLine === kw || rawLine === `${kw}榜` || new RegExp(`^${kw}(?:榜|T[O0DQ]P\\s*(?:\\d+|[Il|])|第\\s*\\d+\\s*位)?\\s*[>›》]?$`, "i").test(rawLine)) {
           boardType = std;
           break;
         }
@@ -1289,6 +1333,57 @@ function parseHotsearchOcrLines(lines) {
   };
 }
 
+async function cropTopRegionForFastOcr(imageDataUrl, cropRatio = 0.52) {
+  if (
+    typeof imageDataUrl !== "string" ||
+    !imageDataUrl.startsWith("data:image/") ||
+    typeof fetch !== "function" ||
+    typeof createImageBitmap !== "function" ||
+    typeof OffscreenCanvas !== "function"
+  ) {
+    return null;
+  }
+  let bitmap = null;
+  try {
+    const resp = await fetch(imageDataUrl);
+    const blob = await resp.blob();
+    bitmap = await createImageBitmap(blob);
+    const w = bitmap.width || 0;
+    const h = bitmap.height || 0;
+    // 仅对典型竖屏长截图（如手机话题页 1080x2340）做上半区极速裁剪，横屏/短图直接走全图
+    if (w < 300 || h < 1200 || h / w < 1.45) return null;
+    const cropH = Math.max(500, Math.min(h, Math.round(h * cropRatio)));
+    if (cropH >= h - 80) return null;
+    const canvas = new OffscreenCanvas(w, cropH);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, w, cropH, 0, 0, w, cropH);
+    const outBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+    const buf = new Uint8Array(await outBlob.arrayBuffer());
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < buf.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, buf.subarray(i, Math.min(i + chunk, buf.length)));
+    }
+    return `data:image/jpeg;base64,${btoa(bin)}`;
+  } catch (_) {
+    return null;
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") {
+      try { bitmap.close(); } catch (_) {}
+    }
+  }
+}
+
+function isFastCropResultComplete(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.notice) {
+    return Boolean(raw.notice_topic && raw.notice_host);
+  }
+  // 必须话题词、主持人、明确榜单/实时上升全部齐备才采纳上半区结果，缺任意一项自动回退全图
+  return Boolean(raw.topic && raw.host && (raw.board_type || raw.has_rising));
+}
+
 async function recognizeHotsearchImage(imageDataUrl, config) {
   const cfg = normalizeHotsearchConfig(config);
   const timeoutMs = cfg.timeoutMs || 25000;
@@ -1298,6 +1393,26 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
   if (ocrMode === "local_first" || ocrMode === "local_only") {
     let ocrLines = null;
     try {
+      // 极速通道：竖屏长截图先裁上半区 52% 识别；仅当核心字段全部完整时采纳，否则无缝回退全图
+      const topCropUrl = await cropTopRegionForFastOcr(imageDataUrl, 0.52);
+      if (topCropUrl) {
+        try {
+          const fastLines = await runLocalOcrInOffscreen(topCropUrl, Math.max(timeoutMs, 60000));
+          const fastRaw = parseHotsearchOcrLines(fastLines);
+          if (isFastCropResultComplete(fastRaw)) {
+            buildHotsearchRow(fastRaw, { business: cfg.businessDefault });
+            return {
+              raw: fastRaw,
+              providerName: "本地离线 OCR(极速)",
+              model: "PP-OCRv4(本地免费)",
+              usedFallback: false,
+            };
+          }
+        } catch (_) {
+          // 上半区未完整命中时静默回退全图 OCR，不影响识别正确性
+        }
+      }
+
       ocrLines = await runLocalOcrInOffscreen(imageDataUrl, Math.max(timeoutMs, 60000));
       const raw = parseHotsearchOcrLines(ocrLines);
       // 预校验必须能产出合法话题与榜单类型（实时/热搜），否则视作本地未识别完整
@@ -1987,58 +2102,6 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
         // 等待腾讯文档云端保存完成，防止最后一列 (I列 热搜) 尚未同步到服务端就被关闭后台标签页
         const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
         if (rolledBack.length === 0) {
-          try {
-            const triggerCanvasRepaint = (targetApp) => {
-              try {
-                const canvas = targetApp?.view?.canvas;
-                if (canvas && typeof canvas.refresh === "function") {
-                  canvas.refresh();
-                }
-                if (canvas?.renderApi && typeof canvas.renderApi.renderNextTick === "function") {
-                  canvas.renderApi.renderNextTick({ isFreshRender: true });
-                } else if (canvas?.renderApi && typeof canvas.renderApi.renderTable === "function") {
-                  canvas.renderApi.renderTable({ isFreshRender: true });
-                }
-              } catch (_) {}
-            };
-            const curActiveSheetObj = wb?.worksheetManager?.getActiveWorksheet?.() || wb?.getActiveSheet?.();
-            const curActiveSheetId = String(curActiveSheetObj?.getSheetId?.() || wb?.activeSheetId || "").trim();
-            if (!curActiveSheetId || !sid || curActiveSheetId === sid) {
-              triggerCanvasRepaint((typeof window !== "undefined" && window.SpreadsheetApp) || app);
-            }
-            if (
-              typeof document !== "undefined" &&
-              document.visibilityState &&
-              document.visibilityState !== "visible" &&
-              typeof document.addEventListener === "function" &&
-              typeof window !== "undefined"
-            ) {
-              if (!(window.__weiboSyncPendingRepaintSheets instanceof Set)) {
-                window.__weiboSyncPendingRepaintSheets = new Set();
-              }
-              window.__weiboSyncPendingRepaintSheets.add(sid || "");
-              if (!window.__weiboSyncRepaintBound) {
-                window.__weiboSyncRepaintBound = true;
-                const onVisibleRepaint = () => {
-                  if (document.visibilityState !== "visible") return;
-                  document.removeEventListener("visibilitychange", onVisibleRepaint);
-                  window.__weiboSyncRepaintBound = false;
-                  const pending = window.__weiboSyncPendingRepaintSheets;
-                  window.__weiboSyncPendingRepaintSheets = new Set();
-                  try {
-                    const curApp = window.SpreadsheetApp;
-                    const curWb = curApp?.workbook;
-                    const activeObj = curWb?.worksheetManager?.getActiveWorksheet?.() || curWb?.getActiveSheet?.();
-                    const activeId = String(activeObj?.getSheetId?.() || curWb?.activeSheetId || "").trim();
-                    if (!activeId || pending.has("") || pending.has(activeId)) {
-                      triggerCanvasRepaint(curApp);
-                    }
-                  } catch (_) {}
-                };
-                document.addEventListener("visibilitychange", onVisibleRepaint);
-              }
-            }
-          } catch (_) {}
           return {
             ok: true,
             row: targetRow0 + 1,
@@ -2215,6 +2278,26 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
         untrackEphemeralTab(batchSession.tabId);
         batchSession.tabId = null;
         batchSession.isTemp = false;
+      }
+    }
+
+    if (!docTab && typeof managedBackgroundDocTabs !== "undefined" && typeof chrome?.tabs?.get === "function") {
+      const reusedBgId = managedBackgroundDocTabs.get(`tencent:${cleanBaseUrl}`);
+      if (reusedBgId) {
+        const liveBgId = resolveCurTabId(reusedBgId);
+        const bgTab = await chrome.tabs.get(liveBgId).catch(() => null);
+        if (bgTab?.id && !bgTab.discarded && bgTab.status === "complete" && /docs\.qq\.com/i.test(String(bgTab.url || ""))) {
+          docTab = bgTab;
+          reusedBatchTab = true;
+          if (batchSession) {
+            batchSession.tabId = bgTab.id;
+            batchSession.isTemp = true;
+            batchSession.baseUrl = cleanBaseUrl;
+          }
+          if (typeof scheduleBackgroundTencentTabCleanup === "function") {
+            await scheduleBackgroundTencentTabCleanup(`tencent:${cleanBaseUrl}`, bgTab.id).catch(() => {});
+          }
+        }
       }
     }
 
@@ -2798,14 +2881,28 @@ async function processHotsearchBatchTask(payload = {}) {
     } finally {
       if (swKeepAliveTimer) clearInterval(swKeepAliveTimer);
       if (batchDocSession.isTemp && batchDocSession.tabId) {
-        // 整批写完后留足云端落盘时间再统一关闭临时标签页
-        await new Promise((r) => setTimeout(r, 1500));
         const rmId = typeof resolveLiveTabId === "function" ? resolveLiveTabId(batchDocSession.tabId) : batchDocSession.tabId;
-        if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
-          ephemeralDocTabIds.delete(batchDocSession.tabId);
-          ephemeralDocTabIds.delete(rmId);
+        if (
+          batchDocSession.baseUrl &&
+          typeof managedBackgroundDocTabs !== "undefined" &&
+          typeof scheduleBackgroundTencentTabCleanup === "function"
+        ) {
+          // 优先交由 2 分钟空闲闹钟托管复用，连续粘贴多张截图时免去重复加载腾讯文档耗时
+          const cleanupKey = `tencent:${batchDocSession.baseUrl}`;
+          managedBackgroundDocTabs.set(cleanupKey, rmId);
+          if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.add === "function") {
+            ephemeralDocTabIds.add(rmId);
+          }
+          await scheduleBackgroundTencentTabCleanup(cleanupKey, rmId).catch(() => {});
+        } else {
+          // 兜底：无闹钟托管时留足云端落盘时间后直接关闭临时标签页
+          await new Promise((r) => setTimeout(r, 1500));
+          if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
+            ephemeralDocTabIds.delete(batchDocSession.tabId);
+            ephemeralDocTabIds.delete(rmId);
+          }
+          await chrome?.tabs?.remove?.(rmId)?.catch?.(() => {});
         }
-        await chrome?.tabs?.remove?.(rmId)?.catch?.(() => {});
       }
       if (isCurrentBatch()) {
         hotsearchBatchState.isRunning = false;
@@ -2836,6 +2933,7 @@ if (typeof module !== "undefined" && module.exports) {
     findMatchingHotsearchTopicRow,
     callVisionEndpoint,
     parseHotsearchOcrLines,
+    isFastCropResultComplete,
     recognizeHotsearchImage,
     fetchHotsearchModels,
     testHotsearchEndpoint,
