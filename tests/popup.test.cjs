@@ -520,7 +520,7 @@ test('定时完成列表准确区分演练、投票草稿与回写失败', async
   assert.match(cards[1].innerHTML, /待人工发送/);
   assert.match(cards[2].innerHTML, /发布成功（回写失败）/);
   assert.match(cards[3].innerHTML, /待核对回执/);
-  assert.match(cards[3].innerHTML, /⚠ 待核对:/);
+  assert.match(cards[3].innerHTML, /待核对:/);
 });
 
 test('定时管理卡片与筛选栏支持直接打开来源文档链接', async () => {
@@ -547,7 +547,7 @@ test('定时管理卡片与筛选栏支持直接打开来源文档链接', async
   ];
   await app.api.refreshScheduleQueue();
   const cards = app.elements.get('schedListContainer').children;
-  assert.match(cards[0].innerHTML, /href="https:\/\/docs\.qq\.com\/sheet\/DVkdxU1RPeFRsWEtw\?tab=3r8plo"[^>]*>📄 腾讯排期表 ↗<\/a>/);
+  assert.match(cards[0].innerHTML, /href="https:\/\/docs\.qq\.com\/sheet\/DVkdxU1RPeFRsWEtw\?tab=3r8plo"[^>]*>腾讯排期表 ↗<\/a>/);
   assert.doesNotMatch(cards[1].innerHTML, /sched-doc-link/);
 
   const docFilter = app.elements.get('schedDocFilter');
@@ -803,9 +803,9 @@ test('发博账本支持一键复制全部成功发布账号名与链接及单�
   const cards = app.elements.get('ledgerListContainer').children;
   assert.equal(cards.length, 3);
   assert.match(cards[0].innerHTML, /btn-copy-ledger-url/);
-  assert.match(cards[0].innerHTML, /🔗 链接/);
+  assert.match(cards[0].innerHTML, /复制链接/);
   assert.match(cards[0].innerHTML, /btn-copy-ledger-item/);
-  assert.match(cards[0].innerHTML, /📋 账号\+链接/);
+  assert.match(cards[0].innerHTML, /账号\+链接/);
   assert.doesNotMatch(cards[1].innerHTML, /btn-copy-ledger-url/);
   assert.doesNotMatch(cards[1].innerHTML, /btn-copy-ledger-item/);
 
@@ -1068,8 +1068,8 @@ test('高频实盘流默认直接显示立即发布与定时发布且点击直�
   });
   assert.equal(app.elements.get('dryRunToggle').checked, false);
   assert.equal(app.elements.get('dryRunActiveBanner').style.display, 'none');
-  assert.equal(app.elements.get('btnStartText').textContent, '🚀 立即发布');
-  assert.equal(app.elements.get('btnAddToSchedule').textContent, '⏰ 定时发布');
+  assert.equal(app.elements.get('btnStartText').textContent, '立即发布');
+  assert.equal(app.elements.get('btnAddToSchedule').textContent, '定时发布');
 
   app.api.setScannedTasks([]);
   await app.elements.get('btnStart').click();
@@ -1199,13 +1199,13 @@ test('同步发布支持文档卡槽折叠持久化、空态隐藏过滤栏与�
   const docChips = app.elements.get('taskDocFilterChips');
 
   assert.equal(container.style.display, 'none');
-  assert.equal(toggleBtn.textContent, '🔽 展开');
+  assert.equal(toggleBtn.textContent, '展开');
   app.api.renderTaskList([]);
   assert.equal(filterBar.style.display, 'none');
 
   await toggleBtn.click();
   assert.equal(container.style.display, 'flex');
-  assert.equal(toggleBtn.textContent, '🔼 收起');
+  assert.equal(toggleBtn.textContent, '收起');
   assert.equal(app.storage.docSlotsCollapsed, false);
 
   const tasks = [
@@ -1233,7 +1233,7 @@ test('同步发布选中数量变化时动态更新数量角标与加入定时�
   app.api.renderTaskList(tasks);
 
   assert.equal(app.elements.get('taskCountBadge').textContent, '已选 1 / 共 2 条');
-  assert.equal(app.elements.get('btnAddToSchedule').textContent, '⏰ 定时发布 (1)');
+  assert.equal(app.elements.get('btnAddToSchedule').textContent, '定时发布 (1)');
 
   app.api.setScannedTasks([]);
   app.api.renderTaskList([]);

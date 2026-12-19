@@ -3406,7 +3406,7 @@ async function handleManualTopicPin(url) {
   });
 }
 
-async function handleManualApplyHost({ input, fastMode = false, autoPin = false }) {
+async function handleManualApplyHost({ input, fastMode = true, autoPin = false }) {
   const raw = String(input || "").trim();
   if (!raw) throw new Error("请输入话题名称或微博链接");
   const isUrl = /weibo\.com\/|weibo\.cn\//i.test(raw);

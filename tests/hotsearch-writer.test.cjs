@@ -1043,3 +1043,29 @@ test("parseHotsearchOcrLines 用正文闭合话题自动补全头部缺字与纠
   ]);
   assert.equal(singleCharMisread.topic, "#吴宜泽保底奖金增至13200英镑#");
 });
+
+test("数据详情页不把「话题分类 社会」误判为榜单，强制回退全图并精准识别「科技榜最高位置」", () => {
+  const top52Lines = [
+    { text: "数据详情", frame: { left: 382, top: 122, width: 161, height: 41 } },
+    { text: "#Grok4.9发布时间曝光#", frame: { left: 155, top: 277, width: 472, height: 36 } },
+    { text: "数据总览 全部 24小时 30天", frame: { left: 55, top: 412, width: 782, height: 42 } },
+    { text: "主持人 点 新浪热点 热搜创作者影响力榜>", frame: { left: 54, top: 743, width: 787, height: 38 } },
+    { text: "话题分类社会", frame: { left: 56, top: 992, width: 217, height: 34 } },
+  ];
+  const fastParsed = hw.parseHotsearchOcrLines(top52Lines);
+  assert.equal(fastParsed.board_type, null);
+  assert.equal(fastParsed.is_data_detail, true);
+  assert.equal(hw.isFastCropResultComplete(fastParsed), false);
+
+  const fullLines = [
+    ...top52Lines,
+    { text: "热搜记录 ?热搜规则", frame: { left: 55, top: 1129, width: 824, height: 38 } },
+    { text: "科技榜最高位置 在榜时长", frame: { left: 145, top: 1252, width: 590, height: 37 } },
+    { text: "第 37 位 18分钟", frame: { left: 182, top: 1316, width: 557, height: 62 } },
+  ];
+  const fullParsed = hw.parseHotsearchOcrLines(fullLines);
+  assert.equal(fullParsed.topic, "#Grok4.9发布时间曝光#");
+  assert.equal(fullParsed.host, "新浪热点");
+  assert.equal(fullParsed.board_type, "科技");
+  assert.equal(fullParsed.has_hotsearch, true);
+});

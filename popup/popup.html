@@ -47,7 +47,7 @@
     <!-- 统一全局 Segmented 导航栏 -->
     <nav class="nav-tabs" aria-label="主功能导航">
       <div class="nav-tab-indicator" id="navTabIndicator" aria-hidden="true"></div>
-      <button class="nav-tab" id="tabNavSync">同步发布</button>
+      <button class="nav-tab" id="tabNavSync">文档发布</button>
       <button class="nav-tab" id="tabNavSchedule">
         定时管理 <span class="nav-badge" id="schedBadge" style="display:none;">0</span>
       </button>
@@ -61,7 +61,7 @@
       </button>
     </nav>
 
-    <!-- 面板 1：同步发布 -->
+    <!-- 面板 1：文档发布 -->
     <main id="panelSync" class="tab-panel" style="display: none;">
       <section class="card config-card">
         <div class="section-header">
@@ -122,13 +122,13 @@
         </div>
         <div class="btn-group">
           <button id="btnAddToSchedule" class="btn btn-primary" title="将当前勾选任务加入定时队列">
-            ⏰ 定时发布
+            定时发布
           </button>
           <button id="btnStart" class="btn btn-outline">
-            <span id="btnStartText">🚀 立即发布</span>
+            <span id="btnStartText">立即发布</span>
           </button>
-          <button id="btnStop" class="btn btn-danger-outline" disabled>
-            ⏹ 停止
+          <button id="btnStop" class="btn btn-danger-outline" style="display: none;" disabled>
+            停止
           </button>
         </div>
 
@@ -149,46 +149,48 @@
       <section class="card sched-queue-card">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">⏰ 定时任务队列</span>
+            <span class="section-title">定时任务队列</span>
             <span class="count-pill" id="schedQueueCount">0 条</span>
           </div>
           <div class="section-actions">
-            <button id="btnTogglePauseSched" class="btn-xs btn-outline" title="一键暂停或恢复所有定时任务自动触发">⏸ 暂停定时</button>
-            <button id="btnRefreshSched" class="btn-xs btn-outline">🔄 刷新</button>
-            <button id="btnClearDoneSched" class="btn-xs btn-outline" title="清理已完成的普通历史记录（保留需补写文档的条目）">🧹 清理已完成</button>
-            <button id="btnClearAllSched" class="btn-xs btn-outline danger-text" title="清空全部定时任务及后台闹钟">🗑️ 清空</button>
+            <button id="btnTogglePauseSched" class="btn-xs btn-outline" title="一键暂停或恢复所有定时任务自动触发">暂停定时</button>
+            <button id="btnRefreshSched" class="btn-xs btn-outline">刷新</button>
+            <button id="btnClearDoneSched" class="btn-xs btn-outline" title="清理已完成的普通历史记录（保留需补写文档的条目）">清理已完成</button>
+            <button id="btnClearAllSched" class="btn-xs btn-outline danger-text" title="清空全部定时任务及后台闹钟">清空</button>
           </div>
         </div>
 
         <!-- 定时队列全局挂起提示条 -->
         <div id="schedPausedBanner" class="notice-banner warning" style="display: none;">
-          <span>⏸️ <b>定时队列已全局暂停</b>：到期任务暂不会自动触发</span>
-          <button id="btnResumeSchedQuick" class="btn-xs btn-primary">▶ 立即恢复</button>
+          <span><b>定时队列已全局暂停</b>：到期任务暂不会自动触发</span>
+          <button id="btnResumeSchedQuick" class="btn-xs btn-primary">立即恢复</button>
         </div>
 
-        <!-- 状态过滤与来源文档筛选 -->
-        <div class="filter-toolbar">
+        <!-- 状态过滤 -->
+        <div class="filter-toolbar" style="margin-bottom: 6px;">
           <div class="filter-chips" id="schedFilterChips">
             <span class="filter-chip active" data-filter="pending">待触发 (0)</span>
             <span class="filter-chip" data-filter="error">异常 (0)</span>
             <span class="filter-chip" data-filter="done">已完成 (0)</span>
             <span class="filter-chip" data-filter="all">全部 (0)</span>
           </div>
-          <div class="sched-doc-toolbar">
-            <select id="schedDocFilter" class="ui-select" title="按来源文档筛选">
-              <option value="all">全部来源文档</option>
-            </select>
-            <button type="button" id="btnOpenSchedDoc" class="btn-xs btn-outline" style="display:none;white-space:nowrap;" title="在新标签页打开当前筛选的文档">🔗 打开文档</button>
-            <button type="button" id="btnClearSchedDoc" class="btn-xs btn-outline danger-text" style="display:none;white-space:nowrap;" title="立即清理当前筛选文档的定时任务">🧹 清理该文档</button>
-          </div>
         </div>
 
-        <div style="margin-bottom: 8px;">
-          <input type="text" id="schedSearchInput" class="ui-input" style="height: 28px;" placeholder="🔍 搜索账号、来源文档或正文关键词...">
+        <!-- 搜索框与选中文档快捷操作 -->
+        <div class="sched-search-doc-row">
+          <input type="text" id="schedSearchInput" class="ui-input sched-search-input" placeholder="搜索账号、来源文档或正文关键词...">
+          <select id="schedDocFilter" class="ui-select sched-doc-select" style="display:none;" title="按来源文档筛选">
+            <option value="all">全部来源文档</option>
+          </select>
+          <button type="button" id="btnOpenSchedDoc" class="btn-xs btn-outline" style="display:none;white-space:nowrap;" title="在新标签页打开当前筛选的文档">打开文档</button>
+          <button type="button" id="btnClearSchedDoc" class="btn-xs btn-outline danger-text" style="display:none;white-space:nowrap;" title="立即清理当前筛选文档的定时任务">清理该文档</button>
         </div>
 
-        <!-- 批量管理操作栏（平时仅显示全选/反选，勾选后展开批量操作按钮） -->
-        <div class="batch-toolbar" id="schedBatchToolbar">
+        <!-- 多来源文档横向胶囊筛选条（多表时自动浮现，一键直切） -->
+        <div id="schedDocPillRail" class="sched-doc-pill-rail" style="display: none;" role="tablist" aria-label="按来源文档筛选"></div>
+
+        <!-- 轻量批量管理操作条 -->
+        <div class="batch-toolbar is-compact" id="schedBatchToolbar">
           <div class="batch-left">
             <label class="checkbox-label">
               <input type="checkbox" id="schedSelectAllCb">
@@ -198,19 +200,19 @@
             <span class="batch-tip">已选 <strong id="schedSelectedCount">0</strong> 项</span>
           </div>
           <div class="batch-actions" id="schedBatchActions" style="display: none;">
-            <button type="button" class="btn-xs btn-outline" id="btnBatchDelay15" disabled title="将所选待触发/异常任务顺延15分钟">⏰ +15分</button>
-            <button type="button" class="btn-xs btn-outline" id="btnBatchDelay30" disabled title="将所选待触发/异常任务顺延30分钟">⏰ +30分</button>
+            <button type="button" class="btn-xs btn-outline" id="btnBatchDelay15" disabled title="将所选待触发/异常任务顺延15分钟">+15分</button>
+            <button type="button" class="btn-xs btn-outline" id="btnBatchDelay30" disabled title="将所选待触发/异常任务顺延30分钟">+30分</button>
             <button type="button" class="btn-xs btn-primary-outline" id="btnBatchFireSched" disabled>
-              🚀 立即发布 (<span id="batchFireCount">0</span>)
+              立即发布 (<span id="batchFireCount">0</span>)
             </button>
             <button type="button" class="btn-xs btn-danger-outline" id="btnBatchDeleteSched" disabled>
-              🗑️ 删除 (<span id="batchDelCount">0</span>)
+              删除 (<span id="batchDelCount">0</span>)
             </button>
           </div>
         </div>
 
         <div class="list-scroll large-list" id="schedListContainer">
-          <div class="empty-placeholder">暂无待触发定时任务，可在【📋 同步发布】或【✨ 任务解析】中加入</div>
+          <div class="empty-placeholder">暂无待触发定时任务，可在【文档发布】或【任务解析】中加入</div>
         </div>
       </section>
     </main>
@@ -249,13 +251,15 @@
         </div>
 
         <div class="parser-options-row" style="margin-top: 8px;">
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <label class="checkbox-label highlight">
+          <div style="display: flex; align-items: center; gap: 7px; flex-wrap: wrap;">
+            <label class="modern-check-pill">
               <input type="checkbox" id="taskParserPollQuickToggle">
+              <span class="pill-dot" aria-hidden="true"></span>
               <span>优先作为投票任务解析</span>
             </label>
-            <label class="checkbox-label" title="仅本次执行跳过15分钟并发锁与12小时同文案拦截，执行完成后自动关闭">
+            <label class="modern-check-pill is-warn" title="仅本次执行跳过15分钟并发锁与12小时同文案拦截，执行完成后自动关闭">
               <input type="checkbox" id="parserAllowDuplicateOnceToggle">
+              <span class="pill-dot" aria-hidden="true"></span>
               <span>本次放行重发</span>
             </label>
           </div>
@@ -281,42 +285,44 @@
       <section class="card ledger-card">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">📚 历史发博记录</span>
+            <span class="section-title">历史发博记录</span>
             <span class="count-pill" id="ledgerCountBadge">0 条记录</span>
           </div>
           <div class="section-actions">
-            <button id="btnCopyLedgerLinks" class="btn-xs btn-outline">📋 复制账号与链接</button>
-            <button id="btnExportLedgerCsv" class="btn-xs btn-outline">📥 导出 CSV</button>
-            <button id="btnClearPublishClaims" class="btn-xs btn-outline" title="仅清除15分钟并发防重锁（不影响12小时账本防重；如需同文案重发请在任务解析勾选【本次放行重发】）">🔓 清并发锁</button>
-            <button id="btnClearPendingLedger" class="btn-xs btn-outline danger-text" style="display: none;" title="一键强制清空全部待核对与待补写记录（正在发布中的除外）">🧹 清空待处理</button>
-            <button id="btnClearLedger" class="btn-xs btn-outline danger-text">🗑️ 清空</button>
+            <button id="btnCopyLedgerLinks" class="btn-xs btn-outline">复制链接</button>
+            <button id="btnExportLedgerCsv" class="btn-xs btn-outline">导出 CSV</button>
+            <button id="btnClearPublishClaims" class="btn-xs btn-outline" title="仅清除15分钟并发防重锁（不影响12小时账本防重；如需同文案重发请在任务解析勾选【本次放行重发】）">清并发锁</button>
+            <button id="btnClearPendingLedger" class="btn-xs btn-outline danger-text" style="display: none;" title="一键强制清空全部待核对与待补写记录（正在发布中的除外）">清空待处理</button>
+            <button id="btnClearLedger" class="btn-xs btn-outline danger-text">清空</button>
           </div>
         </div>
 
-        <div class="filter-toolbar" style="margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
+        <div class="ledger-toolbar-compact">
           <div class="filter-chips" id="ledgerFilterChips">
             <span class="filter-chip active" data-ledger-filter="all">全部</span>
             <span class="filter-chip" data-ledger-filter="doc">云文档</span>
             <span class="filter-chip" data-ledger-filter="parser">任务解析</span>
-            <span class="filter-chip" data-ledger-filter="writeback_fail">⚠️ 待处理</span>
+            <span class="filter-chip" data-ledger-filter="writeback_fail">待处理</span>
             <span class="filter-chip" data-ledger-filter="dry_draft">演练/草稿</span>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;">
-            <select id="ledgerDocFilter" class="ui-select" style="flex:1;min-width:120px;">
-              <option value="all">📑 全部来源文档</option>
-            </select>
-            <select id="ledgerAccountFilter" class="ui-select" style="flex:1;min-width:110px;">
-              <option value="all">👤 全部账号</option>
-            </select>
-            <select id="ledgerGroupMode" class="ui-select" style="width:auto;min-width:105px;" title="切换发博记录分组方式">
-              <option value="time">🕒 时间平铺</option>
-              <option value="doc">📁 按文档分组</option>
-              <option value="date">📅 按日期分组</option>
-            </select>
+          <div class="ledger-search-inline">
+            <input type="text" id="ledgerSearchInput" class="ui-input ledger-search-input" placeholder="搜索账号、文档或正文...">
+            <button type="button" id="btnToggleLedgerAdvFilter" class="btn-xs btn-outline btn-with-icon" title="展开或收起来源文档、账号与分组筛选"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>筛选</button>
           </div>
         </div>
-        <div style="margin-bottom: 8px;">
-          <input type="text" id="ledgerSearchInput" class="ui-input" style="height: 28px;" placeholder="🔍 搜索账号、来源文档或正文关键词...">
+
+        <div id="ledgerAdvFilterRow" class="ledger-adv-drawer" style="display: none;">
+          <select id="ledgerDocFilter" class="ui-select" style="flex:1;min-width:120px;">
+            <option value="all">全部来源文档</option>
+          </select>
+          <select id="ledgerAccountFilter" class="ui-select" style="flex:1;min-width:110px;">
+            <option value="all">全部账号</option>
+          </select>
+          <select id="ledgerGroupMode" class="ui-select" style="width:auto;min-width:100px;" title="切换发博记录分组方式">
+            <option value="time">时间平铺</option>
+            <option value="doc">按文档分组</option>
+            <option value="date">按日期分组</option>
+          </select>
         </div>
 
         <div class="list-scroll large-list" id="ledgerListContainer">
@@ -327,257 +333,263 @@
 
     <!-- 面板 4.5：话题置顶与主持人申请 -->
     <main id="panelTopicPin" class="tab-panel" style="display: none;">
-      <!-- 顶部概览 KPI 条 -->
-      <section class="topic-kpi-grid mb-10" id="topicKpiGrid">
-        <button type="button" class="topic-kpi-card is-active" data-kpi-filter="active" title="点击筛选进行中/审核中任务">
-          <span class="topic-kpi-label">⏳ 进行/审核中</span>
-          <strong class="topic-kpi-val" id="topicKpiActive">0</strong>
-        </button>
-        <button type="button" class="topic-kpi-card is-done" data-kpi-filter="done" title="点击筛选已完成任务">
-          <span class="topic-kpi-label">✅ 已置顶/完成</span>
-          <strong class="topic-kpi-val" id="topicKpiDone">0</strong>
-        </button>
-        <button type="button" class="topic-kpi-card is-error" data-kpi-filter="error" title="点击筛选异常任务">
-          <span class="topic-kpi-label">⚠️ 异常待处理</span>
-          <strong class="topic-kpi-val" id="topicKpiError">0</strong>
-        </button>
-        <button type="button" class="topic-kpi-card is-all" data-kpi-filter="all" title="点击查看全部任务">
-          <span class="topic-kpi-label">📋 队列总计</span>
-          <strong class="topic-kpi-val" id="topicKpiTotal">0</strong>
-        </button>
-      </section>
-
-      <section class="card mb-10">
-        <div class="section-header">
-          <span class="section-title">🤖 自动置顶与账号巡检</span>
-          <span class="count-pill">自动模式</span>
-        </div>
-        <div class="switches-group" style="margin-top: 0; padding-top: 0; border-top: none;">
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">📌 发博成功后自动申请并置顶</span>
-              <span class="switch-desc">仅当发博账号匹配下方「本账号昵称 / 监控 UID」时，自动检测 #话题#、申请主持人并置顶</span>
+      <div class="topic-two-col">
+        <div class="topic-col-left">
+          <section class="card mb-10">
+            <div class="section-header" style="margin-bottom: 8px;">
+              <div class="section-title-group">
+                <span class="section-title">自动置顶与巡检</span>
+              </div>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="topicAutoPublishToggle">
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">📡 定时巡检微博主页新博</span>
-              <span class="switch-desc">按自定义间隔（含±15%防风控抖动）检查目标 UID 最新微博</span>
-            </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="topicAutoMonitorToggle">
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-        <div class="topic-monitor-bar">
-          <input type="text" id="topicMonitorUidInput" class="ui-input flex-1" placeholder="监控微博 UID（如 1618051664）">
-          <div class="topic-interval-group">
-            <span class="topic-unit-label">间隔</span>
-            <input type="number" id="topicMonitorIntervalSec" class="ui-input" style="width:62px; text-align:center;" min="60" max="3600" value="150" title="扫描微博主页间隔秒数（最小60秒）">
-            <span class="topic-unit-label">秒</span>
-          </div>
-          <button type="button" id="btnSaveTopicMonitorUid" class="btn-sm btn-outline">保存</button>
-          <button type="button" id="btnRunTopicMonitorNow" class="btn-sm btn-primary-outline">📡 立即巡检</button>
-        </div>
-        <div id="topicMonitorStatusText" class="topic-monitor-status"></div>
-      </section>
-
-      <details class="card collapsible-box topic-details-card mb-10" id="topicScheduleCard">
-        <summary class="topic-details-summary">
-          <span>⏰ 定时启动与运行计划（时间窗口 / 运行时长）</span>
-          <span class="count-pill" id="topicScheduleStatusPill">未启用</span>
-        </summary>
-        <div class="topic-details-body">
-          <div class="switch-row" style="padding: 2px 0;">
-            <div class="switch-label-group">
-              <span class="switch-title">启用自动运行计划</span>
-              <span class="switch-desc">按时段自动启动/停止主页巡检，或运行 N 小时后自动停止</span>
-            </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="topicSchedEnabled">
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="form-row" style="gap:6px;">
-            <label style="font-size:11.5px; color:var(--text-sub);">计划模式：</label>
-            <select id="topicSchedMode" class="ui-select flex-1">
-              <option value="window">时间窗口（每天在指定时段自动启停）</option>
-              <option value="duration">运行时长（启动后运行 N 小时停止）</option>
-            </select>
-          </div>
-          <div>
-            <label class="modal-form-label" style="margin-bottom:4px; display:block;">运行星期</label>
-            <div class="topic-weekdays-row">
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="0" checked> 周一</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="1" checked> 周二</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="2" checked> 周三</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="3" checked> 周四</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="4" checked> 周五</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="5" checked> 周六</label>
-              <label class="checkbox-label"><input type="checkbox" class="topic-wd-cb" data-day="6" checked> 周日</label>
-            </div>
-          </div>
-          <div id="topicSchedWindowFields" class="form-row" style="gap:6px;">
-            <label style="font-size:11.5px; color:var(--text-sub);">开始</label>
-            <input type="time" id="topicSchedStart" class="ui-input" value="07:00">
-            <label style="font-size:11.5px; color:var(--text-sub);">结束</label>
-            <input type="time" id="topicSchedEnd" class="ui-input" value="22:59">
-            <span style="font-size:10.5px; color:var(--text-sub);">（支持跨午夜）</span>
-          </div>
-          <div id="topicSchedDurationFields" class="form-row" style="gap:6px; display:none;">
-            <label style="font-size:11.5px; color:var(--text-sub);">运行时长</label>
-            <input type="number" id="topicSchedDuration" class="ui-input" style="width:80px;" min="0.5" max="24" step="0.5" value="8">
-            <span style="font-size:11.5px; color:var(--text-sub);">小时后自动停止</span>
-          </div>
-          <button type="button" id="btnSaveTopicSchedule" class="btn btn-primary btn-sm">💾 保存运行计划</button>
-        </div>
-      </details>
-
-      <section class="card mb-10">
-        <div class="section-header">
-          <span class="section-title">手动置顶 / 主持人管理</span>
-        </div>
-        <div style="display:flex; flex-direction:column; gap:8px;">
-          <div class="topic-action-block">
-            <label class="modal-form-label" style="margin-bottom:5px; display:block;">1. 手动微博链接置顶 <span class="topic-sub-hint">支持多条链接空格/逗号/换行分隔</span></label>
-            <div class="form-row" style="gap:6px;">
-              <input type="text" id="manualPinUrlInput" class="ui-input flex-1" placeholder="粘贴微博链接（https://weibo.com/...），支持多条">
-              <button type="button" id="btnPasteManualPinUrl" class="btn-sm btn-outline" title="从剪贴板粘贴微博链接">📋 粘贴</button>
-              <button type="button" id="btnManualPinSubmit" class="btn-sm btn-primary">📌 立即置顶</button>
-            </div>
-          </div>
-          <div class="topic-action-block">
-            <label class="modal-form-label" style="margin-bottom:5px; display:block;">2. 手动申请话题主持人</label>
-            <div class="form-row" style="gap:6px;">
-              <input type="text" id="manualApplyInput" class="ui-input flex-1" placeholder="输入 #话题名称# 或微博链接...">
-              <button type="button" id="btnManualApplySubmit" class="btn-sm btn-secondary">🙋 申请主持人</button>
-            </div>
-            <div class="topic-apply-options">
-              <label class="checkbox-label topic-opt-pill">
-                <input type="checkbox" id="manualApplyFastMode">
-                <span>⚡ 快速模式</span>
+            <div class="topic-bento-grid">
+              <label class="topic-bento-tile" for="topicAutoPublishToggle">
+                <div class="topic-bento-top">
+                  <span class="topic-bento-icon" aria-hidden="true">
+                    <svg viewBox="0 0 18 18" fill="none"><path d="M11.2 3.2 14.8 6.8l-1.5 1.5-1.1-.4-2.5 2.5.4 1.6-1.2 1.2-2.2-2.2-2.8 2.8-.7-.7 2.8-2.8-2.2-2.2 1.2-1.2 1.6.4 2.5-2.5-.4-1.1 1.5-1.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+                  </span>
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="topicAutoPublishToggle">
+                    <span class="slider"></span>
+                  </span>
+                </div>
+                <div class="topic-bento-title">发博自动置顶</div>
+                <div class="topic-bento-desc">匹配监控 UID 时自动申请并置顶</div>
               </label>
-              <label class="checkbox-label topic-opt-pill">
-                <input type="checkbox" id="manualApplyAutoPin">
-                <span>📌 申请后自动置顶（需输入微博链接）</span>
+
+              <label class="topic-bento-tile" for="topicAutoMonitorToggle">
+                <div class="topic-bento-top">
+                  <span class="topic-bento-icon" aria-hidden="true">
+                    <svg viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="2.1" stroke="currentColor" stroke-width="1.5"/><path d="M5.4 12.6a5.1 5.1 0 0 1 0-7.2m7.2 0a5.1 5.1 0 0 1 0 7.2M3.2 14.8a8.2 8.2 0 0 1 0-11.6m11.6 0a8.2 8.2 0 0 1 0 11.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                  </span>
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="topicAutoMonitorToggle">
+                    <span class="slider"></span>
+                  </span>
+                </div>
+                <div class="topic-bento-title">定时巡检新博</div>
+                <div class="topic-bento-desc">按间隔（±15% 抖动）检查最新微博</div>
               </label>
             </div>
-          </div>
-          <div class="topic-action-block">
-            <label class="modal-form-label" style="margin-bottom:5px; display:block;">3. 按关键词搜索主页并批量退出主持人 <span class="topic-sub-hint">搜索上方监控 UID 主页微博提取 #话题#，勾选后批量退出认领</span></label>
-            <div class="form-row" style="gap:6px;">
-              <input type="text" id="quitHostKeywordInput" class="ui-input flex-1" placeholder="输入关键词（如 梁杰财）或直接输入 #话题1# #话题2#...">
-              <button type="button" id="btnSearchQuitTopics" class="btn-sm btn-outline">🔍 搜索话题</button>
+            <div class="topic-monitor-bar">
+              <input type="text" id="topicMonitorUidInput" class="ui-input flex-1" placeholder="监控微博 UID（如 1618051664）">
+              <div class="topic-interval-group">
+                <span class="topic-unit-label">间隔</span>
+                <input type="number" id="topicMonitorIntervalSec" class="ui-input" style="width:60px; text-align:center;" min="60" max="3600" value="150" title="扫描微博主页间隔秒数（最小60秒）">
+                <span class="topic-unit-label">秒</span>
+              </div>
+              <button type="button" id="btnSaveTopicMonitorUid" class="btn-sm btn-outline">保存</button>
+              <button type="button" id="btnRunTopicMonitorNow" class="btn-sm btn-primary-outline btn-with-icon"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.6"/><path d="M4.6 11.4a4.8 4.8 0 0 1 0-6.8m6.8 0a4.8 4.8 0 0 1 0 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>立即巡检</button>
             </div>
-            <div class="topic-apply-options" style="margin-top:4px;">
-              <label class="checkbox-label topic-opt-pill">
-                <input type="checkbox" id="quitHostOnlyMatched" checked>
-                <span>🎯 仅筛选含关键词的话题</span>
-              </label>
+            <div id="topicMonitorStatusText" class="topic-monitor-status"></div>
+          </section>
+
+          <section class="card mb-10">
+            <div class="section-header topic-manual-header">
+              <span class="section-title">手动操作</span>
+              <div class="topic-seg-bar" id="topicManualTabs" role="tablist" aria-label="手动操作切换">
+                <button type="button" class="topic-seg-btn active" role="tab" aria-selected="true" data-topic-manual-tab="apply">申请主持人</button>
+                <button type="button" class="topic-seg-btn" role="tab" aria-selected="false" data-topic-manual-tab="pin">话题置顶</button>
+                <button type="button" class="topic-seg-btn" role="tab" aria-selected="false" data-topic-manual-tab="quit">退出主持人</button>
+              </div>
             </div>
-            <div id="quitHostResultBox" style="display:none; margin-top:6px; border:1px solid var(--border-subtle); border-radius:8px; padding:8px; background:var(--surface-subtle);">
-              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
-                <span id="quitHostSummaryText" style="font-size:11.5px; color:var(--text-sub);"></span>
-                <div style="display:flex; align-items:center; gap:5px;">
-                  <button type="button" id="btnQuitHostToggleAll" class="btn-xs btn-outline">全选/反选</button>
-                  <button type="button" id="btnQuitHostSubmit" class="btn-xs btn-outline danger-text">🚪 批量退出主持人</button>
+
+            <div class="topic-manual-pane" data-topic-manual-pane="apply">
+              <div class="form-row" style="gap:6px;">
+                <input type="text" id="manualApplyInput" class="ui-input flex-1" placeholder="输入 #话题名称# 或微博链接...">
+                <button type="button" id="btnPasteManualApplyInput" class="btn-sm btn-outline btn-with-icon" title="从剪贴板粘贴话题或微博链接"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="4" y="3.5" width="8" height="10" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M6 3.5V2.8A1.3 1.3 0 0 1 7.3 1.5h1.4A1.3 1.3 0 0 1 10 2.8v.7" stroke="currentColor" stroke-width="1.5"/></svg>粘贴</button>
+                <button type="button" id="btnManualApplySubmit" class="btn-sm btn-primary">申请主持人</button>
+              </div>
+              <div class="topic-apply-options">
+                <label class="modern-check-pill">
+                  <input type="checkbox" id="manualApplyAutoPin">
+                  <span class="pill-dot" aria-hidden="true"></span>
+                  <span>申请后自动置顶（需输入链接）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="topic-manual-pane" data-topic-manual-pane="pin" style="display:none;">
+              <div class="form-row" style="gap:6px;">
+                <input type="text" id="manualPinUrlInput" class="ui-input flex-1" placeholder="粘贴微博链接（https://weibo.com/...），支持多条">
+                <button type="button" id="btnPasteManualPinUrl" class="btn-sm btn-outline btn-with-icon" title="从剪贴板粘贴微博链接"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="4" y="3.5" width="8" height="10" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M6 3.5V2.8A1.3 1.3 0 0 1 7.3 1.5h1.4A1.3 1.3 0 0 1 10 2.8v.7" stroke="currentColor" stroke-width="1.5"/></svg>粘贴</button>
+                <button type="button" id="btnManualPinSubmit" class="btn-sm btn-primary">立即置顶</button>
+              </div>
+              <div class="topic-pane-hint">支持多条微博链接，以空格、逗号或换行分隔</div>
+            </div>
+
+            <div class="topic-manual-pane" data-topic-manual-pane="quit" style="display:none;">
+              <div class="form-row" style="gap:6px;">
+                <input type="text" id="quitHostKeywordInput" class="ui-input flex-1" placeholder="输入关键词或 #话题1# #话题2#...">
+                <button type="button" id="btnSearchQuitTopics" class="btn-sm btn-outline btn-with-icon"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.6"/><path d="m10.7 10.7 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>搜索话题</button>
+              </div>
+              <div class="topic-apply-options" style="margin-top:6px;">
+                <label class="modern-check-pill">
+                  <input type="checkbox" id="quitHostOnlyMatched" checked>
+                  <span class="pill-dot" aria-hidden="true"></span>
+                  <span>仅筛选含关键词的话题</span>
+                </label>
+              </div>
+              <div id="quitHostResultBox" style="display:none; margin-top:8px; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--surface-recessed);">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+                  <span id="quitHostSummaryText" style="font-size:11.5px; color:var(--text-sub);"></span>
+                  <div style="display:flex; align-items:center; gap:5px;">
+                    <button type="button" id="btnQuitHostToggleAll" class="btn-xs btn-outline">全选/反选</button>
+                    <button type="button" id="btnQuitHostSubmit" class="btn-xs btn-outline danger-text">批量退出主持人</button>
+                  </div>
+                </div>
+                <div id="quitHostTopicList" style="max-height:150px; overflow-y:auto; display:flex; flex-direction:column; gap:4px;"></div>
+              </div>
+            </div>
+          </section>
+
+          <details class="card collapsible-box topic-details-card mb-10" id="topicScheduleCard">
+            <summary class="topic-details-summary">
+              <span>定时运行计划（时间窗口 / 时长）</span>
+              <span class="count-pill" id="topicScheduleStatusPill">未启用</span>
+            </summary>
+            <div class="topic-details-body">
+              <div class="switch-row" style="padding: 2px 0;">
+                <div class="switch-label-group">
+                  <span class="switch-title">启用自动运行计划</span>
+                  <span class="switch-desc">按时段自动启停主页巡检，或运行 N 小时后自动停止</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="topicSchedEnabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="form-row" style="gap:6px;">
+                <label style="font-size:11.5px; color:var(--text-sub);">计划模式：</label>
+                <select id="topicSchedMode" class="ui-select flex-1">
+                  <option value="window">时间窗口（每天在指定时段自动启停）</option>
+                  <option value="duration">运行时长（启动后运行 N 小时停止）</option>
+                </select>
+              </div>
+              <div>
+                <label class="modal-form-label" style="margin-bottom:6px; display:block;">运行星期</label>
+                <div class="topic-weekdays-row">
+                  <label class="topic-wd-circle" title="周一"><input type="checkbox" class="topic-wd-cb" data-day="0" checked><span>一</span></label>
+                  <label class="topic-wd-circle" title="周二"><input type="checkbox" class="topic-wd-cb" data-day="1" checked><span>二</span></label>
+                  <label class="topic-wd-circle" title="周三"><input type="checkbox" class="topic-wd-cb" data-day="2" checked><span>三</span></label>
+                  <label class="topic-wd-circle" title="周四"><input type="checkbox" class="topic-wd-cb" data-day="3" checked><span>四</span></label>
+                  <label class="topic-wd-circle" title="周五"><input type="checkbox" class="topic-wd-cb" data-day="4" checked><span>五</span></label>
+                  <label class="topic-wd-circle" title="周六"><input type="checkbox" class="topic-wd-cb" data-day="5" checked><span>六</span></label>
+                  <label class="topic-wd-circle" title="周日"><input type="checkbox" class="topic-wd-cb" data-day="6" checked><span>日</span></label>
                 </div>
               </div>
-              <div id="quitHostTopicList" style="max-height:150px; overflow-y:auto; display:flex; flex-direction:column; gap:4px;"></div>
+              <div id="topicSchedWindowFields" class="topic-sched-window-row">
+                <label class="topic-inline-label" for="topicSchedStart">开始</label>
+                <input type="time" id="topicSchedStart" class="ui-input topic-time-input" value="07:00">
+                <label class="topic-inline-label" for="topicSchedEnd">结束</label>
+                <input type="time" id="topicSchedEnd" class="ui-input topic-time-input" value="22:59">
+                <span class="topic-inline-hint">支持跨午夜</span>
+              </div>
+              <div id="topicSchedDurationFields" class="form-row" style="gap:6px; display:none;">
+                <label style="font-size:11.5px; color:var(--text-sub);">运行时长</label>
+                <input type="number" id="topicSchedDuration" class="ui-input" style="width:80px;" min="0.5" max="24" step="0.5" value="8">
+                <span style="font-size:11.5px; color:var(--text-sub);">小时后自动停止</span>
+              </div>
+              <button type="button" id="btnSaveTopicSchedule" class="btn btn-primary btn-sm">保存运行计划</button>
             </div>
-          </div>
-        </div>
-      </section>
+          </details>
 
-      <section class="card mb-10">
-        <div class="section-header">
-          <div class="section-title-group">
-            <span class="section-title">置顶任务队列</span>
-            <span class="count-pill" id="topicPinQueueCount">0 条</span>
-          </div>
-          <div class="section-actions">
-            <button type="button" id="btnRefreshTopicPins" class="btn-xs btn-outline" title="刷新置顶队列与巡检状态">刷新</button>
-            <button type="button" id="btnRetryAllErrorTopicPins" class="btn-xs btn-outline" style="display:none;" title="一键重试全部异常任务">重试异常</button>
-            <button type="button" id="btnClearDoneTopicPins" class="btn-xs btn-outline">清理已完成</button>
-          </div>
+          <details class="card collapsible-box topic-details-card" id="topicPinSettingsDetails">
+            <summary class="topic-details-summary">
+              <span>主持人资料、过滤规则与等待参数</span>
+              <span class="count-pill">高级配置</span>
+            </summary>
+            <div class="topic-details-body">
+              <div class="topic-form-grid-3">
+                <div>
+                  <label class="modal-form-label">本账号昵称</label>
+                  <input type="text" id="topicHostAccountName" class="ui-input" placeholder="默认 新浪热点">
+                </div>
+                <div>
+                  <label class="modal-form-label">分类</label>
+                  <input type="text" id="topicHostCategory" class="ui-input" placeholder="如: 社会">
+                </div>
+                <div>
+                  <label class="modal-form-label">地区</label>
+                  <input type="text" id="topicHostRegion" class="ui-input" placeholder="如: 全国">
+                </div>
+              </div>
+              <div class="topic-avatar-row">
+                <span class="topic-avatar-label">主持人头像</span>
+                <div class="topic-avatar-actions">
+                  <span id="topicHostAvatarStatus" class="count-pill">未上传</span>
+                  <input type="file" id="topicHostAvatarInput" accept="image/*" style="display:none;">
+                  <label for="topicHostAvatarInput" class="btn-xs btn-outline topic-avatar-pick-btn">更换头像</label>
+                </div>
+              </div>
+              <div class="topic-apply-options">
+                <label class="modern-check-pill">
+                  <input type="checkbox" id="topicSkipVotes" checked>
+                  <span class="pill-dot" aria-hidden="true"></span>
+                  <span>跳过投票微博</span>
+                </label>
+                <label class="modern-check-pill">
+                  <input type="checkbox" id="topicSkipThird" checked>
+                  <span class="pill-dot" aria-hidden="true"></span>
+                  <span>跳过第3个话题</span>
+                </label>
+              </div>
+              <div class="topic-form-grid-2">
+                <div>
+                  <label class="modal-form-label" style="margin-bottom:3px; display:block;">豁免话题（每行或逗号分隔）</label>
+                  <textarea id="topicSkipTopicsInput" rows="2" class="ui-textarea" placeholder="热知识点&#10;人微阎轻"></textarea>
+                </div>
+                <div>
+                  <label class="modal-form-label" style="margin-bottom:3px; display:block;">正文跳过关键词（每行或逗号分隔）</label>
+                  <textarea id="topicSkipKeywordsInput" rows="2" class="ui-textarea" placeholder="抽奖&#10;前主编"></textarea>
+                </div>
+              </div>
+              <div class="topic-form-grid-3">
+                <div>
+                  <label class="modal-form-label">申请后等待(秒)</label>
+                  <input type="number" id="topicMinWaitSec" class="ui-input" min="15" max="600" value="120">
+                </div>
+                <div>
+                  <label class="modal-form-label">轮询间隔(秒)</label>
+                  <input type="number" id="topicPollIntervalSec" class="ui-input" min="20" max="600" value="60">
+                </div>
+                <div>
+                  <label class="modal-form-label">超时上限(秒)</label>
+                  <input type="number" id="topicMaxWaitSec" class="ui-input" min="60" max="3600" value="600">
+                </div>
+              </div>
+              <button type="button" id="btnSaveTopicPinConfig" class="btn btn-primary btn-sm">保存置顶配置</button>
+            </div>
+          </details>
         </div>
-        <div class="filter-toolbar" style="margin-bottom: 6px;">
-          <div class="filter-chips" id="topicPinFilterChips">
-            <span class="filter-chip active" data-topic-filter="all">全部 (0)</span>
-            <span class="filter-chip" data-topic-filter="active">进行中 (0)</span>
-            <span class="filter-chip" data-topic-filter="done">已完成 (0)</span>
-            <span class="filter-chip" data-topic-filter="error">异常 (0)</span>
-          </div>
-        </div>
-        <div style="margin-bottom: 8px;">
-          <input type="text" id="topicPinSearchInput" class="ui-input" style="height: 28px;" placeholder="🔍 搜索 #话题#、微博链接或正文关键词...">
-        </div>
-        <div class="list-scroll large-list" id="topicPinListContainer" style="max-height: 260px;">
-          <div class="empty-placeholder">暂无话题置顶任务</div>
-        </div>
-      </section>
 
-      <details class="card collapsible-box topic-details-card" id="topicPinSettingsDetails">
-        <summary class="topic-details-summary">
-          <span>⚙️ 主持人资料、过滤规则与等待参数</span>
-          <span class="count-pill">高级配置</span>
-        </summary>
-        <div class="topic-details-body">
-          <div class="topic-form-grid-3">
-            <div>
-              <label class="modal-form-label">本账号昵称</label>
-              <input type="text" id="topicHostAccountName" class="ui-input" placeholder="默认 新浪热点">
+        <div class="topic-col-right">
+          <section class="card topic-queue-card">
+            <div class="section-header">
+              <div class="section-title-group">
+                <span class="section-title">置顶任务队列</span>
+                <span class="count-pill" id="topicPinQueueCount">0 条</span>
+              </div>
+              <div class="section-actions">
+                <button type="button" id="btnRefreshTopicPins" class="btn-xs btn-outline btn-with-icon" title="刷新置顶队列与巡检状态"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.35M13 2.8v2.6h-2.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>刷新</button>
+                <button type="button" id="btnRetryAllErrorTopicPins" class="btn-xs btn-outline" style="display:none;" title="一键重试全部异常任务">重试异常</button>
+                <button type="button" id="btnClearDoneTopicPins" class="btn-xs btn-outline btn-with-icon"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5h10M6.2 4.5V3.2h3.6v1.3M5 4.5l.6 8.2h4.8l.6-8.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>清理已完成</button>
+              </div>
             </div>
-            <div>
-              <label class="modal-form-label">分类</label>
-              <input type="text" id="topicHostCategory" class="ui-input" placeholder="如: 社会">
+            <div class="topic-queue-toolbar">
+              <div class="filter-chips" id="topicPinFilterChips">
+                <span class="filter-chip active" data-topic-filter="all">全部 (0)</span>
+                <span class="filter-chip" data-topic-filter="active">进行中 (0)</span>
+                <span class="filter-chip" data-topic-filter="done">已完成 (0)</span>
+                <span class="filter-chip" data-topic-filter="error">异常 (0)</span>
+              </div>
+              <input type="text" id="topicPinSearchInput" class="ui-input topic-queue-search" placeholder="搜索 #话题#、链接或关键词...">
             </div>
-            <div>
-              <label class="modal-form-label">地区</label>
-              <input type="text" id="topicHostRegion" class="ui-input" placeholder="如: 全国">
+            <div class="list-scroll large-list" id="topicPinListContainer" style="max-height: 280px;">
+              <div class="empty-placeholder">暂无话题置顶任务</div>
             </div>
-          </div>
-          <div class="topic-avatar-row">
-            <span style="font-size:11.5px; color:var(--text-sub); white-space:nowrap;">🖼️ 主持人头像：</span>
-            <input type="file" id="topicHostAvatarInput" accept="image/*" style="font-size:11px; flex:1; min-width:0;">
-            <span id="topicHostAvatarStatus" class="count-pill">未上传</span>
-          </div>
-          <div class="topic-apply-options">
-            <label class="checkbox-label topic-opt-pill"><input type="checkbox" id="topicSkipVotes" checked> 跳过投票微博</label>
-            <label class="checkbox-label topic-opt-pill"><input type="checkbox" id="topicSkipThird" checked> 跳过第3个话题</label>
-          </div>
-          <div class="topic-form-grid-2">
-            <div>
-              <label class="modal-form-label" style="margin-bottom:3px; display:block;">豁免话题（每行或逗号分隔）</label>
-              <textarea id="topicSkipTopicsInput" rows="2" class="ui-textarea" placeholder="热知识点&#10;人微阎轻"></textarea>
-            </div>
-            <div>
-              <label class="modal-form-label" style="margin-bottom:3px; display:block;">正文跳过关键词（每行或逗号分隔）</label>
-              <textarea id="topicSkipKeywordsInput" rows="2" class="ui-textarea" placeholder="抽奖&#10;前主编"></textarea>
-            </div>
-          </div>
-          <div class="topic-form-grid-3">
-            <div>
-              <label class="modal-form-label">申请后等待(秒)</label>
-              <input type="number" id="topicMinWaitSec" class="ui-input" min="15" max="600" value="120">
-            </div>
-            <div>
-              <label class="modal-form-label">轮询间隔(秒)</label>
-              <input type="number" id="topicPollIntervalSec" class="ui-input" min="20" max="600" value="60">
-            </div>
-            <div>
-              <label class="modal-form-label">超时上限(秒)</label>
-              <input type="number" id="topicMaxWaitSec" class="ui-input" min="60" max="3600" value="600">
-            </div>
-          </div>
-          <button type="button" id="btnSaveTopicPinConfig" class="btn btn-primary btn-sm">💾 保存置顶配置</button>
+          </section>
         </div>
-      </details>
+      </div>
     </main>
 
     <!-- 面板 4.5：热搜截图识别写入 -->
@@ -588,7 +600,7 @@
       <section class="card mb-10">
         <div class="section-header" style="margin-bottom: 4px;">
           <div class="section-title-group">
-            <span class="section-title">🔥 热搜识别写入</span>
+            <span class="section-title">热搜识别写入</span>
             <span class="count-pill" id="hsModelSummaryPill">加载中...</span>
           </div>
           <div class="section-actions">
@@ -732,8 +744,9 @@
                 <span>商业</span>
                 <span class="hs-business-tag" id="hsBusinessTag">热点</span>
               </label>
-              <label class="checkbox-label" style="font-size: 11px;" title="开启后识图完立即写入表格；关闭后可先预览修改再确认写表">
+              <label class="modern-check-pill" title="开启后识图完立即写入表格；关闭后可先预览修改再确认写表">
                 <input type="checkbox" id="hsAutoWriteToggle" checked>
+                <span class="pill-dot" aria-hidden="true"></span>
                 <span>自动写入</span>
               </label>
             </div>
@@ -784,61 +797,75 @@
     <main id="panelSettings" class="tab-panel" style="display: none;">
       <!-- 卡片 1：全局发博与安全运行开关 -->
       <section class="card settings-card mb-10">
-        <div class="section-header">
-          <span class="section-title">⚙️ 核心运行与安全策略</span>
+        <div class="section-header" style="margin-bottom: 8px;">
+          <span class="section-title">核心运行与安全策略</span>
           <span class="count-pill">全局生效</span>
         </div>
 
-        <div class="switches-group" style="margin-top: 0; padding-top: 0; border-top: none;">
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">🛠️ 安全演练模式 (调试)</span>
-              <span class="switch-desc" id="dryRunDesc">调试专用：开启后仅验证文档抓取与中台装配，绝不向微博点击发送</span>
+        <div class="topic-bento-grid settings-bento-grid">
+          <label class="topic-bento-tile is-warn" for="dryRunToggle">
+            <div class="topic-bento-top">
+              <span class="topic-bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 18 18" fill="none"><path d="M9 2.2 14.5 4.4v4.3c0 3.3-2.3 5.8-5.5 7.1-3.2-1.3-5.5-3.8-5.5-7.1V4.4L9 2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M6.8 9.1 8.4 10.7 11.4 7.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="dryRunToggle">
+                <span class="slider"></span>
+              </span>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="dryRunToggle">
-              <span class="slider"></span>
-            </label>
-          </div>
+            <div class="topic-bento-title">安全演练模式</div>
+            <div class="topic-bento-desc" id="dryRunDesc">调试专用：仅验证抓取与装配，绝不点击发送</div>
+          </label>
 
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">🔕 静默发布 (免打扰模式)</span>
-              <span class="switch-desc">普通图文在离屏小窗完成发博，不抢占主屏焦点（投票任务自动前台可见）</span>
+          <label class="topic-bento-tile" for="silentModeToggle">
+            <div class="topic-bento-top">
+              <span class="topic-bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 18 18" fill="none"><path d="M9 3a4.2 4.2 0 0 1 4.2 4.2v2.4l1.2 1.9H3.6l1.2-1.9V7.2A4.2 4.2 0 0 1 9 3Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M7.3 13.5a1.8 1.8 0 0 0 3.4 0M3 3l12 12" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="silentModeToggle" checked>
+                <span class="slider"></span>
+              </span>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="silentModeToggle" checked>
-              <span class="slider"></span>
-            </label>
-          </div>
+            <div class="topic-bento-title">静默发布</div>
+            <div class="topic-bento-desc">普通图文离屏小窗发博，不抢占主屏焦点</div>
+          </label>
 
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">⏸️ 定时队列全局总闸</span>
-              <span class="switch-desc">紧急急停开关：开启后所有排程闹钟全部暂停触发</span>
+          <label class="topic-bento-tile is-danger" for="schedulePauseToggle">
+            <div class="topic-bento-top">
+              <span class="topic-bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.3" stroke="currentColor" stroke-width="1.45"/><path d="M7.2 6.5v5M10.8 6.5v5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="schedulePauseToggle">
+                <span class="slider"></span>
+              </span>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="schedulePauseToggle">
-              <span class="slider"></span>
-            </label>
-          </div>
+            <div class="topic-bento-title">定时队列总闸</div>
+            <div class="topic-bento-desc">紧急急停：开启后暂停全部排程闹钟触发</div>
+          </label>
 
-          <div class="switch-row">
-            <div class="switch-label-group">
-              <span class="switch-title">🔓 临时放行同文案重发 (跳过防重锁)</span>
-              <span class="switch-desc">开启后允许跳过15分钟台账锁与12小时同文案拦截（仅建议核实未发后临时开启，用完请关闭）</span>
+          <label class="topic-bento-tile is-warn" for="allowDuplicateBypassToggle">
+            <div class="topic-bento-top">
+              <span class="topic-bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 18 18" fill="none"><rect x="4" y="8" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.45"/><path d="M6.3 8V5.8a2.7 2.7 0 0 1 5.1-1.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+              </span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="allowDuplicateBypassToggle">
+                <span class="slider"></span>
+              </span>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="allowDuplicateBypassToggle">
-              <span class="slider"></span>
-            </label>
-          </div>
+            <div class="topic-bento-title">临时放行重发</div>
+            <div class="topic-bento-desc">跳过15分并发锁与12小时同文案防重拦截</div>
+          </label>
+        </div>
 
-          <div class="switch-row custom-bg-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+        <div class="switches-group" style="margin-top: 2px; padding-top: 8px;">
+          <div class="switch-row custom-bg-row" style="flex-direction: column; align-items: stretch; gap: 8px; padding-top: 0;">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
               <div class="switch-label-group">
-                <span class="switch-title">自定义背景（纯色 / 壁纸）</span>
-                <span class="switch-desc">选择高级低饱和纯色，或上传本地壁纸实时开启液态玻璃模式</span>
+                <span class="switch-title">外观主题与背景</span>
+                <span class="switch-desc">选择主题风格、莫兰迪纯色圆点，或上传本地壁纸</span>
               </div>
               <div class="custom-bg-controls">
                 <input type="file" id="customBgFileInput" accept="image/png,image/jpeg,image/webp" style="display: none;">
@@ -848,12 +875,15 @@
               </div>
             </div>
             <div class="bg-swatch-row" id="bgSwatchRow">
-              <button type="button" class="bg-swatch active" data-bg-color="" style="background:#F0F2F8;" title="冰川冷白（默认）"><span>冷白</span></button>
-              <button type="button" class="bg-swatch" data-bg-color="#F3EFEA" style="background:#F3EFEA;" title="燕麦暖白"><span>燕麦</span></button>
-              <button type="button" class="bg-swatch" data-bg-color="#E8EFEA" style="background:#E8EFEA;" title="晨雾鼠尾草绿"><span>鼠尾草</span></button>
-              <button type="button" class="bg-swatch" data-bg-color="#EAF0F6" style="background:#EAF0F6;" title="海盐浅雾蓝"><span>海盐雾</span></button>
-              <button type="button" class="bg-swatch" data-bg-color="#EFEDF5" style="background:#EFEDF5;" title="烟紫丁香灰"><span>烟紫雾</span></button>
-              <button type="button" class="bg-swatch" data-bg-color="#F1ECE4" style="background:#F1ECE4;" title="暖砂米杏"><span>暖砂</span></button>
+              <button type="button" class="bg-swatch" data-bg-color="__classic__" style="background:#F7F6F3;" title="最初的经典极简暖白 + 哑光黑曜原版设计"><span>经典原版</span></button>
+              <button type="button" class="bg-swatch bg-swatch-dark" data-bg-color="__dark__" style="background:#1A1E27;color:#E5E7EB;border-color:rgba(255,255,255,0.2);" title="护眼深邃暗色模式"><span>暗色</span></button>
+              <span class="bg-swatch-divider" aria-hidden="true"></span>
+              <button type="button" class="bg-swatch is-dot active" data-bg-color="" style="background:#E9EDF7;" title="冰川冷白（默认）" aria-label="冰川冷白"></button>
+              <button type="button" class="bg-swatch is-dot" data-bg-color="#F3EFEA" style="background:#EBE3D9;" title="燕麦暖白" aria-label="燕麦暖白"></button>
+              <button type="button" class="bg-swatch is-dot" data-bg-color="#E8EFEA" style="background:#D8E7DC;" title="晨雾鼠尾草绿" aria-label="晨雾鼠尾草绿"></button>
+              <button type="button" class="bg-swatch is-dot" data-bg-color="#EAF0F6" style="background:#D8E5F2;" title="海盐浅雾蓝" aria-label="海盐浅雾蓝"></button>
+              <button type="button" class="bg-swatch is-dot" data-bg-color="#EFEDF5" style="background:#E3DEF0;" title="烟紫丁香灰" aria-label="烟紫丁香灰"></button>
+              <button type="button" class="bg-swatch is-dot" data-bg-color="#F1ECE4" style="background:#E7DDD0;" title="暖砂米杏" aria-label="暖砂米杏"></button>
               <label class="bg-swatch-picker" title="自选任意纯色">
                 <input type="color" id="customBgColorPicker" value="#F0F2F8">
                 <span>自选</span>
@@ -866,7 +896,7 @@
       <!-- 卡片 2：任务解析过滤词库 -->
       <section class="card filter-words-card mb-10">
         <div class="section-header">
-          <span class="section-title">🧹 任务解析过滤清理词库</span>
+          <span class="section-title">任务解析过滤清理词库</span>
           <span class="count-pill">自动剔除</span>
         </div>
         <p style="font-size: 11px; color: var(--text-sub); margin-bottom: 6px;">解析群聊派单时，自动剔除以下干扰口癖（每行一个，正文原样保留）：</p>
@@ -877,16 +907,16 @@
       <section class="card accounts-manage-card mb-10">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">👤 支持的发布账号管理</span>
+            <span class="section-title">支持的发布账号管理</span>
             <span class="count-pill" id="supportedAccountsCountBadge">0 个账号</span>
           </div>
           <div class="section-actions">
-            <button id="btnResetDefaultAccounts" class="btn-xs btn-outline">🔄 恢复默认</button>
+            <button id="btnResetDefaultAccounts" class="btn-xs btn-outline">恢复默认</button>
           </div>
         </div>
 
         <div class="notice-banner info">
-          <span>💡 列出当前支持任务解析与发博的账号；删除已下线账号可避免解析抽号、发博及写回文档出错</span>
+          <span>列出当前支持任务解析与发博的账号；删除已下线账号可避免解析抽号、发博及写回文档出错</span>
         </div>
 
         <div class="form-row" style="gap: 6px; margin-bottom: 8px;">
@@ -902,17 +932,17 @@
       <section class="card accounts-card">
         <div class="section-header">
           <div class="section-title-group">
-            <span class="section-title">🏷️ 账号别名智能映射</span>
+            <span class="section-title">账号别名智能映射</span>
             <span class="count-pill" id="aliasCountBadge">0 个映射</span>
           </div>
           <div class="section-actions">
-            <button id="btnResetDefaultAliases" class="btn-xs btn-outline">🔄 恢复默认</button>
+            <button id="btnResetDefaultAliases" class="btn-xs btn-outline">恢复默认</button>
             <button id="btnAddAliasRow" class="btn-xs btn-primary">＋ 新增映射</button>
           </div>
         </div>
 
         <div class="notice-banner info">
-          <span>💡 解决表格简称（如 <code>BOOM</code>）与中台全称（如 <code>BOOM视频</code>）不一致问题</span>
+          <span>解决表格简称（如 <code>BOOM</code>）与中台全称（如 <code>BOOM视频</code>）不一致问题</span>
         </div>
 
         <div class="quick-chips-row mb-10" id="quickAliasChips">
@@ -931,17 +961,17 @@
       <!-- 卡片 5：全套配置备份与团队同步 -->
       <section class="card" style="margin-top: 10px;">
         <div class="section-header">
-          <span class="section-title">📦 配置备份与团队同步</span>
+          <span class="section-title">配置备份与团队同步</span>
           <span class="count-pill">JSON</span>
         </div>
         <div class="notice-banner info" style="margin-bottom: 8px;">
-          <span>💡 一键导出或导入文档卡槽、发布账号、别名映射、话题置顶与热搜大模型配置（不含发博记录与排程队列）</span>
+          <span>一键导出或导入文档卡槽、发布账号、别名映射、话题置顶与热搜大模型配置（不含发博记录与排程队列）</span>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-          <button type="button" id="btnExportAllConfig" class="btn-sm btn-outline">⬇️ 导出配置 JSON</button>
-          <button type="button" id="btnCopyAllConfig" class="btn-sm btn-outline">📋 复制配置</button>
-          <button type="button" id="btnImportAllConfig" class="btn-sm btn-primary">⬆️ 导入配置 JSON</button>
-          <button type="button" id="btnExportDiagnosticBundle" class="btn-sm btn-outline" title="导出已自动脱敏 API Key 与密钥的诊断包 JSON，方便排查问题">🩺 导出脱敏诊断包</button>
+          <button type="button" id="btnExportAllConfig" class="btn-sm btn-outline">导出配置 JSON</button>
+          <button type="button" id="btnCopyAllConfig" class="btn-sm btn-outline">复制配置</button>
+          <button type="button" id="btnImportAllConfig" class="btn-sm btn-primary">导入配置 JSON</button>
+          <button type="button" id="btnExportDiagnosticBundle" class="btn-sm btn-outline" title="导出已自动脱敏 API Key 与密钥的诊断包 JSON，方便排查问题">导出脱敏诊断包</button>
           <input type="file" id="importAllConfigInput" accept="application/json,.json" style="display: none;">
         </div>
       </section>

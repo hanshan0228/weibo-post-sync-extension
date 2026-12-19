@@ -326,7 +326,7 @@ function stripAvatarPrefixTokens(text) {
     const isFuzzyAffix = head.length === 2
       && rest.length >= 4
       && (headChars.some((c) => rest.slice(0, 2).includes(c)) || headChars.some((c) => rest.slice(-2).includes(c)));
-    const isSingleIcon = head.length === 1 && rest.length >= 3;
+    const isSingleIcon = head.length === 1 && parts[1].length >= 2 && rest.length >= 3;
     if (isSub || isOfficialRest || isFuzzyAffix || isSingleIcon) {
       parts.shift();
       continue;
@@ -1286,7 +1286,6 @@ function parseHotsearchOcrLines(lines) {
     .join("|");
   const boardPatterns = [
     new RegExp(`(${verticalBoardGroup})\\s*(?:榜最高位置|榜第\\s*\\d+\\s*位|榜|[·•]?\\s*第\\s*\\d+\\s*位|[·•\\s]?T[O0DQ]P\\s*(?:\\d+|[Il|])(?:\\s*[>›》])?)`, "i"),
-    new RegExp(`话题分类\\s*[:：]?\\s*(${verticalBoardGroup})`, "i"),
   ];
   if (!boardType) {
     for (const re of boardPatterns) {
@@ -1301,7 +1300,7 @@ function parseHotsearchOcrLines(lines) {
   if (!boardType && !hasRising) {
     for (let i = 0; i < Math.min(ordered.length, 14); i++) {
       const rawLine = ordered[i].text.replace(/[#＃][^#＃\r\n]{1,80}[#＃]?/g, " ").trim();
-      if (!rawLine || rawLine.length > 28 || hasSentencePunct(rawLine)) continue;
+      if (!rawLine || rawLine.length > 28 || hasSentencePunct(rawLine) || /话题分类/.test(rawLine)) continue;
       const sameRowCount = ordered.filter((o) => Math.abs(o.top - ordered[i].top) <= 14 && navWordsRe.test(o.text)).length;
       if (sameRowCount >= 2) continue;
       for (const [kw, std] of HOTSEARCH_BOARD_TYPE_KEYWORDS) {
@@ -1323,6 +1322,8 @@ function parseHotsearchOcrLines(lines) {
     )
     || /登上微博热搜|登上热搜|已上热搜|热搜榜/.test(badgeCompact);
 
+  const isDataDetail = /数据详情|数据总览/.test(badgeText);
+
   return {
     topic: topic || null,
     board_type: hasRising ? null : (boardType || null),
@@ -1330,6 +1331,7 @@ function parseHotsearchOcrLines(lines) {
     has_rising: hasRising,
     has_hotsearch: hasHotsearch,
     notice: false,
+    ...(isDataDetail ? { is_data_detail: true } : {}),
   };
 }
 
@@ -1377,6 +1379,8 @@ async function cropTopRegionForFastOcr(imageDataUrl, cropRatio = 0.52) {
 
 function isFastCropResultComplete(raw) {
   if (!raw || typeof raw !== "object") return false;
+  // 「数据详情」页的热搜记录卡片在下半屏（60%~70%），必须强制回退全图识别
+  if (raw.is_data_detail) return false;
   if (raw.notice) {
     return Boolean(raw.notice_topic && raw.notice_host);
   }
