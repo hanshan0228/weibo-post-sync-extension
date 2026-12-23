@@ -1089,7 +1089,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function updatePipelineControls(isRunning) {
     pipelineRunning = isRunning;
-    btnStart.disabled = isRunning;
+    // 方案 A 支持自动排队：运行期间不再锁死发布/扫描/加定时入口，仅控制停止按钮可见性
+    btnStart.disabled = false;
     btnStop.disabled = !isRunning;
     btnStop.style.display = isRunning ? "" : "none";
     if (!isRunning) {
@@ -1100,9 +1101,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       btnGlobalStop.disabled = !isRunning;
       if (!isRunning) btnGlobalStop.textContent = "⏹ 停止任务";
     }
-    btnScanTasks.disabled = isRunning;
-    if (btnParserRunNow) btnParserRunNow.disabled = isRunning || parsedTaskGroups.length === 0;
-    if (btnParserToSchedule) btnParserToSchedule.disabled = isRunning || parsedTaskGroups.length === 0;
+    btnScanTasks.disabled = false;
+    if (btnParserRunNow) btnParserRunNow.disabled = parsedTaskGroups.length === 0;
+    if (btnParserToSchedule) btnParserToSchedule.disabled = parsedTaskGroups.length === 0;
   }
 
   async function refreshPipelineControls() {
@@ -1242,8 +1243,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (parserCountBadge) {
           parserCountBadge.textContent = `已解析 ${parsedTaskGroups.length} 条任务`;
         }
-        if (btnParserToSchedule) btnParserToSchedule.disabled = pipelineRunning || parsedTaskGroups.length === 0;
-        if (btnParserRunNow) btnParserRunNow.disabled = pipelineRunning || parsedTaskGroups.length === 0;
+        if (btnParserToSchedule) btnParserToSchedule.disabled = parsedTaskGroups.length === 0;
+        if (btnParserRunNow) btnParserRunNow.disabled = parsedTaskGroups.length === 0;
       }
       if (parsedTaskGroups.length > 0 && taskParserInput) {
         taskParserInput.style.display = "none";
@@ -1854,7 +1855,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (err) {
       appendLog(`扫描通信失败: ${err.message}`, "error");
     } finally {
-      btnScanTasks.disabled = pipelineRunning;
+      btnScanTasks.disabled = false;
       btnScanTasks.textContent = "🔍 重新扫描全部文档";
     }
   }
@@ -3125,7 +3126,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           taskIds: targets.map((t) => t.id),
         });
         if (resp && resp.ok) {
-          appendLog(`已成功触发 ${targets.length} 条任务批量立即发布！`, "success");
+          if (resp.res?.deferred) {
+            appendLog(`当前有任务执行中，已将 ${targets.length} 条任务加入排队队列（第 ${resp.res.queuePosition || 1} 位），完成后将自动发布！`, "info");
+          } else {
+            appendLog(`已成功触发 ${targets.length} 条任务批量立即发布！`, "success");
+          }
           selectedSchedIds.clear();
           refreshScheduleQueue();
         } else {
@@ -3490,12 +3495,25 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       if (t.status === "done") {
         const pendingReceipt = Boolean(t.submittedWithoutReceipt && !t.postUrl && !t.scatterPublish);
-        statusClass = t.preparedOnly || t.dryRun !== false ? "pending" : (t.scatterPublish || t.writeBackOk ? "done" : (pendingReceipt || t.writeBackError) ? "error" : "done");
-        statusText = t.preparedOnly ? "待人工发送" : t.dryRun !== false ? "演练完成" : t.scatterPublish ? "散列已提交" : (t.writeBackOk ? "已发布" : pendingReceipt ? "待核对回执" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
+        const asyncWbPending = Boolean(t.writeBackPending && !t.writeBackOk && !t.writeBackError);
+        statusClass = t.preparedOnly || t.dryRun !== false
+          ? "pending"
+          : (t.scatterPublish || t.writeBackOk ? "done" : asyncWbPending ? "firing" : (pendingReceipt || t.writeBackError) ? "error" : "done");
+        statusText = t.preparedOnly
+          ? "待人工发送"
+          : t.dryRun !== false
+            ? "演练完成"
+            : t.scatterPublish
+              ? "散列已提交"
+              : (t.writeBackOk ? "已发布" : asyncWbPending ? "已发布（回写中...）" : pendingReceipt ? "待核对回执" : t.writeBackError ? "发布成功（回写失败）" : "已发布");
         countdownHtml = "";
       } else if (t.status === "firing") {
         statusClass = "firing";
         statusText = "发布中...";
+        countdownHtml = "";
+      } else if ((t.status === "pending" || t.status === "error") && t.queuedImmediate) {
+        statusClass = "firing";
+        statusText = "排队中...";
         countdownHtml = "";
       } else if (t.status === "error") {
         statusClass = "error";
@@ -3573,12 +3591,14 @@ document.addEventListener("DOMContentLoaded", async () => {
             </div>
             <div class="sched-card-actions">
               ${(t.status === "pending" || t.status === "error") ? `
-                <button type="button" class="sched-btn-clean primary btn-fire-now" data-id="${safeTaskId}">立即发布</button>
+                ${t.queuedImmediate
+                  ? `<button type="button" class="sched-btn-clean btn-fire-now" data-id="${safeTaskId}" disabled title="已在排队队列中，前序任务完成后自动执行">排队中</button>`
+                  : `<button type="button" class="sched-btn-clean primary btn-fire-now" data-id="${safeTaskId}">立即发布</button>`}
                 <button type="button" class="sched-btn-clean btn-delay-10" data-id="${safeTaskId}" title="顺延10分钟">+10分</button>
                 <button type="button" class="sched-btn-clean btn-edit-task" data-id="${safeTaskId}">编辑</button>
                 <button type="button" class="sched-btn-clean danger btn-cancel-sched" data-id="${safeTaskId}">取消</button>
               ` : ""}
-              ${(t.status === "done" && t.postUrl && !t.writeBackOk && t.dryRun === false && !t.preparedOnly && t.targetCell && t.targetCell !== "-" && t.docUrl) ? `
+              ${(t.status === "done" && t.postUrl && !t.writeBackOk && !t.writeBackPending && t.dryRun === false && !t.preparedOnly && t.targetCell && t.targetCell !== "-" && t.docUrl) ? `
                 <button type="button" class="sched-btn-clean primary btn-retry-writeback" data-id="${safeTaskId}">补写文档</button>
               ` : ""}
               ${t.status === "done" ? `
@@ -3681,6 +3701,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         try {
           const resp = await chrome.runtime.sendMessage({ action: "FIRE_SCHEDULE_NOW", taskId: id });
           if (!resp?.ok) throw new Error(resp?.error || "触发立即发布失败");
+          if (resp.res?.deferred) {
+            appendLog(`当前有任务执行中，任务 [${id}] 已加入排队队列（第 ${resp.res.queuePosition || 1} 位），完成后自动发布`, "info");
+          }
           await refreshScheduleQueue();
         } catch (err) {
           appendLog(`立即发布失败: ${err.message}`, "error");
@@ -4091,7 +4114,12 @@ document.addEventListener("DOMContentLoaded", async () => {
         const fired = await chrome.runtime.sendMessage({ action: "FIRE_SCHEDULE_NOW", taskId: taskId });
         if (!fired?.ok) throw new Error(fired?.error || "触发立即发布失败");
         closeEditScheduleModal();
-        appendLog(`已触发任务: [${taskId}]`, "info");
+        appendLog(
+          fired.res?.deferred
+            ? `任务 [${taskId}] 已加入排队队列（第 ${fired.res.queuePosition || 1} 位），前序任务完成后自动发布`
+            : `已触发任务: [${taskId}]`,
+          "info"
+        );
         refreshScheduleQueue();
       } catch (err) {
         appendLog(`触发立即发布异常: ${err.message}`, "error");
@@ -4362,6 +4390,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             ? (result.manualImagesRequired ? "📝 投票已装配，配图需人工补传" : "📝 投票已装配，待人工发送")
             : result.dryRun ? "🛡️ 演练完成，未发布或写回"
             : result.writeBackOk ? `✅ ${result.targetCell} 已写回`
+            : result.writeBackPending ? "⏳ 已发布，异步回写中..."
             : result.writeBackError ? "⚠️ 已发布，回写失败"
             : "✅ 已发布，未写回";
           if (result.writeBackError) doneTag.title = result.writeBackError;
@@ -4405,8 +4434,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     saveSlotsConfig();
 
-    updatePipelineControls(true);
-    syncProgressUI("正在启动多文档同步流水线...", 5, true);
+    const wasAlreadyRunning = pipelineRunning;
+    btnStart.disabled = true;
+    if (!wasAlreadyRunning) {
+      updatePipelineControls(true);
+      btnStart.disabled = true;
+      syncProgressUI("正在启动多文档同步流水线...", 5, true);
+    }
 
     try {
       const resp = await chrome.runtime.sendMessage({
@@ -4426,7 +4460,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (resp && resp.ok) {
-        appendLog(`处理完成: ${formatPipelineSummary(resp.summary)}`, "success");
+        if (resp.queued) {
+          appendLog(`已加入排队队列（第 ${resp.queuePosition || 1} 位），前序任务完成后将自动开始发布`, "info");
+        } else {
+          appendLog(`处理完成: ${formatPipelineSummary(resp.summary)}`, "success");
+        }
       } else {
         appendLog(`流水线报错: ${resp?.error || "未知异常"}`, "error");
       }
@@ -4556,6 +4594,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!item || item.mode !== "真实发布") return false;
     if (item.submittedWithoutReceipt && !item.postUrl) return true;
     const needsDocWriteBack = Boolean(item.docUrl && item.targetCell && item.targetCell !== "-");
+    if (item.writeBackPending && !item.writeBackError) return false;
     return Boolean(needsDocWriteBack && item.postUrl && !item.writeBackOk);
   }
 
@@ -4713,7 +4752,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const copyBtnHtml = copyLine
         ? `<button type="button" class="sched-btn-clean btn-copy-ledger-item" data-idx="${idx}" title="复制账号名和博文链接">账号+链接</button>`
         : "";
-      const canRetryWriteBack = item.mode === "真实发布" && item.postUrl && !item.writeBackOk && item.targetCell && item.targetCell !== "-" && item.docUrl;
+      const canRetryWriteBack = item.mode === "真实发布" && item.postUrl && !item.writeBackOk && !(item.writeBackPending && !item.writeBackError) && item.targetCell && item.targetCell !== "-" && item.docUrl;
       const retryCellVal = (item.id && savedRetryCells.has(item.id)) ? savedRetryCells.get(item.id) : item.targetCell;
       const retryWriteBackBtnHtml = canRetryWriteBack
         ? `<input type="text" class="doc-slot-col-input ledger-retry-cell" data-idx="${idx}" data-ledger-id="${escapeHtml(item.id || "")}" maxlength="8" value="${escapeHtml(retryCellVal)}" title="可修改补写单元格（如 H9）" style="width:40px;"><button type="button" class="sched-btn-clean primary btn-retry-ledger-writeback" data-idx="${idx}">补写文档</button>`
@@ -4728,7 +4767,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         : "";
       const writeBackWarnHtml = (!item.writeBackOk && item.writeBackError)
         ? `<div style="font-size:11px;color:#92400E;background:#FFFBEB;padding:4px 8px;border-radius:4px;border:1px solid #FDE68A;">回写失败原因: ${escapeHtml(item.writeBackError)}</div>`
-        : "";
+        : (!item.writeBackOk && item.writeBackPending)
+          ? `<div style="font-size:11px;color:#1D4ED8;background:#EFF6FF;padding:4px 8px;border-radius:4px;border:1px solid #BFDBFE;">⏳ 后台正在异步回写云文档 ${escapeHtml(item.targetCell || "")}...</div>`
+          : "";
       const isDoc = isLedgerDocSource(item);
       const sourceBadgeHtml = `<span class="ledger-source-pill ${isDoc ? "is-doc" : "is-parser"}">${isDoc ? "云文档" : "任务解析"}</span>`;
       const rawDocName = String(item.docName || "").trim();
@@ -6558,8 +6599,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       parserCountBadge.textContent = parsedTaskGroups.length > 0 ? `已解析 ${parsedTaskGroups.length} 条任务` : "尚未解析";
       if (parsedTaskGroups.length === 0) parserCountBadge.title = "";
     }
-    if (btnParserToSchedule) btnParserToSchedule.disabled = pipelineRunning || parsedTaskGroups.length === 0;
-    if (btnParserRunNow) btnParserRunNow.disabled = pipelineRunning || parsedTaskGroups.length === 0;
+    if (btnParserToSchedule) btnParserToSchedule.disabled = parsedTaskGroups.length === 0;
+    if (btnParserRunNow) btnParserRunNow.disabled = parsedTaskGroups.length === 0;
     if (btnParserApplySharedImages) {
       btnParserApplySharedImages.style.display = parserSharedImages.length > 0 && parsedTaskGroups.length > 0 ? "inline-flex" : "none";
     }
@@ -7079,9 +7120,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       imgUrls: sanitizeImgUrlsList(t.imgUrls),
     }));
 
+    const wasAlreadyRunning = pipelineRunning;
     btnParserRunNow.disabled = true;
-    updatePipelineControls(true);
-    syncProgressUI(`正在启动任务解析发布 (${parsedTaskGroups.length} 条)...`, 5, true);
+    if (!wasAlreadyRunning) {
+      updatePipelineControls(true);
+      btnParserRunNow.disabled = true;
+      syncProgressUI(`正在启动任务解析发布 (${parsedTaskGroups.length} 条)...`, 5, true);
+    }
     appendLog(`🚀 开始批量执行任务解析生成的 ${parsedTaskGroups.length} 条任务 [${isDryRun ? "安全演练" : "真实发布"}${allowDupOnce ? " | 本次放行重发" : ""}]...`, "info");
 
     try {
@@ -7110,7 +7155,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
           renderParsedTasksPreview();
         }
-        appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
+        if (resp.queued) {
+          appendLog(`任务解析批次已加入排队队列（第 ${resp.queuePosition || 1} 位），前序任务完成后将自动发布！`, "info");
+        } else {
+          appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
+        }
       } else {
         const errMsg = String(resp?.error || "未知异常");
         const dupMatch = errMsg.match(/账号 \[([^\]]+)\] 12小时内已发布过相同文案/);
@@ -7180,7 +7229,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   function formatPipelineSummary(summary = {}) {
-    return `已处理 ${summary.processed ?? summary.published ?? 0} 条：真实发布 ${summary.published || 0} 条，演练 ${summary.rehearsed || 0} 条，投票待人工发送 ${summary.prepared || 0} 条，文档写回 ${summary.writtenBack || 0} 条`;
+    const asyncNote = Number(summary.queuedWriteBacks) > 0 ? `（后台异步回写中 ${summary.queuedWriteBacks} 条）` : "";
+    return `已处理 ${summary.processed ?? summary.published ?? 0} 条：真实发布 ${summary.published || 0} 条，演练 ${summary.rehearsed || 0} 条，投票待人工发送 ${summary.prepared || 0} 条，文档写回 ${summary.writtenBack || 0} 条${asyncNote}`;
   }
 
   function escapeHtml(str) {

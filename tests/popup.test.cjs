@@ -264,16 +264,17 @@ test('手动话题置顶回车重入被同步拦截，失败后释放守卫', as
   await retry;
 });
 
-test('后台定时任务启动广播同步启用停止按钮并禁用启动入口', async () => {
+test('后台定时任务启动广播同步启用停止按钮，并保持发布入口可排队提交（方案A）', async () => {
   const app = await loadPopup();
+  app.api.setParsedTasks([{ account: '虚构账号', content: '隔离文案', poll: null }]);
   for (const fn of app.messages) fn({ action: 'PIPELINE_PROGRESS', payload: { stage: '定时执行', percentage: 30, isRunning: true } });
   assert.equal(app.elements.get('btnStop').disabled, false);
   for (const id of ['btnStart', 'btnScanTasks', 'btnParserRunNow', 'btnParserToSchedule']) {
-    assert.equal(app.elements.get(id).disabled, true, id);
+    assert.equal(app.elements.get(id).disabled, false, id);
   }
 });
 
-test('初始化已运行的任务结束后所有运行按钮复位', async () => {
+test('初始化已运行的任务结束后停止按钮复位', async () => {
   const app = await loadPopup({}, { GET_PIPELINE_STATUS: { ok: true, state: { isRunning: true, stage: '发布中', percentage: 50 } } });
   assert.equal(app.elements.get('btnStop').disabled, false);
   for (const fn of app.messages) fn({ action: 'PIPELINE_PROGRESS', payload: { stage: '完成', percentage: 100, isRunning: false } });
@@ -283,15 +284,15 @@ test('初始化已运行的任务结束后所有运行按钮复位', async () =>
   assert.equal(app.elements.get('btnParserRunNow').disabled, true);
 });
 
-test('解析预览不能在流水线运行中重新启用执行按钮，结束后恢复', async () => {
+test('解析预览在流水线运行中仍允许排队提交，且不丢失停止入口', async () => {
   const app = await loadPopup();
   const tasks = [{ account: '虚构账号', content: '隔离文案', poll: null }];
   app.api.setParsedTasks(tasks);
   assert.equal(app.elements.get('btnParserRunNow').disabled, false);
   for (const fn of app.messages) fn({ action: 'PIPELINE_PROGRESS', payload: { stage: '运行', percentage: 30, isRunning: true } });
   app.api.setParsedTasks(tasks);
-  assert.equal(app.elements.get('btnParserRunNow').disabled, true);
-  assert.equal(app.elements.get('btnParserToSchedule').disabled, true);
+  assert.equal(app.elements.get('btnParserRunNow').disabled, false);
+  assert.equal(app.elements.get('btnParserToSchedule').disabled, false);
   for (const fn of app.messages) fn({ action: 'PIPELINE_PROGRESS', payload: { stage: '停止中', percentage: 30, isRunning: true } });
   assert.equal(app.elements.get('btnStop').disabled, false);
   for (const fn of app.messages) fn({ action: 'PIPELINE_PROGRESS', payload: { stage: '已停止', percentage: 30, isRunning: false } });
@@ -307,8 +308,8 @@ test('后台拒绝重复启动后仍保留已有流水线的停止入口', async
   app.api.setParsedTasks([{ account: '虚构账号', content: '隔离文案', poll: null }]);
   await app.elements.get('btnParserRunNow').click();
   assert.equal(app.elements.get('btnStop').disabled, false);
-  assert.equal(app.elements.get('btnStart').disabled, true);
-  assert.equal(app.elements.get('btnParserRunNow').disabled, true);
+  assert.equal(app.elements.get('btnStart').disabled, false);
+  assert.equal(app.elements.get('btnParserRunNow').disabled, false);
 });
 
 test('恢复关闭的静默模式，不在初始化时变回开启', async () => {
@@ -2380,6 +2381,62 @@ test('任务解析将「中号」默认视为「小号」，支持「大号+3中
   assert.equal(tasks2.length, 5);
   assert.equal(tasks2.some((t) => t.account === '新浪热点'), false);
   assert.equal(tasks2.every((t) => t.scatterPublish === true), true);
+});
+
+test('方案A+C：排队返回正确提示、formatPipelineSummary 显示异步回写计数、异步回写中状态不误判异常', async () => {
+  const app = await loadPopup(
+    {
+      scheduledTasks: [
+        {
+          id: 'sched_queued_ui',
+          account: '新浪热点',
+          content: '排队中的文案',
+          status: 'pending',
+          queuedImmediate: true,
+          fireAtTimestamp: Date.now() + 60000,
+        },
+        {
+          id: 'sched_async_wb',
+          account: '新浪热点',
+          content: '异步回写中文案',
+          status: 'done',
+          dryRun: false,
+          postUrl: 'https://weibo.com/123456/AsyncWb1',
+          docUrl: 'https://docs.qq.com/sheet/MOCK',
+          targetCell: 'H4',
+          writeBackOk: false,
+          writeBackPending: true,
+          writeBackError: '',
+          fireAtTimestamp: Date.now() - 10000,
+        },
+      ],
+    },
+    {
+      START_PIPELINE: { ok: true, queued: true, queuePosition: 2, queueLength: 2 },
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: true, stage: '发布中', percentage: 40 }, queueLength: 2, asyncWriteBackPending: 1 },
+    }
+  );
+
+  const summaryText = app.api.formatPipelineSummary({ processed: 2, published: 2, rehearsed: 0, prepared: 0, writtenBack: 0, queuedWriteBacks: 2 });
+  assert.match(summaryText, /后台异步回写中 2 条/);
+
+  const errorChip = app.schedFilterChips.find((c) => c.dataset.filter === 'error');
+  assert.equal(errorChip.textContent, '异常 (0)');
+
+  const pendingHtml = app.elements.get('schedListContainer').children.map((c) => c.innerHTML).join('\n');
+  assert.match(pendingHtml, /排队中\.\.\./);
+
+  const allChip = app.schedFilterChips.find((c) => c.dataset.filter === 'all');
+  await allChip.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  const allHtml = app.elements.get('schedListContainer').children.map((c) => c.innerHTML).join('\n');
+  assert.match(allHtml, /排队中\.\.\./);
+  assert.match(allHtml, /已发布（回写中\.\.\.）/);
+  assert.doesNotMatch(allHtml, /btn-retry-writeback/);
+
+  app.api.setParsedTasks([{ account: '新浪热点', content: '排队测试文案', poll: null }]);
+  await app.elements.get('btnParserRunNow').click();
+  assert.ok(app.elements.get('logWindow').children.some((node) => node.textContent.includes('已加入排队队列（第 2 位）')));
 });
 
 

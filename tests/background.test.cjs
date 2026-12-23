@@ -335,12 +335,17 @@ test('切换演练模式只更新pending，保留完成历史与运行中任务'
   assert.equal(response.ok, true); assert.equal(h.data.dryRun, false);
   assert.deepEqual(h.data.scheduledTasks.map(t => t.dryRun), [false, true, true]);
 });
-test('并发立即发布被排他预订阻断，不抢占或丢失任务', async () => {
+test('并发立即发布自动排队（方案A），不抢占前序任务且防重复入队', async () => {
   const h = harness({ scheduledTasks: [{ ...task, id: 'a', status: 'pending' }, { ...task, id: 'b', status: 'pending' }] });
   h.run('startPipeline = () => new Promise(() => {});');
-  await h.run(`handleFireScheduleNow('a')`);
-  await assert.rejects(h.run(`handleFireScheduleNow('b')`), /正在执行/);
+  const firstRes = await h.run(`handleFireScheduleNow('a')`);
+  assert.equal(firstRes.deferred, false);
+  const secondRes = await h.run(`handleFireScheduleNow('b')`);
+  assert.equal(secondRes.deferred, true);
+  assert.equal(secondRes.queuePosition, 1);
   assert.equal(h.data.scheduledTasks[1].status, 'pending');
+  assert.equal(h.data.scheduledTasks[1].queuedImmediate, true);
+  await assert.rejects(h.run(`handleFireScheduleNow('b')`), /已在排队队列中/);
 });
 test('执行中任务不允许被单条删除、批量删除或清空', async () => {
   const h = harness({ scheduledTasks: [{ ...task, id: 'running', status: 'firing' }] });
@@ -3374,6 +3379,173 @@ test('钉钉后台写入页与静默发博托管页空闲闹钟回收：忙碌/�
   assert.equal(activeRes.reason, 'user_active');
   assert.deepEqual(removedTabs, [921, 922]);
   assert.ok(alarms.some((a) => a.name === 'silentWeiboTabCleanup'));
+});
+
+test('方案A：前序任务完成后自动按 FIFO 顺序推进排队的立即发布与手动任务', async () => {
+  const h = harness({
+    scheduledTasks: [
+      { ...task, id: 'sched_q1', status: 'pending', content: '排队任务1' },
+      { ...task, id: 'sched_q2', status: 'pending', content: '排队任务2' },
+    ],
+  });
+  h.run(`
+    globalThis.__runOrder = [];
+    globalThis.__releaseFirst = null;
+    startPipeline = async (config) => {
+      const tag = (config.selectedTasks && config.selectedTasks[0]?.id) || (config.selectedTasks && config.selectedTasks[0]?.content) || 'manual';
+      globalThis.__runOrder.push(tag);
+      if (tag === 'sched_q1') {
+        await new Promise((resolve) => { globalThis.__releaseFirst = resolve; });
+      }
+      return { processed: 1, published: 1, writtenBack: 0, queuedWriteBacks: 0, dryRun: false };
+    };
+  `);
+
+  const r1 = await h.run(`handleFireScheduleNow('sched_q1')`);
+  assert.equal(r1.deferred, false);
+  await new Promise((r) => setImmediate(r));
+
+  const r2 = await h.run(`handleFireScheduleNow('sched_q2')`);
+  assert.equal(r2.deferred, true);
+  assert.equal(r2.queuePosition, 1);
+
+  const r3 = await h.send({ action: 'START_PIPELINE', config: { dryRun: false, selectedTasks: [{ ...task, id: 'manual_q3', content: '手动排队任务3' }] } });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.queued, true);
+  assert.equal(r3.queuePosition, 2);
+
+  h.run('globalThis.__releaseFirst();');
+  for (let i = 0; i < 15; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const len = h.run('globalThis.__runOrder.length');
+    if (len >= 3) break;
+  }
+  assert.deepEqual(Array.from(h.run('globalThis.__runOrder')), ['sched_q1', 'sched_q2', 'manual_q3']);
+  assert.equal(h.run('pipelineQueue.length'), 0);
+});
+
+test('方案A：STOP_PIPELINE 清空排队队列并恢复排队定时任务为干净 pending；取消排队任务也会同步出队', async () => {
+  const h = harness({
+    scheduledTasks: [
+      { ...task, id: 'sched_run', status: 'pending' },
+      { ...task, id: 'sched_wait1', status: 'pending', fireAtTimestamp: Date.now() + 60000 },
+      { ...task, id: 'sched_wait2', status: 'pending', fireAtTimestamp: Date.now() + 120000 },
+    ],
+  });
+  h.run('startPipeline = () => new Promise(() => {});');
+  await h.run(`handleFireScheduleNow('sched_run')`);
+  await h.run(`handleFireScheduleNow('sched_wait1')`);
+  await h.run(`handleFireScheduleNow('sched_wait2')`);
+  assert.equal(h.run('pipelineQueue.length'), 2);
+
+  await h.run(`handleCancelScheduleTask('sched_wait1')`);
+  assert.equal(h.run('pipelineQueue.length'), 1);
+
+  const stopRes = await h.send({ action: 'STOP_PIPELINE' });
+  assert.equal(stopRes.ok, true);
+  assert.match(stopRes.message, /清空 1 批排队任务/);
+  assert.equal(h.run('pipelineQueue.length'), 0);
+  const wait2 = h.data.scheduledTasks.find((t) => t.id === 'sched_wait2');
+  assert.equal(wait2.status, 'pending');
+  assert.equal(wait2.queuedImmediate, false);
+});
+
+test('方案C：asyncWriteBack 模式下发博不等待上一条慢回写，后台串行回写完成后更新账本与状态', async () => {
+  const h = harness({
+    scheduledTasks: [
+      { ...task, id: 'sched_c1', row: 2, targetCell: 'E2', content: '异步文案1', status: 'firing', fromSchedule: true },
+      { ...task, id: 'sched_c2', row: 3, targetCell: 'E3', content: '异步文案2', status: 'firing', fromSchedule: true },
+    ],
+  });
+  stubPipeline(h);
+  h.run(`
+    globalThis.__events = [];
+    globalThis.__writeResolvers = [];
+    let postSeq = 0;
+    const origExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, args, ...rest) => {
+      if (fn === directPostToWeiboPlatform) {
+        postSeq += 1;
+        globalThis.__events.push('post:' + postSeq);
+        return { ok: true, postUrl: 'https://weibo.com/123456/AsyncPost' + postSeq, dryRun: false };
+      }
+      if (fn === directWriteCellToDoc) {
+        globalThis.__events.push('write_start:' + args[0]);
+        await new Promise((resolve) => globalThis.__writeResolvers.push(resolve));
+        globalThis.__events.push('write_end:' + args[0]);
+        return { ok: true, cell: args[0] };
+      }
+      return origExec(id, fn, args, ...rest);
+    };
+  `);
+
+  const batch = [
+    { ...task, id: 'sched_c1', row: 2, targetCell: 'E2', content: '异步文案1', fromSchedule: true },
+    { ...task, id: 'sched_c2', row: 3, targetCell: 'E3', content: '异步文案2', fromSchedule: true },
+  ];
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, asyncWriteBack: true, selectedTasks: batch })})`);
+  assert.equal(summary.published, 2);
+  assert.equal(summary.queuedWriteBacks, 2);
+  assert.equal(summary.writtenBack, 0);
+
+  // 第 2 条发博必须在第 1 条慢回写结束前就已经完成
+  const eventsBeforeResolve = h.run('globalThis.__events.slice()');
+  assert.ok(eventsBeforeResolve.includes('post:1'));
+  assert.ok(eventsBeforeResolve.includes('post:2'));
+  assert.equal(eventsBeforeResolve.includes('write_end:E2'), false);
+  assert.equal(h.run('asyncWriteBackState.pending'), 2);
+  assert.equal(h.data.scheduledTasks[0].writeBackPending, true);
+
+  // 异步回写进行中时，autoRetryUnwrittenReceipts 与后台页清理必须退避
+  const autoRetrySkipped = await h.run('autoRetryUnwrittenReceipts()');
+  assert.equal(autoRetrySkipped, 0);
+  const cleanupBusy = await h.run('cleanupExpiredBackgroundTencentTabs(Date.now() + 99999)');
+  assert.equal(cleanupBusy.reason, 'writeback_busy');
+
+  // 逐个放行后台串行回写
+  for (let round = 0; round < 10; round++) {
+    h.run('while (globalThis.__writeResolvers.length) globalThis.__writeResolvers.shift()();');
+    await new Promise((r) => setTimeout(r, 15));
+    if (h.run('asyncWriteBackState.pending') === 0) break;
+  }
+
+  assert.equal(h.run('asyncWriteBackState.pending'), 0);
+  assert.equal(h.data.scheduledTasks.every((t) => t.status === 'done' && t.writeBackOk === true && t.writeBackPending === false), true);
+  assert.equal(h.data.publishLedger.every((item) => item.writeBackOk === true && item.writeBackPending === false), true);
+  assert.equal(h.data.__unwrittenReceipts__.length, 0);
+});
+
+test('方案C：异步回写失败时保留已发回执与报错，清除 writeBackPending 允许后续补写', async () => {
+  const h = harness({
+    scheduledTasks: [{ ...task, id: 'sched_cfail', status: 'firing', fromSchedule: true }],
+  });
+  stubPipeline(h);
+  h.run(`
+    const origExec = executeInTabDirect;
+    executeInTabDirect = async (id, fn, ...rest) => {
+      if (fn === directWriteCellToDoc) throw new Error('Mock异步回写网络断开');
+      return origExec(id, fn, ...rest);
+    };
+  `);
+  const summary = await h.run(`startPipeline(${JSON.stringify({ dryRun: false, asyncWriteBack: true, selectedTasks: [{ ...task, id: 'sched_cfail', fromSchedule: true }] })})`);
+  assert.equal(summary.published, 1);
+  assert.equal(summary.queuedWriteBacks, 1);
+
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    if (h.run('asyncWriteBackState.pending') === 0) break;
+  }
+
+  const saved = h.data.scheduledTasks[0];
+  assert.equal(saved.status, 'done');
+  assert.equal(saved.postUrl, 'https://weibo.com/123456/Abc123');
+  assert.equal(saved.writeBackOk, false);
+  assert.equal(saved.writeBackPending, false);
+  assert.match(saved.writeBackError, /Mock异步回写网络断开/);
+  assert.equal(h.data.publishLedger.length, 1);
+  assert.equal(h.data.publishLedger[0].writeBackOk, false);
+  assert.equal(h.data.publishLedger[0].writeBackPending, false);
+  assert.match(h.data.publishLedger[0].writeBackError, /Mock异步回写网络断开/);
 });
 
 

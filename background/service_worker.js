@@ -19,6 +19,219 @@ let state = {
 
 let activeJob = null;
 let pipelineReservation = null;
+const pipelineQueue = [];
+let pipelineQueueDraining = false;
+
+function syncPipelineQueueProgress() {
+  if (pipelineQueue.length > 0) {
+    const totalTasks = pipelineQueue.reduce((sum, item) => {
+      if (item.kind === "schedule_fire") return sum + (Array.isArray(item.taskIds) ? item.taskIds.length : 1);
+      const sel = item.config?.selectedTasks;
+      return sum + (Array.isArray(sel) && sel.length > 0 ? sel.length : 1);
+    }, 0);
+    reportGlobalJobProgress("pipelineQueue", {
+      label: "发布排队队列",
+      stage: `排队等待中 (${pipelineQueue.length} 批 · 约 ${totalTasks} 条)`,
+      percentage: 0,
+      isRunning: true,
+      status: "running",
+    });
+  } else if (activeJobsMap.pipelineQueue) {
+    delete activeJobsMap.pipelineQueue;
+    chrome.runtime.sendMessage({
+      action: "PIPELINE_PROGRESS",
+      payload: {
+        stage: state.stage,
+        percentage: state.percentage,
+        isRunning: state.isRunning,
+        activeJobs: Object.values(activeJobsMap),
+        queueLength: 0,
+      },
+    }).catch(() => {});
+  }
+}
+
+function isScheduleTaskQueued(taskId) {
+  if (!taskId) return false;
+  return pipelineQueue.some(
+    (entry) => entry && entry.kind === "schedule_fire" && Array.isArray(entry.taskIds) && entry.taskIds.includes(taskId)
+  );
+}
+
+function removeScheduleTasksFromQueue(taskIds) {
+  if (!Array.isArray(taskIds) || !taskIds.length || pipelineQueue.length === 0) return 0;
+  const rmSet = new Set(taskIds);
+  let removed = 0;
+  for (let idx = pipelineQueue.length - 1; idx >= 0; idx--) {
+    const entry = pipelineQueue[idx];
+    if (!entry || entry.kind !== "schedule_fire" || !Array.isArray(entry.taskIds)) continue;
+    const nextIds = entry.taskIds.filter((id) => !rmSet.has(id));
+    removed += entry.taskIds.length - nextIds.length;
+    if (nextIds.length === 0) {
+      pipelineQueue.splice(idx, 1);
+    } else {
+      entry.taskIds = nextIds;
+    }
+  }
+  if (removed > 0) syncPipelineQueueProgress();
+  return removed;
+}
+
+async function clearPipelineQueue() {
+  if (pipelineQueue.length === 0) return 0;
+  const clearedEntries = pipelineQueue.splice(0, pipelineQueue.length);
+  const queuedSchedIds = new Set();
+  for (const entry of clearedEntries) {
+    if (entry?.kind === "schedule_fire" && Array.isArray(entry.taskIds)) {
+      entry.taskIds.forEach((id) => queuedSchedIds.add(id));
+    }
+  }
+  if (queuedSchedIds.size > 0) {
+    await withScheduleMutation(async () => {
+      const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+      let changed = false;
+      const nextTasks = scheduledTasks.map((t) => {
+        if (t && queuedSchedIds.has(t.id) && t.queuedImmediate) {
+          changed = true;
+          return { ...t, queuedImmediate: false };
+        }
+        return t;
+      });
+      if (changed) {
+        await chrome.storage.local.set({ scheduledTasks: nextTasks });
+        await Promise.all(
+          nextTasks
+            .filter((t) => t && queuedSchedIds.has(t.id) && t.status === "pending" && Number.isFinite(t.fireAtTimestamp))
+            .map((t) => armSchedule(t).catch(() => {}))
+        );
+      }
+    }).catch(() => {});
+    chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+  }
+  syncPipelineQueueProgress();
+  return clearedEntries.length;
+}
+
+function scheduleNextPipelineDrain() {
+  if (pipelineQueue.length > 0) {
+    Promise.resolve().then(() => drainPipelineQueue().catch((err) => appendLog(`排队队列推进异常: ${err.message}`, "error")));
+    return;
+  }
+  setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
+}
+
+async function drainPipelineQueue() {
+  await stateReady;
+  if (pipelineQueueDraining || state.isRunning || pipelineReservation) return;
+  if (pipelineQueue.length === 0) {
+    syncPipelineQueueProgress();
+    return;
+  }
+  pipelineQueueDraining = true;
+  try {
+    while (pipelineQueue.length > 0) {
+      if (state.isRunning || pipelineReservation) break;
+      const entry = pipelineQueue.shift();
+      syncPipelineQueueProgress();
+      if (!entry) continue;
+
+      if (entry.kind === "manual") {
+        const resv = {};
+        pipelineReservation = resv;
+        try {
+          appendLog(`开始执行排队中的手动发布任务（剩余排队 ${pipelineQueue.length} 批）...`, "info");
+          const summary = await startPipeline({ ...(entry.config || {}), asyncWriteBack: entry.config?.asyncWriteBack !== false }, resv);
+          if (entry.clearParserCacheOnSuccess && summary && !summary.dryRun) {
+            await chrome.storage.local.set({
+              cachedParsedTasks: [],
+              cachedParsedSharedImages: [],
+              cachedParsedInput: "",
+              cachedParsedAt: 0,
+            }).catch(() => {});
+          }
+        } catch (queueErr) {
+          appendLog(`排队手动发布执行异常: ${queueErr?.message || queueErr}`, "error");
+        } finally {
+          if (pipelineReservation === resv) pipelineReservation = null;
+        }
+      } else if (entry.kind === "schedule_fire") {
+        const taskIds = Array.isArray(entry.taskIds) ? entry.taskIds : [];
+        if (!taskIds.length) continue;
+        const { dryRun: globalDryRun, silentMode, schedulePaused = false } = await chrome.storage.local.get(["dryRun", "silentMode", "schedulePaused"]);
+        if (schedulePaused) {
+          await withScheduleMutation(async () => {
+            const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+            const nextTasks = scheduledTasks.map((t) =>
+              t && taskIds.includes(t.id) && t.queuedImmediate ? { ...t, queuedImmediate: false } : t
+            );
+            await chrome.storage.local.set({ scheduledTasks: nextTasks });
+          }).catch(() => {});
+          chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+          appendLog("定时队列当前已暂停，已跳过排队的定时立即发布任务", "warn");
+          continue;
+        }
+        const resv = {};
+        pipelineReservation = resv;
+        let targets = [];
+        try {
+          targets = await withScheduleMutation(async () => {
+            const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+            const selected = scheduledTasks.filter((t) => t && taskIds.includes(t.id) && ["pending", "error"].includes(t.status));
+            if (!selected.length) return [];
+            const claimed = selected.map((task) => ({
+              ...task,
+              status: "firing",
+              queuedImmediate: false,
+              firingAt: Date.now(),
+              fromSchedule: true,
+              dryRun: typeof task.dryRun === "boolean" ? task.dryRun : globalDryRun !== false,
+            }));
+            await chrome.storage.local.set({
+              scheduledTasks: scheduledTasks.map((task) => claimed.find((item) => item.id === task.id) || task),
+            });
+            await Promise.all(claimed.map((task) => chrome.alarms.clear(task.id)));
+            return claimed;
+          });
+          if (!targets.length) continue;
+          chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+          appendLog(`开始执行排队中的立即发布任务（${targets.length} 条，剩余排队 ${pipelineQueue.length} 批）...`, "info");
+          let error = "任务未完成，请核对运行日志";
+          const startedScheduleIds = new Set();
+          try {
+            await startPipeline(
+              {
+                dryRun: globalDryRun !== false,
+                useTaskDryRun: true,
+                silentMode: silentMode !== false,
+                asyncWriteBack: true,
+                selectedTasks: targets,
+                __startedScheduleIds: startedScheduleIds,
+              },
+              resv
+            );
+          } catch (pipelineError) {
+            error = pipelineError.message;
+            appendLog(`排队立即发布异常: ${error}`, "error");
+          } finally {
+            await finalizeScheduledBatch(targets.map((task) => task.id), error, startedScheduleIds);
+          }
+        } catch (schedQueueErr) {
+          appendLog(`排队定时批次调度异常: ${schedQueueErr?.message || schedQueueErr}`, "error");
+        } finally {
+          if (pipelineReservation === resv) pipelineReservation = null;
+        }
+      }
+    }
+  } finally {
+    pipelineQueueDraining = false;
+    syncPipelineQueueProgress();
+    if (pipelineQueue.length > 0 && !state.isRunning && !pipelineReservation) {
+      Promise.resolve().then(() => drainPipelineQueue().catch(() => {}));
+    } else if (!state.isRunning && !pipelineReservation) {
+      setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
+    }
+  }
+}
 
 const RUN_LOGS_MAX = 400;
 const ERROR_LOGS_MAX = 500;
@@ -6966,6 +7179,12 @@ async function scheduleBackgroundTencentTabCleanup(key, tabId, delayMs = BG_TENC
 }
 
 async function cleanupExpiredBackgroundTencentTabs(now = Date.now()) {
+  if (typeof asyncWriteBackState !== "undefined" && asyncWriteBackState.pending > 0) {
+    if (typeof chrome?.alarms?.create === "function") {
+      await Promise.resolve(chrome.alarms.create(BG_TENCENT_TAB_CLEANUP_ALARM, { when: now + 60000 })).catch(() => {});
+    }
+    return { closed: 0, remaining: -1, reason: "writeback_busy" };
+  }
   return withBgTencentStorageLock(async () => {
     const stored = await chrome.storage.local.get([BG_TENCENT_TAB_STORAGE_KEY]).catch(() => ({}));
     const map = stored?.[BG_TENCENT_TAB_STORAGE_KEY] && typeof stored[BG_TENCENT_TAB_STORAGE_KEY] === "object"
@@ -7097,7 +7316,7 @@ async function scheduleIdleSilentWeiboTabCleanup(tabId, delayMs = SILENT_WEIBO_T
 }
 
 async function cleanupIdleSilentWeiboTab(now = Date.now()) {
-  if (state.isRunning || pipelineReservation || activeJob) {
+  if (state.isRunning || pipelineReservation || activeJob || pipelineQueue.length > 0 || pipelineQueueDraining) {
     if (managedSilentWeiboTabId) {
       await scheduleIdleSilentWeiboTabCleanup(managedSilentWeiboTabId, SILENT_WEIBO_TAB_IDLE_MS);
     }
@@ -9014,6 +9233,8 @@ async function startPipeline(config, reservation = null) {
     let rehearsedCount = 0;
     let preparedCount = 0;
     let writtenBackCount = 0;
+    let queuedWriteBacks = 0;
+    const useAsyncWriteBack = config.asyncWriteBack === true;
     const deferredBatchFailures = [];
     const deferredPreflightFailures = [];
     const total = tasks.length;
@@ -10458,8 +10679,28 @@ async function startPipeline(config, reservation = null) {
         const combinedPostUrl = resolvedEntriesForRow.map((entry) => entry.postUrl).filter(Boolean).join("\n");
         const postUrl = combinedPostUrl || resolvedEntriesForRow[0].postUrl || "";
         const allAccountsResolvedForRow = resolvedEntriesForRow.length === bAccounts.length;
+        const needsDocWriteBack = Boolean(
+          !bDryRun && !skipLinkExtraction && allAccountsResolvedForRow && bTask.targetCell && bTask.targetCell !== "-" && combinedPostUrl
+        );
+        const resolvedLedgerIds = new Set(resolvedEntriesForRow.map((e) => e.ledgerItem.id));
+        const resolvedAcctSet = new Set(resolvedEntriesForRow.map((e) => e.targetAcct));
+
         if (scheduled && allAccountsResolvedForRow) {
-          const receipt = { status: "done", postUrl, dryRun: bDryRun, preparedOnly, scatterPublish: isScatter, submittedWithoutReceipt: false, error: "", writeBackOk: false, writeBackError: "", completedAt: Date.now(), writeSnapshot: bTask.writeSnapshot };
+          const receipt = {
+            status: "done",
+            postUrl,
+            dryRun: bDryRun,
+            preparedOnly,
+            scatterPublish: isScatter,
+            submittedWithoutReceipt: false,
+            queuedImmediate: false,
+            error: "",
+            writeBackOk: false,
+            writeBackPending: Boolean(needsDocWriteBack && useAsyncWriteBack),
+            writeBackError: "",
+            completedAt: Date.now(),
+            writeSnapshot: bTask.writeSnapshot,
+          };
           await updateScheduledTask(bTask.id, receipt);
         } else if (scheduled && combinedPostUrl) {
           await updateScheduledTask(bTask.id, { postUrl: combinedPostUrl });
@@ -10467,127 +10708,129 @@ async function startPipeline(config, reservation = null) {
 
         let writeBackOk = false;
         let writeBackError = "";
-        if (!bDryRun && !skipLinkExtraction && allAccountsResolvedForRow && bTask.targetCell && bTask.targetCell !== "-" && combinedPostUrl) {
-          try {
-            if (currentDocTab?.id) {
-              const liveDocTabId = resolveLiveTabId(currentDocTab.id);
-              const aliveDocTab = await chrome.tabs.get(liveDocTabId).catch(() => null);
-              if (aliveDocTab?.id) currentDocTab = aliveDocTab;
-              const targetDocBase = bDocUrl ? bDocUrl.split("?")[0].split("#")[0] : "";
-              let tabQueryConflict = false;
-              if (aliveDocTab?.url && bDocUrl) {
-                try {
-                  const actualU = new URL(aliveDocTab.url);
-                  const wantedU = new URL(bDocUrl);
-                  for (const key of ["tab", "sheet", "sheetId", "docId", "id", "nodeId"]) {
-                    const w = wantedU.searchParams.get(key);
-                    const a = actualU.searchParams.get(key);
-                    if (w && a && w !== a) {
-                      tabQueryConflict = true;
-                      break;
-                    }
-                  }
-                } catch (_) {}
-              }
-              if (!aliveDocTab || tabQueryConflict || (targetDocBase && aliveDocTab.url && !String(aliveDocTab.url).includes(targetDocBase))) {
-                currentDocTab = null;
-              } else if (aliveDocTab.discarded || aliveDocTab.status === "unloaded" || aliveDocTab.status === "loading") {
-                await waitForTabLoaded(currentDocTab.id, 15000, false).catch(() => {});
-              }
+        const writeBackPending = Boolean(needsDocWriteBack && useAsyncWriteBack);
+
+        if (needsDocWriteBack && useAsyncWriteBack) {
+          await withScheduleMutation(async () => {
+            const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
+            const markPending = (item) => (resolvedLedgerIds.has(item.id) ? { ...item, writeBackPending: true, writeBackError: "" } : item);
+            await chrome.storage.local.set({
+              publishLedger: publishLedger.map(markPending),
+              __unwrittenReceipts__: __unwrittenReceipts__.map(markPending),
+            });
+          });
+          if (scheduled && allAccountsResolvedForRow) {
+            chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+          }
+          chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+          chrome.runtime.sendMessage({
+            action: "TASK_ITEM_COMPLETED",
+            payload: {
+              row: bTask.row,
+              targetCell: bTask.targetCell,
+              postUrl,
+              docId: bTask.docId,
+              docUrl: bDocUrl,
+              targetSheetId: bSheetId,
+              dryRun: bDryRun,
+              preparedOnly,
+              writeBackOk: false,
+              writeBackPending: true,
+              writeBackError: "",
+              manualImagesRequired: !!postRes.manualImagesRequired,
+            },
+          }).catch(() => {});
+          queuedWriteBacks++;
+          appendLog(`[${bDocName}] 单元格 ${bTask.targetCell} 已转入后台异步回写队列，继续执行后续发布任务`, "info");
+          enqueueAsyncWriteBack({
+            bDocName,
+            bDocUrl,
+            bSheetId,
+            bTask: {
+              id: bTask.id,
+              row: bTask.row,
+              docId: bTask.docId,
+              targetCell: bTask.targetCell,
+              content: bTask.content,
+              writeSnapshot: bTask.writeSnapshot,
+            },
+            combinedPostUrl,
+            postUrl,
+            bDryRun,
+            preparedOnly,
+            scheduled,
+            allAccountsResolvedForRow,
+            resolvedLedgerIds: Array.from(resolvedLedgerIds),
+            resolvedAccts: Array.from(resolvedAcctSet),
+            resolvedEntryCount: resolvedEntriesForRow.length,
+            preferredDocTab: currentDocTab?.id ? { id: currentDocTab.id, url: currentDocTab.url } : null,
+            manualImagesRequired: !!postRes.manualImagesRequired,
+          });
+        } else {
+          if (needsDocWriteBack) {
+            const wbOutcome = await executeSingleRowWriteBack({
+              bDocName,
+              bDocUrl,
+              bSheetId,
+              bTask,
+              combinedPostUrl,
+              postUrl,
+              bDryRun,
+              preparedOnly,
+              scheduled,
+              allAccountsResolvedForRow,
+              resolvedLedgerIds: Array.from(resolvedLedgerIds),
+              resolvedAccts: Array.from(resolvedAcctSet),
+              resolvedEntryCount: resolvedEntriesForRow.length,
+              preferredDocTab: currentDocTab,
+              asyncMode: false,
+              onProgress: () => updateProgress(`回写 [${bDocName}] 单元格 ${bTask.targetCell}...`, pct),
+              onResolvedDocTab: (nextTab) => {
+                if (nextTab?.id) currentDocTab = nextTab;
+                if (!isDingTalkDocUrl(bDocUrl) && currentDocTab?.id && bDocUrl) {
+                  verifySession.freshDocs.set(`${bDocUrl.split("#")[0]}|${bSheetId || ""}`, { tabId: currentDocTab.id, ts: Date.now() });
+                }
+              },
+              manualImagesRequired: !!postRes.manualImagesRequired,
+            });
+            writeBackOk = wbOutcome.writeBackOk;
+            writeBackError = wbOutcome.writeBackError;
+            if (writeBackOk) writtenBackCount++;
+          } else {
+            if (scheduled && allAccountsResolvedForRow) {
+              await updateScheduledTask(bTask.id, { writeBackOk, writeBackError, writeBackPending: false });
+              chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
             }
-            if (!currentDocTab?.id && bDocUrl) {
-              let docTabCreated = false;
-              currentDocTab = await findOrCreateTab(bDocUrl.split("?")[0], bDocUrl, false, () => {
-                docTabCreated = true;
-              });
-              if (currentDocTab?.id) {
-                const expectNav = docTabCreated || Boolean(currentDocTab.discarded || currentDocTab.status === "unloaded");
-                await waitForTabLoaded(currentDocTab.id, 15000, expectNav).catch(() => {});
-              }
-            }
-            if (!currentDocTab?.id) throw new Error("目标云文档未连接");
-            updateProgress(`回写 [${bDocName}] 单元格 ${bTask.targetCell}...`, pct);
-            let writeRes;
-            let usedBgTencentTab = false;
-            if (isDingTalkDocUrl(bDocUrl)) {
-              const dtWriteTab = await getOrCreateBackgroundDingTalkWriteTab(bDocUrl, currentDocTab);
-              appendLog(
-                dtWriteTab?.id !== currentDocTab.id
-                  ? "检测到您正在浏览钉钉文档，已启用专属后台页无感写回（云端实时同步到当前视图，不抢光标）"
-                  : "钉钉链接写回使用已打开的文档标签，不切换当前页面，也不移动鼠标",
-                "info"
+            await withScheduleMutation(async () => {
+              const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
+              const nextLedger = publishLedger.map((item) =>
+                resolvedLedgerIds.has(item.id) ? { ...item, writeBackOk, writeBackError, writeBackPending: false } : item
               );
-              const dingTalkSignal = { aborted: false };
-              let dtWriteTimer = null;
-              try {
-                writeRes = await Promise.race([
-                  writeDingTalkCellInTab(dtWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, { signal: dingTalkSignal, snapshot: bTask.writeSnapshot || bTask }),
-                  new Promise((_, reject) => {
-                    dtWriteTimer = setTimeout(() => {
-                      dingTalkSignal.aborted = true;
-                      releaseStuckDingTalkWriteTab(dtWriteTab.id);
-                      reject(new Error("钉钉写回超时（45秒），请手动核对单元格"));
-                    }, 45000);
-                  }),
-                ]);
-              } finally {
-                if (dtWriteTimer) clearTimeout(dtWriteTimer);
-              }
-            } else {
-              const txWriteTab = await getOrCreateBackgroundTencentWriteTab(bDocUrl, currentDocTab);
-              usedBgTencentTab = Boolean(txWriteTab?.id && txWriteTab.id !== currentDocTab.id);
-              writeRes = await writeTencentCellQuietly(txWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, bTask.writeSnapshot, bDocUrl);
-            }
-            if (!writeRes?.ok) throw new Error(writeRes?.error || "回写未验证成功");
-            writeBackOk = true;
-            if (!isDingTalkDocUrl(bDocUrl) && !usedBgTencentTab && writeRes?.tabId && currentDocTab?.id !== writeRes.tabId) {
-              currentDocTab = { ...(currentDocTab || {}), id: writeRes.tabId };
-            }
-            if (!isDingTalkDocUrl(bDocUrl) && currentDocTab?.id && bDocUrl) {
-              verifySession.freshDocs.set(`${bDocUrl.split("#")[0]}|${bSheetId || ""}`, { tabId: currentDocTab.id, ts: Date.now() });
-            }
-            writtenBackCount++;
-            appendLog(
-              resolvedEntriesForRow.length > 1
-                ? `单元格 ${bTask.targetCell} [${bDocName}] 多账号链接写回成功（共 ${resolvedEntriesForRow.length} 条）`
-                : `单元格 ${bTask.targetCell} [${bDocName}] 链接写回成功`,
-              "success"
-            );
-          } catch (error) {
-            writeBackError = error.message || String(error);
-            appendLog(`博文已发布，回执已保存，但 ${bTask.targetCell} 回写失败: ${writeBackError}。请补写链接，不要重新发布`, "error");
+              const nextUnwritten = __unwrittenReceipts__.map((item) =>
+                resolvedLedgerIds.has(item.id) ? { ...item, writeBackOk, writeBackError, writeBackPending: false } : item
+              );
+              await chrome.storage.local.set({ publishLedger: nextLedger, __unwrittenReceipts__: nextUnwritten });
+            });
+            chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+            chrome.runtime.sendMessage({
+              action: "TASK_ITEM_COMPLETED",
+              payload: {
+                row: bTask.row,
+                targetCell: bTask.targetCell,
+                postUrl,
+                docId: bTask.docId,
+                docUrl: bDocUrl,
+                targetSheetId: bSheetId,
+                dryRun: bDryRun,
+                preparedOnly,
+                writeBackOk,
+                writeBackPending: false,
+                writeBackError,
+                manualImagesRequired: !!postRes.manualImagesRequired,
+              },
+            }).catch(() => {});
           }
         }
-        if (scheduled && allAccountsResolvedForRow) {
-          await updateScheduledTask(bTask.id, { writeBackOk, writeBackError });
-          chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
-        }
-        const resolvedLedgerIds = new Set(resolvedEntriesForRow.map((e) => e.ledgerItem.id));
-        const resolvedAcctSet = new Set(resolvedEntriesForRow.map((e) => e.targetAcct));
-        await withScheduleMutation(async () => {
-          const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
-          const nextLedger = publishLedger.map((item) =>
-            resolvedLedgerIds.has(item.id) ? { ...item, writeBackOk, writeBackError } : item);
-          const nextUnwritten = writeBackOk
-            ? __unwrittenReceipts__.filter((item) => !(
-                item.docUrl === bDocUrl &&
-                item.targetCell === bTask.targetCell &&
-                String(item.targetSheetId || "") === String(bSheetId || "") &&
-                resolvedAcctSet.has(item.resolvedAccount) &&
-                item.fullContent === bTask.content
-              ))
-            : __unwrittenReceipts__.map((item) =>
-                resolvedLedgerIds.has(item.id) ? { ...item, writeBackOk, writeBackError } : item);
-          await chrome.storage.local.set({ publishLedger: nextLedger, __unwrittenReceipts__: nextUnwritten });
-        });
-        chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
-        chrome.runtime.sendMessage({
-          action: "TASK_ITEM_COMPLETED",
-          payload: { row: bTask.row, targetCell: bTask.targetCell, postUrl, docId: bTask.docId,
-            docUrl: bDocUrl, targetSheetId: bSheetId, dryRun: bDryRun, preparedOnly, writeBackOk,
-            writeBackError,
-            manualImagesRequired: !!postRes.manualImagesRequired },
-        }).catch(() => {});
         if (preparedOnly) {
           preparedCount++;
           const imgNote = postRes.manualImagesRequired
@@ -10642,10 +10885,11 @@ async function startPipeline(config, reservation = null) {
     }
 
     updateProgress("全部任务处理完成", 100);
-    appendLog(`完成：已发布 ${publishedCount} 条，演练 ${rehearsedCount} 条，投票草稿 ${preparedCount} 条，已验证回写 ${writtenBackCount} 条`, "success");
+    const asyncWbNote = queuedWriteBacks > 0 ? `，后台异步回写中 ${queuedWriteBacks} 条` : "";
+    appendLog(`完成：已发布 ${publishedCount} 条，演练 ${rehearsedCount} 条，投票草稿 ${preparedCount} 条，已验证回写 ${writtenBackCount} 条${asyncWbNote}`, "success");
 
     const summary = { total, processed: successCount, published: publishedCount, rehearsed: rehearsedCount,
-      prepared: preparedCount, writtenBack: writtenBackCount, dryRun };
+      prepared: preparedCount, writtenBack: writtenBackCount, queuedWriteBacks, dryRun };
     state.lastSummary = summary;
     return summary;
   } catch (err) {
@@ -10944,16 +11188,21 @@ async function rearmPendingSchedules() {
   try {
     await stateReady;
     let recoveredOrphanFiring = false;
-    if (!state.isRunning && !pipelineReservation && !activeJob) {
+    if (!state.isRunning && !pipelineReservation && !activeJob && pipelineQueue.length === 0) {
       await withScheduleMutation(async () => {
-        if (state.isRunning || pipelineReservation || activeJob) return;
+        if (state.isRunning || pipelineReservation || activeJob || pipelineQueue.length > 0) return;
         const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
-        if (scheduledTasks.some((t) => t && t.status === "firing")) {
-          const cleaned = scheduledTasks.map((t) =>
-            t && t.status === "firing"
-              ? { ...t, status: "error", error: "扩展已重载或上次执行中断，请核对已发博文，避免重复发布" }
-              : t
-          );
+        if (scheduledTasks.some((t) => t && (t.status === "firing" || t.queuedImmediate))) {
+          const cleaned = scheduledTasks.map((t) => {
+            if (!t) return t;
+            if (t.status === "firing") {
+              return { ...t, status: "error", queuedImmediate: false, error: "扩展已重载或上次执行中断，请核对已发博文，避免重复发布" };
+            }
+            if (t.queuedImmediate) {
+              return { ...t, queuedImmediate: false };
+            }
+            return t;
+          });
           await chrome.storage.local.set({ scheduledTasks: cleaned });
           recoveredOrphanFiring = true;
         }
@@ -11051,17 +11300,20 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
   try {
     const { schedulePaused = false } = await chrome.storage.local.get(["schedulePaused"]);
     // 即使定时队列处于暂停状态，只要当前无活跃流水线，也应先恢复 MV3 休眠中断留下的孤立 firing 任务，避免永久死锁
-    if (!state.isRunning && !pipelineReservation && !activeJob) {
+    if (!state.isRunning && !pipelineReservation && !activeJob && pipelineQueue.length === 0) {
       let recoveredPausedFiring = false;
       await withScheduleMutation(async () => {
-        if (state.isRunning || pipelineReservation || activeJob) return;
+        if (state.isRunning || pipelineReservation || activeJob || pipelineQueue.length > 0) return;
         const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
-        if (scheduledTasks.some((t) => t && t.status === "firing")) {
-          const cleaned = scheduledTasks.map((t) =>
-            t && t.status === "firing"
-              ? { ...t, status: "error", error: "上次执行已中断，请先核对已发博文，避免重复发布" }
-              : t
-          );
+        if (scheduledTasks.some((t) => t && (t.status === "firing" || t.queuedImmediate))) {
+          const cleaned = scheduledTasks.map((t) => {
+            if (!t) return t;
+            if (t.status === "firing") {
+              return { ...t, status: "error", queuedImmediate: false, error: "上次执行已中断，请先核对已发博文，避免重复发布" };
+            }
+            if (t.queuedImmediate) return { ...t, queuedImmediate: false };
+            return t;
+          });
           await chrome.storage.local.set({ scheduledTasks: cleaned });
           recoveredPausedFiring = true;
         }
@@ -11070,7 +11322,7 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
         chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
       }
     }
-    if (schedulePaused || state.isRunning || pipelineReservation) return;
+    if (schedulePaused || state.isRunning || pipelineReservation || pipelineQueueDraining || pipelineQueue.length > 0) return;
     pipelineReservation = reservation;
     const { dryRun: globalDryRun, silentMode } = await chrome.storage.local.get(["dryRun", "silentMode"]);
     const claimedBatch = await withScheduleMutation(async () => {
@@ -11080,12 +11332,12 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
       const updated = [];
       for (const task of scheduledTasks) {
         if (task.status === "firing" && ((!state.isRunning && !activeJob) || !task.firingAt || now - task.firingAt > 10 * 60 * 1000)) {
-          updated.push({ ...task, status: "error", error: "上次执行已中断，请先核对已发博文，避免重复发布" });
-        } else if (task.status === "pending" && Number.isFinite(task.fireAtTimestamp) && task.fireAtTimestamp <= now) {
+          updated.push({ ...task, status: "error", queuedImmediate: false, error: "上次执行已中断，请先核对已发博文，避免重复发布" });
+        } else if (task.status === "pending" && !task.queuedImmediate && Number.isFinite(task.fireAtTimestamp) && task.fireAtTimestamp <= now) {
           const claimed = await claimPublishTaskLock(`sched::${task.id}`, 10 * 60 * 1000);
           if (claimed) {
             const effectiveDryRun = typeof task.dryRun === "boolean" ? task.dryRun : globalDryRun !== false;
-            const item = { ...task, status: "firing", firingAt: now, fromSchedule: true, dryRun: effectiveDryRun };
+            const item = { ...task, status: "firing", queuedImmediate: false, firingAt: now, fromSchedule: true, dryRun: effectiveDryRun };
             updated.push(item);
             due.push(item);
             await chrome.alarms.clear(task.id);
@@ -11103,7 +11355,7 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
     const startedScheduleIds = new Set();
     try {
       await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: true,
-        silentMode: silentMode !== false, selectedTasks: claimedBatch, __startedScheduleIds: startedScheduleIds }, reservation);
+        silentMode: silentMode !== false, asyncWriteBack: true, selectedTasks: claimedBatch, __startedScheduleIds: startedScheduleIds }, reservation);
     } catch (batchError) {
       error = batchError.message;
       appendLog(`定时批次执行异常: ${error}`, "error");
@@ -11113,7 +11365,9 @@ async function sweepAndRunDueSchedules(triggeredAlarmName = "") {
   } finally {
     if (pipelineReservation === reservation) pipelineReservation = null;
     isScheduleSweepRunning = false;
-    if (typeof ranBatch !== "undefined" && ranBatch) {
+    if (pipelineQueue.length > 0) {
+      Promise.resolve().then(() => drainPipelineQueue().catch(() => {}));
+    } else if (typeof ranBatch !== "undefined" && ranBatch) {
       chrome.storage.local.get(["scheduledTasks", "schedulePaused"]).then(({ scheduledTasks = [], schedulePaused = false }) => {
         if (!schedulePaused && scheduledTasks.some((t) => t && t.status === "pending" && Number.isFinite(t.fireAtTimestamp) && t.fireAtTimestamp <= Date.now())) {
           setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
@@ -11233,7 +11487,7 @@ async function saveAutoWriteBackCooldowns(now = Date.now()) {
 }
 
 async function autoRetryUnwrittenReceipts(now = Date.now()) {
-  if (isAutoRetryWriteBackRunning || state.isRunning || pipelineReservation || activeJob) return 0;
+  if (isAutoRetryWriteBackRunning || state.isRunning || pipelineReservation || activeJob || pipelineQueueDraining || pipelineQueue.length > 0 || asyncWriteBackState.pending > 0) return 0;
   isAutoRetryWriteBackRunning = true;
   let retriedSuccess = 0;
   try {
@@ -11941,6 +12195,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       state,
       errorLogs: errorLogsCache,
       activeJobs: Object.values(activeJobsMap),
+      queueLength: pipelineQueue.length,
+      asyncWriteBackPending: asyncWriteBackState.pending,
     }));
     return true;
   }
@@ -11992,23 +12248,51 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "START_PIPELINE") {
     const config = request.config || {};
-    startPipeline(config)
-      .then(async (summary) => {
-        if (config.clearParserCacheOnSuccess && summary && !summary.dryRun) {
-          await chrome.storage.local.set({
-            cachedParsedTasks: [],
-            cachedParsedSharedImages: [],
-            cachedParsedInput: "",
-            cachedParsedAt: 0,
-          }).catch(() => {});
-        }
-        sendResponse({ ok: true, summary });
-      })
-      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    stateReady.then(() => {
+      if (state.isRunning || pipelineReservation || pipelineQueue.length > 0) {
+        const entry = {
+          id: `q_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: "manual",
+          config: { ...config, asyncWriteBack: config.asyncWriteBack !== false },
+          clearParserCacheOnSuccess: Boolean(config.clearParserCacheOnSuccess),
+          createdAt: Date.now(),
+        };
+        pipelineQueue.push(entry);
+        const pos = pipelineQueue.length;
+        const countHint = Array.isArray(config.selectedTasks) && config.selectedTasks.length > 0
+          ? `（共 ${config.selectedTasks.length} 条）`
+          : "";
+        syncPipelineQueueProgress();
+        appendLog(`当前有任务执行中，已将手动发布任务${countHint}加入排队队列（第 ${pos} 位），完成后将自动执行`, "info");
+        sendResponse({ ok: true, queued: true, queuePosition: pos, queueLength: pipelineQueue.length });
+        return;
+      }
+      const resv = {};
+      pipelineReservation = resv;
+      startPipeline({ ...config, asyncWriteBack: config.asyncWriteBack !== false }, resv)
+        .then(async (summary) => {
+          if (config.clearParserCacheOnSuccess && summary && !summary.dryRun) {
+            await chrome.storage.local.set({
+              cachedParsedTasks: [],
+              cachedParsedSharedImages: [],
+              cachedParsedInput: "",
+              cachedParsedAt: 0,
+            }).catch(() => {});
+          }
+          sendResponse({ ok: true, summary });
+        })
+        .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }))
+        .finally(() => {
+          if (pipelineReservation === resv) pipelineReservation = null;
+          scheduleNextPipelineDrain();
+        });
+    }).catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true;
   }
 
   if (request.action === "STOP_PIPELINE") {
+    const hadActiveJob = Boolean(activeJob);
+    const hadReservation = Boolean(pipelineReservation);
     if (activeJob) {
       activeJob.aborted = true;
       if (activeJob.tabId) {
@@ -12020,31 +12304,40 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           }, args: [activeJob.id] }).catch((error) => appendLog(`页内停止信号未送达: ${error.message}`, "warn"));
       }
       updateProgress("正在停止：已提交任务仍会保存回执，后续任务将取消", state.percentage);
-      appendLog("已触发停止信号...", "warn");
-      sendResponse({ ok: true, message: "已发送停止指令" });
     } else if (pipelineReservation) {
       pipelineReservation.aborted = true;
-      appendLog("已触发停止信号（启动阶段中止）...", "warn");
-      sendResponse({ ok: true, message: "已发送停止指令" });
-    } else {
-      if (!state.isRunning && !pipelineReservation) {
-        withScheduleMutation(async () => {
-          if (state.isRunning || pipelineReservation || activeJob) return;
-          const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
-          if (scheduledTasks.some((t) => t && t.status === "firing")) {
-            await chrome.storage.local.set({
-              scheduledTasks: scheduledTasks.map((t) =>
-                t && t.status === "firing"
-                  ? { ...t, status: "error", error: "已手动停止孤立的发布中状态，请核对已发博文" }
-                  : t
-              ),
-            });
-            chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
-          }
-        }).catch(() => {});
-      }
-      sendResponse({ ok: true, message: "当前没有运行中的任务" });
     }
+    clearPipelineQueue().then((clearedQueueCount) => {
+      const queueNote = clearedQueueCount > 0 ? `，并已清空 ${clearedQueueCount} 批排队任务` : "";
+      if (hadActiveJob) {
+        appendLog(`已触发停止信号${queueNote}...`, "warn");
+        sendResponse({ ok: true, message: `已发送停止指令${queueNote}` });
+      } else if (hadReservation) {
+        appendLog(`已触发停止信号（启动阶段中止）${queueNote}...`, "warn");
+        sendResponse({ ok: true, message: `已发送停止指令${queueNote}` });
+      } else {
+        if (!state.isRunning && !pipelineReservation) {
+          withScheduleMutation(async () => {
+            if (state.isRunning || pipelineReservation || activeJob) return;
+            const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+            if (scheduledTasks.some((t) => t && (t.status === "firing" || t.queuedImmediate))) {
+              await chrome.storage.local.set({
+                scheduledTasks: scheduledTasks.map((t) => {
+                  if (!t) return t;
+                  if (t.status === "firing") {
+                    return { ...t, status: "error", queuedImmediate: false, error: "已手动停止孤立的发布中状态，请核对已发博文" };
+                  }
+                  if (t.queuedImmediate) return { ...t, queuedImmediate: false };
+                  return t;
+                }),
+              });
+              chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+            }
+          }).catch(() => {});
+        }
+        sendResponse({ ok: true, message: clearedQueueCount > 0 ? `已清空 ${clearedQueueCount} 批排队任务` : "当前没有运行中的任务" });
+      }
+    }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
@@ -12057,7 +12350,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "FIRE_SCHEDULE_NOW") {
     handleFireScheduleNow(request.taskId)
-      .then(() => sendResponse({ ok: true }))
+      .then((res) => sendResponse({ ok: true, res }))
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true;
   }
@@ -12690,6 +12983,263 @@ function withWriteBackLock(operation) {
   return run;
 }
 
+const asyncWriteBackState = {
+  pending: 0,
+  total: 0,
+  completed: 0,
+  failed: 0,
+  inFlightKeyCounts: new Map(),
+  keepAliveTimer: null,
+};
+
+function startAsyncWriteBackKeepAlive() {
+  if (asyncWriteBackState.keepAliveTimer) return;
+  asyncWriteBackState.keepAliveTimer = setInterval(() => {
+    chrome.runtime.getPlatformInfo().catch(() => {});
+  }, 20000);
+}
+
+function stopAsyncWriteBackKeepAlive() {
+  if (asyncWriteBackState.keepAliveTimer) {
+    clearInterval(asyncWriteBackState.keepAliveTimer);
+    asyncWriteBackState.keepAliveTimer = null;
+  }
+}
+
+async function executeSingleRowWriteBack(params) {
+  return withWriteBackLock(async () => {
+    const {
+      bDocName,
+      bDocUrl,
+      bSheetId,
+      bTask,
+      combinedPostUrl,
+      postUrl,
+      bDryRun,
+      preparedOnly,
+      scheduled,
+      allAccountsResolvedForRow,
+      resolvedLedgerIds = [],
+      resolvedAccts = [],
+      resolvedEntryCount = 1,
+      preferredDocTab = null,
+      asyncMode = false,
+      onProgress = null,
+      onResolvedDocTab = null,
+      manualImagesRequired = false,
+    } = params;
+
+    let writeBackOk = false;
+    let writeBackError = "";
+    let workingDocTab = preferredDocTab;
+    let usedBgTencentTab = false;
+
+    try {
+      if (workingDocTab?.id) {
+        const liveDocTabId = resolveLiveTabId(workingDocTab.id);
+        const aliveDocTab = await chrome.tabs.get(liveDocTabId).catch(() => null);
+        if (aliveDocTab?.id) workingDocTab = aliveDocTab;
+        const targetDocBase = bDocUrl ? bDocUrl.split("?")[0].split("#")[0] : "";
+        let tabQueryConflict = false;
+        if (aliveDocTab?.url && bDocUrl) {
+          try {
+            const actualU = new URL(aliveDocTab.url);
+            const wantedU = new URL(bDocUrl);
+            for (const key of ["tab", "sheet", "sheetId", "docId", "id", "nodeId"]) {
+              const w = wantedU.searchParams.get(key);
+              const a = actualU.searchParams.get(key);
+              if (w && a && w !== a) {
+                tabQueryConflict = true;
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+        if (!aliveDocTab || tabQueryConflict || (targetDocBase && aliveDocTab.url && !String(aliveDocTab.url).includes(targetDocBase))) {
+          workingDocTab = null;
+        } else if (aliveDocTab.discarded || aliveDocTab.status === "unloaded" || aliveDocTab.status === "loading") {
+          await waitForTabLoaded(workingDocTab.id, 15000, false).catch(() => {});
+        }
+      }
+      if (!workingDocTab?.id && bDocUrl) {
+        let docTabCreated = false;
+        workingDocTab = await findOrCreateTab(bDocUrl.split("?")[0], bDocUrl, false, () => {
+          docTabCreated = true;
+        });
+        if (workingDocTab?.id) {
+          const expectNav = docTabCreated || Boolean(workingDocTab.discarded || workingDocTab.status === "unloaded");
+          await waitForTabLoaded(workingDocTab.id, 15000, expectNav).catch(() => {});
+        }
+      }
+      if (!workingDocTab?.id) throw new Error("目标云文档未连接");
+      if (typeof onProgress === "function") onProgress();
+
+      let writeRes;
+      if (isDingTalkDocUrl(bDocUrl)) {
+        const dtWriteTab = await getOrCreateBackgroundDingTalkWriteTab(bDocUrl, workingDocTab);
+        appendLog(
+          dtWriteTab?.id !== workingDocTab.id
+            ? "检测到您正在浏览钉钉文档，已启用专属后台页无感写回（云端实时同步到当前视图，不抢光标）"
+            : "钉钉链接写回使用已打开的文档标签，不切换当前页面，也不移动鼠标",
+          "info"
+        );
+        const dingTalkSignal = { aborted: false };
+        let dtWriteTimer = null;
+        try {
+          writeRes = await Promise.race([
+            writeDingTalkCellInTab(dtWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, { signal: dingTalkSignal, snapshot: bTask.writeSnapshot || bTask }),
+            new Promise((_, reject) => {
+              dtWriteTimer = setTimeout(() => {
+                dingTalkSignal.aborted = true;
+                releaseStuckDingTalkWriteTab(dtWriteTab.id);
+                reject(new Error("钉钉写回超时（45秒），请手动核对单元格"));
+              }, 45000);
+            }),
+          ]);
+        } finally {
+          if (dtWriteTimer) clearTimeout(dtWriteTimer);
+        }
+      } else {
+        const txWriteTab = await getOrCreateBackgroundTencentWriteTab(bDocUrl, workingDocTab);
+        usedBgTencentTab = Boolean(txWriteTab?.id && txWriteTab.id !== workingDocTab.id);
+        writeRes = await writeTencentCellQuietly(txWriteTab.id, bTask.targetCell, combinedPostUrl, bSheetId, bTask.writeSnapshot, bDocUrl);
+      }
+      if (!writeRes?.ok) throw new Error(writeRes?.error || "回写未验证成功");
+      writeBackOk = true;
+      if (!isDingTalkDocUrl(bDocUrl) && !usedBgTencentTab && writeRes?.tabId && workingDocTab?.id !== writeRes.tabId) {
+        workingDocTab = { ...(workingDocTab || {}), id: writeRes.tabId };
+      }
+      if (typeof onResolvedDocTab === "function") {
+        onResolvedDocTab(workingDocTab, usedBgTencentTab);
+      }
+      appendLog(
+        resolvedEntryCount > 1
+          ? `${asyncMode ? "[异步回写] " : ""}单元格 ${bTask.targetCell} [${bDocName}] 多账号链接写回成功（共 ${resolvedEntryCount} 条）`
+          : `${asyncMode ? "[异步回写] " : ""}单元格 ${bTask.targetCell} [${bDocName}] 链接写回成功`,
+        "success"
+      );
+    } catch (error) {
+      writeBackError = error?.message || String(error);
+      appendLog(
+        `${asyncMode ? "[异步回写] " : ""}博文已发布，回执已保存，但 ${bTask.targetCell} 回写失败: ${writeBackError}。请补写链接，不要重新发布`,
+        "error"
+      );
+    }
+
+    if (scheduled && allAccountsResolvedForRow) {
+      await updateScheduledTask(bTask.id, { writeBackOk, writeBackError, writeBackPending: false });
+      chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+    }
+    const ledgerIdSet = new Set(resolvedLedgerIds);
+    const acctSet = new Set(resolvedAccts);
+    await withScheduleMutation(async () => {
+      const { publishLedger = [], __unwrittenReceipts__ = [] } = await chrome.storage.local.get(["publishLedger", "__unwrittenReceipts__"]);
+      const nextLedger = publishLedger.map((item) =>
+        ledgerIdSet.has(item.id) ? { ...item, writeBackOk, writeBackError, writeBackPending: false } : item
+      );
+      const nextUnwritten = writeBackOk
+        ? __unwrittenReceipts__.filter((item) => !(
+            item.docUrl === bDocUrl &&
+            item.targetCell === bTask.targetCell &&
+            String(item.targetSheetId || "") === String(bSheetId || "") &&
+            acctSet.has(item.resolvedAccount) &&
+            item.fullContent === bTask.content
+          ))
+        : __unwrittenReceipts__.map((item) =>
+            ledgerIdSet.has(item.id) ? { ...item, writeBackOk, writeBackError, writeBackPending: false } : item
+          );
+      await chrome.storage.local.set({ publishLedger: nextLedger, __unwrittenReceipts__: nextUnwritten });
+    });
+    chrome.runtime.sendMessage({ action: "LEDGER_UPDATED" }).catch(() => {});
+    chrome.runtime.sendMessage({
+      action: "TASK_ITEM_COMPLETED",
+      payload: {
+        row: bTask.row,
+        targetCell: bTask.targetCell,
+        postUrl,
+        docId: bTask.docId,
+        docUrl: bDocUrl,
+        targetSheetId: bSheetId,
+        dryRun: bDryRun,
+        preparedOnly,
+        writeBackOk,
+        writeBackPending: false,
+        writeBackError,
+        manualImagesRequired,
+      },
+    }).catch(() => {});
+
+    return { writeBackOk, writeBackError };
+  });
+}
+
+function enqueueAsyncWriteBack(params) {
+  const dedupeKey = `${params.bDocUrl || ""}|${params.bSheetId || ""}|${params.bTask?.targetCell || ""}`;
+  if (asyncWriteBackState.pending === 0) {
+    asyncWriteBackState.total = 0;
+    asyncWriteBackState.completed = 0;
+    asyncWriteBackState.failed = 0;
+  }
+  asyncWriteBackState.pending += 1;
+  asyncWriteBackState.total += 1;
+  asyncWriteBackState.inFlightKeyCounts.set(dedupeKey, (asyncWriteBackState.inFlightKeyCounts.get(dedupeKey) || 0) + 1);
+  startAsyncWriteBackKeepAlive();
+
+  const reportRunning = (stageText) => {
+    const doneNow = asyncWriteBackState.completed + asyncWriteBackState.failed;
+    const pct = asyncWriteBackState.total > 0 ? Math.min(99, Math.round((doneNow / asyncWriteBackState.total) * 100)) : 0;
+    reportGlobalJobProgress("asyncWriteBack", {
+      label: "异步文档回写",
+      stage: stageText,
+      percentage: pct,
+      isRunning: true,
+      status: "running",
+    });
+  };
+  reportRunning(`待回写 ${asyncWriteBackState.pending} 项 · [${params.bDocName}] ${params.bTask?.targetCell || ""}`);
+
+  const promise = executeSingleRowWriteBack({
+    ...params,
+    asyncMode: true,
+    onProgress: () => {
+      reportRunning(`正在回写 [${params.bDocName}] ${params.bTask?.targetCell || ""} (剩余 ${asyncWriteBackState.pending} 项)...`);
+    },
+  })
+    .then((res) => {
+      if (res?.writeBackOk) asyncWriteBackState.completed += 1;
+      else asyncWriteBackState.failed += 1;
+      return res;
+    })
+    .catch((err) => {
+      asyncWriteBackState.failed += 1;
+      appendLog(`[异步回写] 异常: ${err?.message || err}`, "error");
+      return { writeBackOk: false, writeBackError: err?.message || String(err) };
+    })
+    .finally(() => {
+      asyncWriteBackState.pending = Math.max(0, asyncWriteBackState.pending - 1);
+      const nextCnt = (asyncWriteBackState.inFlightKeyCounts.get(dedupeKey) || 1) - 1;
+      if (nextCnt <= 0) asyncWriteBackState.inFlightKeyCounts.delete(dedupeKey);
+      else asyncWriteBackState.inFlightKeyCounts.set(dedupeKey, nextCnt);
+
+      if (asyncWriteBackState.pending === 0) {
+        stopAsyncWriteBackKeepAlive();
+        const okCount = asyncWriteBackState.completed;
+        const failCount = asyncWriteBackState.failed;
+        reportGlobalJobProgress("asyncWriteBack", {
+          label: "异步文档回写",
+          stage: failCount > 0 ? `完成 ${okCount} 条，失败 ${failCount} 条（可补写）` : `已异步回写 ${okCount} 条`,
+          percentage: 100,
+          isRunning: false,
+          status: failCount > 0 ? "error" : "done",
+        });
+      } else {
+        reportRunning(`后台回写中（剩余 ${asyncWriteBackState.pending} 项）...`);
+      }
+    });
+
+  return promise;
+}
+
 async function handleRetryWriteBack(payload = {}) {
   return withWriteBackLock(() => handleRetryWriteBackInner(payload));
 }
@@ -13123,6 +13673,7 @@ async function handleBatchCancelSchedule(taskIds) {
     await Promise.all(removedIds.map((id) => chrome.alarms.clear(id)));
     return scheduledTasks.length - remaining.length;
   });
+  removeScheduleTasksFromQueue(taskIds);
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
   return { canceled };
 }
@@ -13130,7 +13681,47 @@ async function handleBatchCancelSchedule(taskIds) {
 async function handleBatchFireSchedule(taskIds) {
   if (!Array.isArray(taskIds) || !taskIds.length) return { queued: 0 };
   await stateReady;
-  if (state.isRunning || pipelineReservation) throw new Error("已有流水线正在执行中，请稍后再试");
+
+  // 若当前已有任务在执行或排队中，直接加入排队队列（方案 A），不阻断用户操作
+  if (state.isRunning || pipelineReservation || pipelineQueue.length > 0) {
+    const { schedulePaused = false } = await chrome.storage.local.get(["schedulePaused"]);
+    if (schedulePaused) {
+      throw new Error("定时队列当前已暂停，请先恢复定时后再执行立即发布");
+    }
+    const queuedTargets = await withScheduleMutation(async () => {
+      const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
+      const selected = scheduledTasks.filter((task) => taskIds.includes(task.id));
+      if (!selected.length) throw new Error("未找到该定时任务");
+      if (selected.some((task) => !["pending", "error"].includes(task.status))) {
+        throw new Error("所选任务包含发布中或已完成项，不可重复发布");
+      }
+      if (selected.some((task) => task.queuedImmediate || isScheduleTaskQueued(task.id))) {
+        throw new Error("所选任务已在排队队列中，请勿重复提交");
+      }
+      const selectedIdSet = new Set(selected.map((t) => t.id));
+      await chrome.storage.local.set({
+        scheduledTasks: scheduledTasks.map((task) => (selectedIdSet.has(task.id) ? { ...task, queuedImmediate: true } : task)),
+      });
+      await Promise.all(selected.map((task) => chrome.alarms.clear(task.id)));
+      return selected;
+    });
+    pipelineQueue.push({
+      id: `q_sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: "schedule_fire",
+      taskIds: queuedTargets.map((t) => t.id),
+      createdAt: Date.now(),
+    });
+    const pos = pipelineQueue.length;
+    chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
+    syncPipelineQueueProgress();
+    appendLog(`当前有任务执行中，已将 ${queuedTargets.length} 条任务加入排队队列（第 ${pos} 位），完成后将自动发布`, "info");
+    if (!state.isRunning && !pipelineReservation && !pipelineQueueDraining) {
+      Promise.resolve().then(() => drainPipelineQueue().catch(() => {}));
+    }
+    return { queued: queuedTargets.length, deferred: true, queuePosition: pos };
+  }
+
+  // 同步占坑，防止同 tick 并发点击两次立即发布同时进入执行分支
   const reservation = {};
   pipelineReservation = reservation;
   try {
@@ -13145,7 +13736,7 @@ async function handleBatchFireSchedule(taskIds) {
       if (selected.some((task) => !["pending", "error"].includes(task.status))) {
         throw new Error("所选任务包含发布中或已完成项，不可重复发布");
       }
-      const claimed = selected.map((task) => ({ ...task, status: "firing", firingAt: Date.now(), fromSchedule: true,
+      const claimed = selected.map((task) => ({ ...task, status: "firing", queuedImmediate: false, firingAt: Date.now(), fromSchedule: true,
         dryRun: typeof task.dryRun === "boolean" ? task.dryRun : globalDryRun !== false }));
       await chrome.storage.local.set({ scheduledTasks: scheduledTasks.map((task) => claimed.find((item) => item.id === task.id) || task) });
       await Promise.all(claimed.map((task) => chrome.alarms.clear(task.id)));
@@ -13157,7 +13748,7 @@ async function handleBatchFireSchedule(taskIds) {
       const startedScheduleIds = new Set();
       try {
         await startPipeline({ dryRun: globalDryRun !== false, useTaskDryRun: true,
-          silentMode: silentMode !== false, selectedTasks: targets, __startedScheduleIds: startedScheduleIds }, reservation);
+          silentMode: silentMode !== false, asyncWriteBack: true, selectedTasks: targets, __startedScheduleIds: startedScheduleIds }, reservation);
       } catch (pipelineError) {
         error = pipelineError.message;
         appendLog(`立即发布异常: ${error}`, "error");
@@ -13165,14 +13756,15 @@ async function handleBatchFireSchedule(taskIds) {
         try { await finalizeScheduledBatch(targets.map((task) => task.id), error, startedScheduleIds); }
         finally {
           if (pipelineReservation === reservation) pipelineReservation = null;
-          setTimeout(() => sweepAndRunDueSchedules("post_finish").catch(() => {}), 50);
+          scheduleNextPipelineDrain();
         }
       }
     };
     run().catch((error) => console.error("保存排程执行结果失败:", error));
-    return { queued: targets.length };
+    return { queued: targets.length, deferred: false };
   } catch (error) {
     if (pipelineReservation === reservation) pipelineReservation = null;
+    scheduleNextPipelineDrain();
     throw error;
   }
 }
@@ -13203,9 +13795,10 @@ async function handleUpdateScheduleTask(taskId, updates) {
       ...("poll" in updates ? { poll: updates.poll } : {}),
       ...(rescheduled ? { fireAtTimestamp: updates.fireAtTimestamp,
         fireAtTime: updates.fireAtTime || new Date(updates.fireAtTimestamp).toLocaleString(),
-        status: "pending", error: "", firingAt: 0, completedAt: 0, resolvedAt: 0 } : {}) };
+        status: "pending", queuedImmediate: false, error: "", firingAt: 0, completedAt: 0, resolvedAt: 0 } : {}) };
     await chrome.storage.local.set({ scheduledTasks: scheduledTasks.map((item) => item.id === taskId ? next : item) });
     if (rescheduled) {
+      removeScheduleTasksFromQueue([taskId]);
       await releasePublishTaskLock(`sched::${taskId}`);
       await armSchedule(next);
     }
@@ -13219,12 +13812,14 @@ async function handleUpdateScheduleTask(taskId, updates) {
 }
 
 async function handleClearAllSchedule() {
-  await withScheduleMutation(async () => {
+  const clearedIds = await withScheduleMutation(async () => {
     const { scheduledTasks = [] } = await chrome.storage.local.get(["scheduledTasks"]);
     if (scheduledTasks.some((task) => task.status === "firing")) throw new Error("存在发布中任务，请停止并等待处理结束后再清空");
     await chrome.storage.local.set({ scheduledTasks: [] });
     await Promise.all(scheduledTasks.map((task) => chrome.alarms.clear(task.id)));
+    return scheduledTasks.map((task) => task.id);
   });
+  removeScheduleTasksFromQueue(clearedIds);
   ensureScheduleHeartbeat();
   chrome.runtime.sendMessage({ action: "SCHEDULE_UPDATED" }).catch(() => {});
   appendLog("已清空定时任务队列及对应闹钟", "warn");
@@ -13301,6 +13896,7 @@ async function handleBatchRescheduleTasks(taskIds, options = {}) {
         fireAtTimestamp: newTs,
         fireAtTime: newTimeStr,
         status: "pending",
+        queuedImmediate: false,
         error: "",
         firingAt: 0,
         completedAt: 0,
@@ -13319,6 +13915,7 @@ async function handleBatchRescheduleTasks(taskIds, options = {}) {
       await chrome.storage.local.set({ __publishClaims__: nextClaims });
     });
     await chrome.storage.local.set({ scheduledTasks: nextTasks });
+    removeScheduleTasksFromQueue(Array.from(editableIds));
     await Promise.all(Array.from(nextMap.values(), (next) => armSchedule(next)));
     return Array.from(nextMap.values());
   });
