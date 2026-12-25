@@ -43,22 +43,33 @@
       </div>
     </header>
 
-    <!-- 统一全局 Segmented 导航栏 -->
-    <nav class="nav-tabs" aria-label="主功能导航">
-      <div class="nav-tab-indicator" id="navTabIndicator" aria-hidden="true"></div>
-      <button class="nav-tab" id="tabNavSync">文档发布</button>
-      <button class="nav-tab" id="tabNavSchedule">
-        定时管理 <span class="nav-badge" id="schedBadge" style="display:none;">0</span>
-      </button>
-      <button class="nav-tab active" id="tabNavParser">内容发布</button>
-      <button class="nav-tab" id="tabNavLedger">发博记录</button>
-      <button class="nav-tab" id="tabNavTopicPin">
-        话题置顶 <span class="nav-badge" id="topicPinBadge" style="display:none;">0</span>
-      </button>
-      <button class="nav-tab" id="tabNavHotsearch">
-        热搜写入 <span class="nav-badge" id="hotsearchBadge" style="display:none;">0</span>
-      </button>
-    </nav>
+    <!-- 统一全局 Segmented 导航栏（外包壳层以承载「更多」毛玻璃悬浮菜单） -->
+    <div class="nav-tabs-shell" id="navTabsShell">
+      <nav class="nav-tabs" aria-label="主功能导航">
+        <div class="nav-tab-indicator" id="navTabIndicator" aria-hidden="true"></div>
+        <button class="nav-tab" id="tabNavSync">文档发布</button>
+        <button class="nav-tab" id="tabNavSchedule">
+          定时管理 <span class="nav-badge" id="schedBadge" style="display:none;">0</span>
+        </button>
+        <button class="nav-tab active" id="tabNavQuickPost">快捷直发</button>
+        <button class="nav-tab" id="tabNavParser">任务解析</button>
+        <button class="nav-tab" id="tabNavLedger">发博记录</button>
+        <button class="nav-tab" id="tabNavTopicPin">
+          话题置顶 <span class="nav-badge" id="topicPinBadge" style="display:none;">0</span>
+        </button>
+        <button class="nav-tab" id="tabNavHotsearch">
+          热搜写入 <span class="nav-badge" id="hotsearchBadge" style="display:none;">0</span>
+        </button>
+        <button class="nav-tab nav-tab-more" id="tabNavMore" aria-haspopup="menu" aria-expanded="false" style="display:none;" title="查看已折叠进「更多」的低频导航页">
+          <span id="tabNavMoreLabel">更多</span>
+          <span class="nav-badge" id="navMoreBadge" style="display:none;">0</span>
+          <svg class="nav-tab-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </button>
+      </nav>
+      <div class="nav-more-popover" id="navMorePopover" role="menu" aria-label="更多导航" aria-hidden="true"></div>
+    </div>
 
     <!-- 面板 1：文档发布 -->
     <main id="panelSync" class="tab-panel" style="display: none;">
@@ -165,7 +176,7 @@
           <button id="btnResumeSchedQuick" class="btn-xs btn-primary">立即恢复</button>
         </div>
 
-        <!-- 状态过滤 + 紧凑搜索同行 -->
+        <!-- 状态过滤 + 折叠搜索开关同行 -->
         <div class="sched-toolbar-compact">
           <div class="filter-chips" id="schedFilterChips">
             <span class="filter-chip active" data-filter="pending">待触发 (0)</span>
@@ -173,14 +184,19 @@
             <span class="filter-chip" data-filter="done">已完成 (0)</span>
             <span class="filter-chip" data-filter="all">全部 (0)</span>
           </div>
-          <div class="sched-search-doc-row">
-            <input type="text" id="schedSearchInput" class="ui-input sched-search-input" placeholder="搜索账号、文档或正文...">
-            <select id="schedDocFilter" class="ui-select sched-doc-select" style="display:none;" title="按来源文档筛选">
-              <option value="all">全部来源文档</option>
-            </select>
+          <div class="sched-toolbar-right">
+            <button type="button" id="btnToggleSchedSearch" class="btn-xs btn-outline btn-with-icon" title="展开或收起关键词搜索"><svg class="btn-svg-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.5"/><path d="m10.7 10.7 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>搜索</button>
             <button type="button" id="btnOpenSchedDoc" class="btn-xs btn-outline" style="display:none;white-space:nowrap;" title="在新标签页打开当前筛选的文档">打开文档</button>
             <button type="button" id="btnClearSchedDoc" class="btn-xs btn-outline danger-text" style="display:none;white-space:nowrap;" title="立即清理当前筛选文档的定时任务">清理该文档</button>
           </div>
+        </div>
+
+        <!-- 可折叠搜索抽屉（默认收起，不占主栏空间） -->
+        <div id="schedSearchDrawer" class="sched-search-doc-row" style="display: none;">
+          <input type="text" id="schedSearchInput" class="ui-input sched-search-input" placeholder="搜索账号、文档或正文...">
+          <select id="schedDocFilter" class="ui-select sched-doc-select" style="display:none;" title="按来源文档筛选">
+            <option value="all">全部来源文档</option>
+          </select>
         </div>
 
         <!-- 多来源文档横向胶囊筛选条（多表时自动浮现，一键直切） -->
@@ -214,32 +230,8 @@
       </section>
     </main>
 
-    <!-- 面板 3：内容发布（紧凑双卡切换 + 独立分层卡片） -->
-    <main id="panelParser" class="tab-panel active">
-      <div class="content-mode-cards" id="contentPublishModeBar" role="tablist" aria-label="内容发布模式">
-        <button type="button" id="btnContentModeQuick" class="content-mode-card active" role="tab" aria-selected="true">
-          <span class="content-mode-card-icon" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-            </svg>
-          </span>
-          <span class="content-mode-card-title">快捷直发</span>
-          <span class="content-mode-card-dot" aria-hidden="true"></span>
-        </button>
-        <button type="button" id="btnContentModeParser" class="content-mode-card" role="tab" aria-selected="false">
-          <span class="content-mode-card-icon" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
-              <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"></path>
-            </svg>
-          </span>
-          <span class="content-mode-card-title">任务解析</span>
-          <span class="content-mode-card-dot" aria-hidden="true"></span>
-        </button>
-      </div>
-
-      <!-- 子视图 A：快捷直发（默认停留） -->
-      <div id="panelQuickPost" class="content-subview">
+    <!-- 面板 3：快捷直发（默认停留，独立一级导航） -->
+    <main id="panelQuickPost" class="tab-panel active">
       <section class="card qp-card">
         <div class="qp-acct-bar-single">
           <div class="section-title-group">
@@ -354,10 +346,10 @@
           <button type="button" id="btnQpSendNow" class="btn btn-primary">立即发布</button>
         </div>
       </section>
-      </div>
+    </main>
 
-      <!-- 子视图 B：任务解析 -->
-      <div id="contentSubParser" class="content-subview" style="display: none;">
+    <!-- 面板 3.5：任务解析（独立一级导航） -->
+    <main id="panelParser" class="tab-panel" style="display: none;">
       <section class="card parser-card">
         <div class="section-header">
           <div class="section-title-group">
@@ -417,7 +409,6 @@
           <button id="btnParserRunNow" class="btn btn-primary" disabled>立即批量执行</button>
         </div>
       </section>
-      </div>
     </main>
 
     <!-- 面板 4：发博账本 -->
@@ -1033,18 +1024,18 @@
         </div>
       </section>
 
-      <!-- 卡片 1.5：导航栏与内容模式自定义 -->
+      <!-- 卡片 1.5：导航栏自定义 -->
       <section class="card nav-customize-card mb-10">
         <div class="section-header">
           <div class="section-title-group">
             <span class="section-title">导航栏自定义</span>
-            <span class="count-pill" id="navCustomizeCountBadge">6/6 显示</span>
+            <span class="count-pill" id="navCustomizeCountBadge">7/7 显示</span>
           </div>
           <div class="section-actions">
             <button type="button" id="btnResetNavCustom" class="btn-xs btn-outline">恢复默认</button>
           </div>
         </div>
-        <p style="font-size: 11px; color: var(--text-sub); margin-bottom: 8px;">拖拽或点上下箭头调整顶部导航顺序，关闭开关仅隐藏入口，不影响后台定时与巡检；「内容发布」支持单独隐藏快捷直发或任务解析。</p>
+        <p style="font-size: 11px; color: var(--text-sub); margin-bottom: 8px;">拖拽或点上下箭头自由排序；每项可设「顶栏」常驻、「更多」折叠收纳或「隐藏」（仅收起入口，不影响后台定时与巡检）。</p>
         <div class="nav-customize-list" id="navCustomizeList"></div>
       </section>
 

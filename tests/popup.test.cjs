@@ -2463,17 +2463,13 @@ test('内容发布（快捷直发模式）：账号多选/搜索/分组预设、
     }
   );
 
-  // 默认进入内容发布并停在快捷直发，支持通过紧凑双卡一键切换到任务解析再切回
+  // 默认进入快捷直发，支持直接点击一级导航切到任务解析再切回
+  await app.elements.get('tabNavQuickPost').click();
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
   await app.elements.get('tabNavParser').click();
   assert.equal(app.elements.get('panelParser').style.display, 'block');
-  assert.equal(app.elements.get('btnContentModeQuick').classList.contains('active'), true);
-  assert.equal(app.elements.get('btnContentModeParser').classList.contains('active'), false);
-  await app.elements.get('btnContentModeParser').click();
-  assert.equal(app.elements.get('btnContentModeParser').classList.contains('active'), true);
-  assert.equal(app.elements.get('contentSubParser').style.display, 'flex');
   assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
-  await app.elements.get('btnContentModeQuick').click();
-  assert.equal(app.elements.get('btnContentModeQuick').classList.contains('active'), true);
+  await app.elements.get('tabNavQuickPost').click();
   assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
   assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 1 个');
   assert.equal(app.elements.get('qpTopicWarnBanner').style.display, 'block');
@@ -2548,8 +2544,7 @@ test('快捷发博编辑框深度同步：一键粘贴文字+账号前缀、话�
     }
   );
 
-  await app.elements.get('tabNavParser').click();
-  await app.elements.get('btnContentModeQuick').click();
+  await app.elements.get('tabNavQuickPost').click();
   // 1) 一键粘贴：自动识别前缀「军事：」勾选「新浪军事」并填入正文
   await app.elements.get('btnQpPasteClipboard').click();
   assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 1 个');
@@ -2624,8 +2619,7 @@ test('快捷发博粘贴微博完整复制文案时自动通过旁路桥接导�
     }
   );
 
-  await app.elements.get('tabNavParser').click();
-  await app.elements.get('btnContentModeQuick').click();
+  await app.elements.get('tabNavQuickPost').click();
   await app.elements.get('btnQpSelectAll').click();
   await app.elements.get('btnQpPasteClipboard').click();
 
@@ -2654,27 +2648,26 @@ test('内容发布智能联动：快捷直发检测到派单指令时展示一�
     }
   );
 
-  await app.elements.get('tabNavParser').click();
+  await app.elements.get('tabNavQuickPost').click();
   app.elements.get('qpContentInput').value = '辛苦大号+2中号 @新浪热点值班\n#合并测试# 这是一段派单正文内容';
   await app.elements.get('qpContentInput').emit('input');
   assert.equal(app.elements.get('qpDispatchHintBanner').style.display, 'flex');
 
   await app.elements.get('btnQpSendToParser').click();
-  assert.equal(app.elements.get('contentSubParser').style.display, 'flex');
+  assert.equal(app.elements.get('panelParser').style.display, 'block');
   assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
   assert.match(app.elements.get('taskParserInput').value, /大号\+2中号/);
   assert.match(app.elements.get('parserImagesHint').textContent, /1\/9/);
 });
 
-test('导航栏与内容发布二级模式自定义：支持排序、隐藏、至少保留1项护栏、单模式自动收起切换条及恢复默认', async () => {
+test('导航栏自定义（3 档：顶栏 / 更多 / 隐藏）：支持折叠进「更多」菜单、点击切换高亮、至少保留1个顶栏护栏及恢复默认', async () => {
   const app = await loadPopup(
     {
       lastActivePopupTab: 'sync',
       navCustomConfig: {
-        order: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
-        hidden: ['sync', 'ledger'],
-        contentSubOrder: ['quick', 'parser'],
-        contentSubHidden: ['parser'],
+        order: ['hotsearch', 'quickPost', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
+        more: ['ledger', 'topicPin'],
+        hidden: ['sync', 'parser'],
       },
     },
     {
@@ -2682,51 +2675,60 @@ test('导航栏与内容发布二级模式自定义：支持排序、隐藏、�
     }
   );
 
-  // 上次停留的 sync 已被隐藏，启动自动回退到排在第一位的可见标签 hotsearch
+  // sync 隐藏 → 自动回退到排在第一位的顶栏可见页 hotsearch
   assert.equal(app.elements.get('tabNavSync').style.display, 'none');
+  assert.equal(app.elements.get('tabNavParser').style.display, 'none');
   assert.equal(app.elements.get('tabNavLedger').style.display, 'none');
+  assert.equal(app.elements.get('tabNavTopicPin').style.display, 'none');
   assert.equal(app.elements.get('tabNavHotsearch').style.display, '');
+  assert.equal(app.elements.get('tabNavMore').style.display, '');
   assert.equal(app.elements.get('panelHotsearch').style.display, 'block');
-  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '4/6 显示');
+  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '3 顶栏 · 2 更多 · 2 隐藏');
 
-  // 切到内容发布：因隐藏了「任务解析」，双卡切换栏自动隐藏、停留在「快捷直发」、派单跳转提示条不再弹出
-  await app.elements.get('tabNavParser').click();
-  assert.equal(app.elements.get('panelParser').style.display, 'block');
-  assert.equal(app.elements.get('contentPublishModeBar').style.display, 'none');
+  // 打开「更多」下拉菜单，包含 2 个折叠项（发博记录 / 话题置顶），点击「发博记录」切换到账本并高亮「更多」标签为「发博记录」
+  await app.elements.get('tabNavMore').click();
+  assert.equal(app.elements.get('navMorePopover').classList.contains('is-open'), true);
+  assert.equal(app.elements.get('navMorePopover').children.length, 2);
+  await app.elements.get('navMorePopover').children[0].click();
+  assert.equal(app.elements.get('navMorePopover').classList.contains('is-open'), false);
+  assert.equal(app.elements.get('panelLedger').style.display, 'block');
+  assert.equal(app.elements.get('tabNavMore').classList.contains('active'), true);
+  assert.equal(app.elements.get('tabNavMoreLabel').textContent, '发博记录');
+
+  // 切回快捷直发：「更多」文案恢复为「更多」；因隐藏了「任务解析」，派单跳转提示条不再弹出
+  await app.elements.get('tabNavQuickPost').click();
+  assert.equal(app.elements.get('tabNavMoreLabel').textContent, '更多');
   assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
-  assert.equal(app.elements.get('contentSubParser').style.display, 'none');
   app.elements.get('qpContentInput').value = '辛苦大号+2中号 @新浪热点值班\n#隐藏解析模式测试# 正文';
   await app.elements.get('qpContentInput').emit('input');
   assert.equal(app.elements.get('qpDispatchHintBanner').style.display, 'none');
 
-  // 极端异常配置（企图隐藏全部主导航与全部二级模式）会被护栏兜底至少保留 1 项
+  // 极端异常配置（企图把全部导航放进「更多」或「隐藏」）→ 顶栏至少保留 1 个常驻导航
   const appGuard = await loadPopup(
     {
       navCustomConfig: {
-        order: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
-        hidden: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
-        contentSubOrder: ['parser', 'quick'],
-        contentSubHidden: ['parser', 'quick'],
+        order: ['hotsearch', 'quickPost', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
+        more: ['hotsearch', 'quickPost'],
+        hidden: ['parser', 'sync', 'schedule', 'ledger', 'topicPin'],
       },
     },
     {
       GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
     }
   );
-  assert.equal(appGuard.elements.get('navCustomizeCountBadge').textContent, '1/6 显示');
   assert.equal(appGuard.elements.get('tabNavHotsearch').style.display, '');
-  assert.equal(appGuard.elements.get('contentSubParser').style.display, 'flex');
-  assert.equal(appGuard.elements.get('panelQuickPost').style.display, 'none');
+  assert.equal(appGuard.elements.get('tabNavMore').style.display, '');
+  assert.equal(appGuard.elements.get('navCustomizeCountBadge').textContent, '1 顶栏 · 1 更多 · 5 隐藏');
 
-  // 点击「恢复默认」恢复全部 6 个导航与 2 个内容发布子模式
+  // 点击「恢复默认」：7 项全回顶栏，「更多」按钮自动隐藏
   await app.elements.get('btnResetNavCustom').click();
-  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '6/6 显示');
+  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '7/7 顶栏');
+  assert.equal(app.elements.get('tabNavMore').style.display, 'none');
   assert.equal(app.elements.get('tabNavSync').style.display, '');
   assert.equal(app.elements.get('tabNavLedger').style.display, '');
-  assert.equal(app.elements.get('contentPublishModeBar').style.display, '');
-  assert.deepEqual(Array.from(app.storage.navCustomConfig.order), ['sync', 'schedule', 'parser', 'ledger', 'topicPin', 'hotsearch']);
+  assert.deepEqual(Array.from(app.storage.navCustomConfig.order), ['sync', 'schedule', 'quickPost', 'parser', 'ledger', 'topicPin', 'hotsearch']);
+  assert.deepEqual(Array.from(app.storage.navCustomConfig.more), []);
   assert.deepEqual(Array.from(app.storage.navCustomConfig.hidden), []);
-  assert.deepEqual(Array.from(app.storage.navCustomConfig.contentSubHidden), []);
 });
 
 test('快捷直发散列发布：收到后台首条成功广播 QUICK_POST_DRAFT_CLEARED 时立即清内容并保留已选账号，且不误清用户已改写的新文案', async () => {

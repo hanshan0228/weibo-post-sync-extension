@@ -216,21 +216,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   // ── 2. 多 Tab 导航切换 ──
   const tabNavSync = document.getElementById("tabNavSync");
   const tabNavSchedule = document.getElementById("tabNavSchedule");
+  const tabNavQuickPost = document.getElementById("tabNavQuickPost");
   const tabNavParser = document.getElementById("tabNavParser");
   const tabNavLedger = document.getElementById("tabNavLedger");
   const tabNavTopicPin = document.getElementById("tabNavTopicPin");
   const tabNavHotsearch = document.getElementById("tabNavHotsearch");
+  const tabNavMore = document.getElementById("tabNavMore");
+  const tabNavMoreLabel = document.getElementById("tabNavMoreLabel");
+  const navMoreBadge = document.getElementById("navMoreBadge");
+  const navMorePopover = document.getElementById("navMorePopover");
   const tabNavSettings = document.getElementById("tabNavSettings");
   const tabNavLogs = document.getElementById("tabNavLogs");
 
   const panelSync = document.getElementById("panelSync");
   const panelSchedule = document.getElementById("panelSchedule");
-  const panelParser = document.getElementById("panelParser");
   const panelQuickPost = document.getElementById("panelQuickPost");
-  const contentSubParser = document.getElementById("contentSubParser");
-  const contentPublishModeBar = document.getElementById("contentPublishModeBar");
-  const btnContentModeQuick = document.getElementById("btnContentModeQuick");
-  const btnContentModeParser = document.getElementById("btnContentModeParser");
+  const panelParser = document.getElementById("panelParser");
   const navCustomizeList = document.getElementById("navCustomizeList");
   const navCustomizeCountBadge = document.getElementById("navCustomizeCountBadge");
   const btnResetNavCustom = document.getElementById("btnResetNavCustom");
@@ -292,34 +293,35 @@ document.addEventListener("DOMContentLoaded", async () => {
   const footerStatusDot = document.getElementById("footerStatusDot");
 
   const navTabIndicator = document.getElementById("navTabIndicator");
-  const DEFAULT_MAIN_NAV_ORDER = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch"];
-  const DEFAULT_CONTENT_SUB_ORDER = ["quick", "parser"];
+  const DEFAULT_MAIN_NAV_ORDER = ["sync", "schedule", "quickPost", "parser", "ledger", "topicPin", "hotsearch"];
   const NAV_TAB_LABELS = {
     sync: "文档发布",
     schedule: "定时管理",
-    parser: "内容发布",
+    quickPost: "快捷直发",
+    parser: "任务解析",
     ledger: "发博记录",
     topicPin: "话题置顶",
     hotsearch: "热搜写入",
   };
-  const CONTENT_SUB_LABELS = {
-    quick: "快捷直发",
-    parser: "任务解析",
-  };
 
   let navCustomConfig = {
     order: [...DEFAULT_MAIN_NAV_ORDER],
+    more: [],
     hidden: [],
-    contentSubOrder: [...DEFAULT_CONTENT_SUB_ORDER],
-    contentSubHidden: [],
   };
 
   const normalizeNavCustomConfig = (raw) => {
     const src = raw && typeof raw === "object" ? raw : {};
     const validMain = new Set(DEFAULT_MAIN_NAV_ORDER);
+    const rawOrder = Array.isArray(src.order) ? [...src.order] : [];
+    const hadQuickPost = rawOrder.includes("quickPost");
     const order = [];
-    for (const k of Array.isArray(src.order) ? src.order : []) {
+    for (const k of rawOrder) {
       if (validMain.has(k) && !order.includes(k)) order.push(k);
+    }
+    if (!hadQuickPost && order.includes("parser")) {
+      // 平滑迁移旧版 6-tab（内容发布）配置：把「快捷直发」插在「任务解析」之前
+      order.splice(order.indexOf("parser"), 0, "quickPost");
     }
     for (const k of DEFAULT_MAIN_NAV_ORDER) {
       if (!order.includes(k)) order.push(k);
@@ -328,31 +330,53 @@ document.addEventListener("DOMContentLoaded", async () => {
     for (const k of Array.isArray(src.hidden) ? src.hidden : []) {
       if (validMain.has(k) && !hidden.includes(k)) hidden.push(k);
     }
-    if (hidden.length >= order.length) {
-      const keep = order[0] || "parser";
-      const idx = hidden.indexOf(keep);
-      if (idx !== -1) hidden.splice(idx, 1);
+    if (!hadQuickPost) {
+      if (hidden.includes("parser") && !hidden.includes("quickPost")) {
+        hidden.push("quickPost");
+      }
+      const legacySubHidden = Array.isArray(src.contentSubHidden) ? src.contentSubHidden : [];
+      if (legacySubHidden.includes("quick") && !hidden.includes("quickPost")) {
+        hidden.push("quickPost");
+      }
+      if (legacySubHidden.includes("parser") && !hidden.includes("parser")) {
+        hidden.push("parser");
+      }
     }
+    const hiddenSet = new Set(hidden);
+    const more = [];
+    for (const k of Array.isArray(src.more) ? src.more : []) {
+      if (validMain.has(k) && !hiddenSet.has(k) && !more.includes(k)) more.push(k);
+    }
+    const moreSet = new Set(more);
+    // 顶栏至少保留 1 个常驻导航（若全部被收进更多或隐藏，自动提拔第一个可用项回顶栏）
+    const pinnedCount = order.filter((k) => !hiddenSet.has(k) && !moreSet.has(k)).length;
+    if (pinnedCount === 0) {
+      const candidate = order.find((k) => !hiddenSet.has(k)) || order[0] || "quickPost";
+      const mIdx = more.indexOf(candidate);
+      if (mIdx !== -1) more.splice(mIdx, 1);
+      const hIdx = hidden.indexOf(candidate);
+      if (hIdx !== -1) hidden.splice(hIdx, 1);
+    }
+    return { order, more, hidden };
+  };
 
-    const validSub = new Set(DEFAULT_CONTENT_SUB_ORDER);
-    const contentSubOrder = [];
-    for (const k of Array.isArray(src.contentSubOrder) ? src.contentSubOrder : []) {
-      if (validSub.has(k) && !contentSubOrder.includes(k)) contentSubOrder.push(k);
-    }
-    for (const k of DEFAULT_CONTENT_SUB_ORDER) {
-      if (!contentSubOrder.includes(k)) contentSubOrder.push(k);
-    }
-    const contentSubHidden = [];
-    for (const k of Array.isArray(src.contentSubHidden) ? src.contentSubHidden : []) {
-      if (validSub.has(k) && !contentSubHidden.includes(k)) contentSubHidden.push(k);
-    }
-    if (contentSubHidden.length >= contentSubOrder.length) {
-      const keepSub = contentSubOrder[0] || "quick";
-      const idx = contentSubHidden.indexOf(keepSub);
-      if (idx !== -1) contentSubHidden.splice(idx, 1);
-    }
+  const getTabPlacement = (tabKey, cfg = navCustomConfig) => {
+    if ((cfg.hidden || []).includes(tabKey)) return "hidden";
+    if ((cfg.more || []).includes(tabKey)) return "more";
+    return "pinned";
+  };
 
-    return { order, hidden, contentSubOrder, contentSubHidden };
+  const getPinnedMainTabs = (cfg = navCustomConfig) => {
+    const hiddenSet = new Set(cfg.hidden || []);
+    const moreSet = new Set(cfg.more || []);
+    const list = (cfg.order || DEFAULT_MAIN_NAV_ORDER).filter((k) => !hiddenSet.has(k) && !moreSet.has(k));
+    return list.length > 0 ? list : [DEFAULT_MAIN_NAV_ORDER[0]];
+  };
+
+  const getMoreMainTabs = (cfg = navCustomConfig) => {
+    const hiddenSet = new Set(cfg.hidden || []);
+    const moreSet = new Set(cfg.more || []);
+    return (cfg.order || DEFAULT_MAIN_NAV_ORDER).filter((k) => !hiddenSet.has(k) && moreSet.has(k));
   };
 
   const getVisibleMainTabs = (cfg = navCustomConfig) => {
@@ -361,20 +385,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     return list.length > 0 ? list : [DEFAULT_MAIN_NAV_ORDER[0]];
   };
 
-  const getVisibleContentSubs = (cfg = navCustomConfig) => {
-    const hiddenSet = new Set(cfg.contentSubHidden || []);
-    const list = (cfg.contentSubOrder || DEFAULT_CONTENT_SUB_ORDER).filter((k) => !hiddenSet.has(k));
-    return list.length > 0 ? list : ["quick"];
-  };
-
   const isMainTabHidden = (tabKey) => (navCustomConfig.hidden || []).includes(tabKey);
-  const isContentSubHidden = (subKey) => (navCustomConfig.contentSubHidden || []).includes(subKey);
+  const isMainTabInMore = (tabKey) => (navCustomConfig.more || []).includes(tabKey);
 
   const tabOrder = [...DEFAULT_MAIN_NAV_ORDER, "settings", "logs"];
   const mainTabNames = new Set(DEFAULT_MAIN_NAV_ORDER);
-  let activeTabName = "parser";
-  let lastMainTabName = "parser";
-  let contentPublishMode = "quick";
+  let activeTabName = "quickPost";
+  let lastMainTabName = "quickPost";
   const isBrowserPaint = typeof requestAnimationFrame === "function";
   const debounceInBrowser = (fn, delayMs = 120) => {
     let timer = null;
@@ -646,81 +663,126 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   };
 
-  const setContentPublishMode = (mode, { syncGlass = true } = {}) => {
-    const visibleSubs = getVisibleContentSubs();
-    const requested = mode === "parser" ? "parser" : "quick";
-    const nextMode = visibleSubs.includes(requested) ? requested : visibleSubs[0];
-    contentPublishMode = nextMode;
-    btnContentModeQuick?.classList?.toggle("active", nextMode === "quick");
-    btnContentModeParser?.classList?.toggle("active", nextMode === "parser");
-    btnContentModeQuick?.setAttribute?.("aria-selected", nextMode === "quick" ? "true" : "false");
-    btnContentModeParser?.setAttribute?.("aria-selected", nextMode === "parser" ? "true" : "false");
-    if (panelQuickPost) panelQuickPost.style.display = nextMode === "quick" ? "flex" : "none";
-    if (contentSubParser) contentSubParser.style.display = nextMode === "parser" ? "flex" : "none";
-    if (nextMode === "quick") {
-      if (!quickPostLoaded) ensureQuickPostLoaded();
-      else {
-        renderQuickPostAccounts();
-        renderQuickPostPresets();
-        renderQuickPostImages();
-      }
-    } else {
-      if (!parsedDraftLoaded) ensureParsedDraftLoaded();
-      else if (parserDirty) {
-        parserDirty = false;
-        renderParserSharedImages();
-        renderParsedTasksPreview();
+  let navMoreMenuOpen = false;
+  const setNavMoreMenuOpen = (open) => {
+    const moreTabs = getMoreMainTabs();
+    const nextOpen = Boolean(open) && moreTabs.length > 0;
+    navMoreMenuOpen = nextOpen;
+    if (nextOpen) renderNavMoreMenu();
+    navMorePopover?.classList?.toggle("is-open", nextOpen);
+    navMorePopover?.setAttribute?.("aria-hidden", nextOpen ? "false" : "true");
+    tabNavMore?.classList?.toggle("is-menu-open", nextOpen);
+    tabNavMore?.setAttribute?.("aria-expanded", nextOpen ? "true" : "false");
+  };
+
+  const getTabBadgeSnapshot = (key) => {
+    const badgeMap = {
+      schedule: schedBadge,
+      topicPin: topicPinBadge,
+      hotsearch: hotsearchBadge,
+    };
+    const el = badgeMap[key];
+    if (!el || el.style?.display === "none") return { visible: false, text: "", count: 0, isError: false };
+    const text = String(el.textContent || "").trim();
+    const count = parseInt(text, 10) || 0;
+    const isError = Boolean(el.classList?.contains?.("is-error"));
+    return { visible: count > 0 || Boolean(text && text !== "0"), text, count, isError };
+  };
+
+  const syncNavMoreBadge = () => {
+    const moreTabs = getMoreMainTabs();
+    if (!navMoreBadge) return;
+    let total = 0;
+    let hasError = false;
+    for (const key of moreTabs) {
+      const snap = getTabBadgeSnapshot(key);
+      if (snap.visible) {
+        total += snap.count > 0 ? snap.count : 1;
+        if (snap.isError) hasError = true;
       }
     }
-    if (syncGlass && isBrowserPaint) {
-      requestAnimationFrame(() => syncAllSegmentedGlassRails(false));
+    if (total > 0) {
+      navMoreBadge.textContent = String(total > 99 ? "99+" : total);
+      navMoreBadge.style.display = "inline-flex";
+      navMoreBadge.classList?.toggle("is-error", hasError);
+    } else {
+      navMoreBadge.style.display = "none";
+      navMoreBadge.classList?.remove("is-error");
     }
   };
+
+  const renderNavMoreMenu = () => {
+    if (!navMorePopover) return;
+    const moreTabs = getMoreMainTabs();
+    navMorePopover.innerHTML = "";
+    moreTabs.forEach((key) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isCurrent = activeTabName === key;
+      btn.className = `nav-more-item${isCurrent ? " active" : ""}`;
+      btn.dataset.navKey = key;
+      if (typeof btn.setAttribute === "function") btn.setAttribute("role", "menuitem");
+      const snap = getTabBadgeSnapshot(key);
+      const badgeHtml = snap.visible
+        ? `<span class="nav-badge${snap.isError ? " is-error" : ""}">${snap.text}</span>`
+        : "";
+      const checkHtml = isCurrent
+        ? `<svg class="nav-more-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`
+        : "";
+      btn.innerHTML = `<span>${NAV_TAB_LABELS[key] || key}</span><span class="nav-more-item-right">${badgeHtml}${checkHtml}</span>`;
+      btn.addEventListener("click", () => {
+        setNavMoreMenuOpen(false);
+        switchTab(key);
+      });
+      navMorePopover.appendChild(btn);
+    });
+    syncNavMoreBadge();
+  };
+
+  if (isBrowserPaint && typeof MutationObserver === "function") {
+    [schedBadge, topicPinBadge, hotsearchBadge].forEach((badgeEl) => {
+      if (!badgeEl) return;
+      const mo = new MutationObserver(() => {
+        syncNavMoreBadge();
+        if (navMoreMenuOpen) renderNavMoreMenu();
+      });
+      mo.observe(badgeEl, { attributes: true, childList: true, characterData: true, subtree: true });
+    });
+  }
 
   let draggedNavKey = "";
   const renderNavCustomizeList = () => {
     if (!navCustomizeList) return;
     const cfg = navCustomConfig;
-    const hiddenSet = new Set(cfg.hidden);
-    const subHiddenSet = new Set(cfg.contentSubHidden);
-    const visibleMainCount = cfg.order.length - hiddenSet.size;
-    const visibleSubCount = cfg.contentSubOrder.length - subHiddenSet.size;
+    const pinnedCount = getPinnedMainTabs(cfg).length;
+    const moreCount = getMoreMainTabs(cfg).length;
+    const hiddenCount = cfg.hidden.length;
 
     if (navCustomizeCountBadge) {
-      navCustomizeCountBadge.textContent = `${visibleMainCount}/${cfg.order.length} 显示`;
+      if (moreCount === 0 && hiddenCount === 0) {
+        navCustomizeCountBadge.textContent = `${pinnedCount}/${cfg.order.length} 顶栏`;
+      } else {
+        const parts = [`${pinnedCount} 顶栏`];
+        if (moreCount > 0) parts.push(`${moreCount} 更多`);
+        if (hiddenCount > 0) parts.push(`${hiddenCount} 隐藏`);
+        navCustomizeCountBadge.textContent = parts.join(" · ");
+      }
     }
 
     navCustomizeList.innerHTML = "";
     cfg.order.forEach((key, idx) => {
-      const isHidden = hiddenSet.has(key);
-      const isLastVisible = !isHidden && visibleMainCount <= 1;
+      const place = getTabPlacement(key, cfg);
+      const isLastPinned = place === "pinned" && pinnedCount <= 1;
       const item = document.createElement("div");
-      item.className = `nav-custom-item${isHidden ? " is-hidden" : ""}`;
+      item.className = `nav-custom-item${place === "hidden" ? " is-hidden" : ""}`;
       item.dataset.navKey = key;
       if (typeof item.setAttribute === "function") item.setAttribute("draggable", "true");
 
-      const subRowHtml = key === "parser"
-        ? `
-          <div class="nav-custom-sub-row">
-            <div class="nav-custom-sub-pills">
-              ${cfg.contentSubOrder.map((subKey) => {
-                const subHidden = subHiddenSet.has(subKey);
-                const subLocked = !subHidden && visibleSubCount <= 1;
-                return `
-                  <label class="nav-custom-sub-pill${subHidden ? " is-sub-hidden" : ""}" title="${subLocked ? "至少保留 1 个发布模式，如需整体隐藏请关闭上方「内容发布」" : `显示或隐藏「${CONTENT_SUB_LABELS[subKey]}」`}">
-                    <span>${CONTENT_SUB_LABELS[subKey]}</span>
-                    <span class="toggle-switch nav-custom-switch-sm">
-                      <input type="checkbox" class="nav-sub-toggle" data-sub-key="${subKey}" ${subHidden ? "" : "checked"} ${subLocked ? "disabled" : ""}>
-                      <span class="slider"></span>
-                    </span>
-                  </label>
-                `;
-              }).join("")}
-            </div>
-            ${visibleSubCount >= 2 ? `<button type="button" class="btn-xs btn-outline btn-swap-content-subs" title="互换快捷直发与任务解析的左右位置">⇄ 互换顺序</button>` : ""}
-          </div>
-        `
-        : "";
+      const statusTagHtml = place === "more"
+        ? `<span class="nav-custom-hidden-tag is-more">更多</span>`
+        : place === "hidden"
+          ? `<span class="nav-custom-hidden-tag">已隐藏</span>`
+          : "";
 
       item.innerHTML = `
         <div class="nav-custom-row">
@@ -733,18 +795,18 @@ document.addEventListener("DOMContentLoaded", async () => {
               </svg>
             </span>
             <span class="nav-custom-title">${NAV_TAB_LABELS[key] || key}</span>
-            ${isHidden ? `<span class="nav-custom-hidden-tag">已隐藏</span>` : ""}
+            ${statusTagHtml}
           </div>
           <div class="nav-custom-controls">
             <button type="button" class="nav-custom-move-btn btn-nav-move-up" data-nav-key="${key}" title="上移" ${idx === 0 ? "disabled" : ""}>↑</button>
             <button type="button" class="nav-custom-move-btn btn-nav-move-down" data-nav-key="${key}" title="下移" ${idx === cfg.order.length - 1 ? "disabled" : ""}>↓</button>
-            <label class="toggle-switch nav-custom-switch-sm" title="${isLastVisible ? "至少保留 1 个可见导航" : `显示或隐藏「${NAV_TAB_LABELS[key] || key}」`}">
-              <input type="checkbox" class="nav-main-toggle" data-nav-key="${key}" ${isHidden ? "" : "checked"} ${isLastVisible ? "disabled" : ""}>
-              <span class="slider"></span>
-            </label>
+            <div class="nav-place-seg" role="radiogroup" aria-label="${NAV_TAB_LABELS[key] || key} 显示位置">
+              <button type="button" class="nav-place-btn${place === "pinned" ? " active" : ""}" data-nav-key="${key}" data-place="pinned" title="常驻显示在顶部导航栏">顶栏</button>
+              <button type="button" class="nav-place-btn${place === "more" ? " active" : ""}" data-nav-key="${key}" data-place="more" ${isLastPinned ? "disabled" : ""} title="${isLastPinned ? "顶栏至少保留 1 个常驻导航" : "收进顶部「更多 ▾」下拉菜单"}">更多</button>
+              <button type="button" class="nav-place-btn${place === "hidden" ? " active" : ""}" data-nav-key="${key}" data-place="hidden" ${isLastPinned ? "disabled" : ""} title="${isLastPinned ? "顶栏至少保留 1 个常驻导航" : "从顶栏与更多菜单彻底隐藏"}">隐藏</button>
+            </div>
           </div>
         </div>
-        ${subRowHtml}
       `;
 
       const moveNav = (delta) => {
@@ -757,48 +819,32 @@ document.addEventListener("DOMContentLoaded", async () => {
         applyNavCustomConfig({ ...navCustomConfig, order: nextOrder }, { persist: true });
       };
 
+      const setPlacement = (targetPlace) => {
+        const curPlace = getTabPlacement(key);
+        if (curPlace === targetPlace) return;
+        if (curPlace === "pinned" && getPinnedMainTabs().length <= 1 && targetPlace !== "pinned") return;
+        const nextMore = new Set(navCustomConfig.more);
+        const nextHidden = new Set(navCustomConfig.hidden);
+        nextMore.delete(key);
+        nextHidden.delete(key);
+        if (targetPlace === "more") nextMore.add(key);
+        else if (targetPlace === "hidden") nextHidden.add(key);
+        applyNavCustomConfig({
+          ...navCustomConfig,
+          more: Array.from(nextMore),
+          hidden: Array.from(nextHidden),
+        }, { persist: true });
+      };
+
       item.querySelector?.(".btn-nav-move-up")?.addEventListener?.("click", () => moveNav(-1));
       item.querySelector?.(".btn-nav-move-down")?.addEventListener?.("click", () => moveNav(1));
-      item.querySelector?.(".nav-main-toggle")?.addEventListener?.("change", (ev) => {
-        const checked = Boolean(ev?.target?.checked);
-        const nextHidden = new Set(navCustomConfig.hidden);
-        if (checked) {
-          nextHidden.delete(key);
-        } else {
-          if (navCustomConfig.order.length - nextHidden.size <= 1) {
-            if (ev?.target) ev.target.checked = true;
-            return;
+      item.querySelectorAll?.(".nav-place-btn")?.forEach?.((pBtn) => {
+        pBtn.addEventListener("click", () => {
+          const targetPlace = pBtn.dataset?.place;
+          if (targetPlace === "pinned" || targetPlace === "more" || targetPlace === "hidden") {
+            setPlacement(targetPlace);
           }
-          nextHidden.add(key);
-        }
-        applyNavCustomConfig({ ...navCustomConfig, hidden: Array.from(nextHidden) }, { persist: true });
-      });
-
-      item.querySelectorAll?.(".nav-sub-toggle")?.forEach?.((subCb) => {
-        subCb.addEventListener("change", (ev) => {
-          const subKey = subCb.dataset?.subKey;
-          if (!subKey) return;
-          const checked = Boolean(ev?.target?.checked);
-          const nextSubHidden = new Set(navCustomConfig.contentSubHidden);
-          if (checked) {
-            nextSubHidden.delete(subKey);
-          } else {
-            if (navCustomConfig.contentSubOrder.length - nextSubHidden.size <= 1) {
-              if (ev?.target) ev.target.checked = true;
-              return;
-            }
-            nextSubHidden.add(subKey);
-          }
-          applyNavCustomConfig(
-            { ...navCustomConfig, contentSubHidden: Array.from(nextSubHidden) },
-            { persist: true }
-          );
         });
-      });
-
-      item.querySelector?.(".btn-swap-content-subs")?.addEventListener?.("click", () => {
-        const nextSubOrder = [...navCustomConfig.contentSubOrder].reverse();
-        applyNavCustomConfig({ ...navCustomConfig, contentSubOrder: nextSubOrder }, { persist: true });
       });
 
       if (typeof item.addEventListener === "function") {
@@ -856,59 +902,51 @@ document.addEventListener("DOMContentLoaded", async () => {
     const mainBtnMap = {
       sync: tabNavSync,
       schedule: tabNavSchedule,
+      quickPost: tabNavQuickPost,
       parser: tabNavParser,
       ledger: tabNavLedger,
       topicPin: tabNavTopicPin,
       hotsearch: tabNavHotsearch,
     };
     const hiddenSet = new Set(cfg.hidden);
-    const navBarEl = tabNavParser?.parentElement || tabNavSync?.parentElement || null;
+    const moreSet = new Set(cfg.more);
+    const pinnedMain = getPinnedMainTabs(cfg);
+    const moreMain = getMoreMainTabs(cfg);
+    const navBarEl = tabNavQuickPost?.parentElement || tabNavParser?.parentElement || tabNavSync?.parentElement || null;
 
     if (navBarEl && typeof navBarEl.appendChild === "function") {
       cfg.order.forEach((key) => {
         const btn = mainBtnMap[key];
         if (btn) navBarEl.appendChild(btn);
       });
+      if (tabNavMore) navBarEl.appendChild(tabNavMore);
     }
     cfg.order.forEach((key) => {
       const btn = mainBtnMap[key];
       if (!btn) return;
-      const isHidden = hiddenSet.has(key);
-      btn.style.display = isHidden ? "none" : "";
-      if (btn.dataset) btn.dataset.navHidden = isHidden ? "1" : "0";
+      const onBar = !hiddenSet.has(key) && !moreSet.has(key);
+      btn.style.display = onBar ? "" : "none";
+      if (btn.dataset) btn.dataset.navPlacement = getTabPlacement(key, cfg);
     });
 
-    const visibleMain = getVisibleMainTabs(cfg);
+    if (tabNavMore) {
+      tabNavMore.style.display = moreMain.length > 0 ? "" : "none";
+    }
+    if (moreMain.length === 0) {
+      setNavMoreMenuOpen(false);
+    }
+    if (tabNavMoreLabel) {
+      tabNavMoreLabel.textContent = moreSet.has(activeTabName) ? (NAV_TAB_LABELS[activeTabName] || "更多") : "更多";
+    }
+    renderNavMoreMenu();
+
     const hiddenMain = cfg.order.filter((k) => hiddenSet.has(k));
-    tabOrder.splice(0, tabOrder.length, ...visibleMain, ...hiddenMain, "settings", "logs");
+    tabOrder.splice(0, tabOrder.length, ...pinnedMain, ...moreMain, ...hiddenMain, "settings", "logs");
 
-    if (!visibleMain.includes(lastMainTabName)) {
-      lastMainTabName = visibleMain[0];
+    if (hiddenSet.has(lastMainTabName)) {
+      lastMainTabName = pinnedMain[0];
     }
 
-    // 内容发布二级模式（快捷直发 / 任务解析）显隐与排序
-    const subBtnMap = {
-      quick: btnContentModeQuick,
-      parser: btnContentModeParser,
-    };
-    const subHiddenSet = new Set(cfg.contentSubHidden);
-    const visibleSubs = getVisibleContentSubs(cfg);
-    if (contentPublishModeBar && typeof contentPublishModeBar.appendChild === "function") {
-      cfg.contentSubOrder.forEach((subKey) => {
-        const subBtn = subBtnMap[subKey];
-        if (subBtn) contentPublishModeBar.appendChild(subBtn);
-      });
-    }
-    cfg.contentSubOrder.forEach((subKey) => {
-      const subBtn = subBtnMap[subKey];
-      if (subBtn) subBtn.style.display = subHiddenSet.has(subKey) ? "none" : "";
-    });
-    if (contentPublishModeBar) {
-      contentPublishModeBar.style.display = visibleSubs.length <= 1 ? "none" : "";
-    }
-    if (!visibleSubs.includes(contentPublishMode)) {
-      setContentPublishMode(visibleSubs[0], { syncGlass: false });
-    }
     if (typeof updateQuickPostContentMeta === "function") {
       updateQuickPostContentMeta();
     }
@@ -923,12 +961,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     if (mainTabNames.has(activeTabName) && hiddenSet.has(activeTabName)) {
-      switchTab(visibleMain[0], persist);
-    } else if (syncGlass && isBrowserPaint) {
-      requestAnimationFrame(() => {
-        const currentActive = document.querySelector(".nav-tab.active");
-        if (currentActive) syncNavIndicator(currentActive, true);
-      });
+      switchTab(pinnedMain[0], persist);
+    } else {
+      if (mainTabNames.has(activeTabName)) {
+        const highlightBtn = moreSet.has(activeTabName) ? tabNavMore : mainBtnMap[activeTabName];
+        [tabNavSync, tabNavSchedule, tabNavQuickPost, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavMore].forEach((b) => {
+          b?.classList?.remove("active", "is-fallback-bg");
+        });
+        if (highlightBtn) {
+          highlightBtn.classList?.add("active");
+          if (syncGlass && isBrowserPaint) {
+            requestAnimationFrame(() => syncNavIndicator(highlightBtn, true));
+          }
+        }
+      } else if (syncGlass && isBrowserPaint) {
+        requestAnimationFrame(() => {
+          const currentActive = document.querySelector(".nav-tab.active");
+          if (currentActive) syncNavIndicator(currentActive, true);
+        });
+      }
     }
 
     renderNavCustomizeList();
@@ -937,19 +988,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   btnResetNavCustom?.addEventListener?.("click", () => {
     applyNavCustomConfig({
       order: [...DEFAULT_MAIN_NAV_ORDER],
+      more: [],
       hidden: [],
-      contentSubOrder: [...DEFAULT_CONTENT_SUB_ORDER],
-      contentSubHidden: [],
     }, { persist: true });
     appendLog("已恢复默认导航栏顺序与显示设置", "info");
   });
 
   let tabSwitchSeq = 0;
-  const switchTab = (rawTabName, persist = true) => {
-    const tabName = rawTabName === "quickPost" ? "parser" : rawTabName;
-    if (rawTabName === "quickPost") {
-      setContentPublishMode("quick", { syncGlass: false });
-    }
+  const switchTab = (tabName, persist = true) => {
+    setNavMoreMenuOpen(false);
     const seq = ++tabSwitchSeq;
     const prevIdx = tabOrder.indexOf(activeTabName);
     const nextIdx = tabOrder.indexOf(tabName);
@@ -971,6 +1018,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const tabMap = {
       sync: [tabNavSync, panelSync],
       schedule: [tabNavSchedule, panelSchedule],
+      quickPost: [tabNavQuickPost, panelQuickPost],
       parser: [tabNavParser, panelParser],
       ledger: [tabNavLedger, panelLedger],
       topicPin: [tabNavTopicPin, panelTopicPin],
@@ -978,15 +1026,21 @@ document.addEventListener("DOMContentLoaded", async () => {
       settings: [tabNavSettings, panelSettings],
       logs: [tabNavLogs, panelLogs],
     };
-    const [activeBtn, activePanel] = tabMap[tabName] || [null, null];
+    const [rawBtn, activePanel] = tabMap[tabName] || [null, null];
+    const inMore = mainTabNames.has(tabName) && isMainTabInMore(tabName);
+    const activeBtn = inMore && tabNavMore ? tabNavMore : rawBtn;
+
+    if (tabNavMoreLabel) {
+      tabNavMoreLabel.textContent = inMore ? (NAV_TAB_LABELS[tabName] || "更多") : "更多";
+    }
 
     // 先在任何 DOM 写操作前读取按钮几何尺寸，避免强制同步回流（Layout Thrashing）
     const measuredRect = activeBtn ? { width: activeBtn.offsetWidth || 0, left: activeBtn.offsetLeft || 0 } : null;
 
-    [tabNavSync, tabNavSchedule, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavSettings, tabNavLogs].forEach((btn) => {
+    [tabNavSync, tabNavSchedule, tabNavQuickPost, tabNavParser, tabNavLedger, tabNavTopicPin, tabNavHotsearch, tabNavMore, tabNavSettings, tabNavLogs].forEach((btn) => {
       btn?.classList.remove("active", "is-fallback-bg");
     });
-    [panelSync, panelSchedule, panelParser, panelLedger, panelTopicPin, panelHotsearch, panelSettings, panelLogs].forEach((p) => {
+    [panelSync, panelSchedule, panelQuickPost, panelParser, panelLedger, panelTopicPin, panelHotsearch, panelSettings, panelLogs].forEach((p) => {
       if (p) {
         p.style.display = "none";
         p.classList.remove("is-entering");
@@ -998,11 +1052,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       syncNavIndicator(activeBtn, !persist, measuredRect);
     }
     if (activePanel) {
-      activePanel.style.display = "block";
+      activePanel.style.display = tabName === "quickPost" ? "flex" : "block";
       if (persist) animatePanelEnter(activePanel, dir);
       if (isBrowserPaint) {
         requestAnimationFrame(() => syncAllSegmentedGlassRails(true));
       }
+    }
+    if (getMoreMainTabs().length > 0) {
+      renderNavMoreMenu();
     }
 
     const hydrateActiveTab = () => {
@@ -1027,7 +1084,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         preloadedScheduleData = null;
         scheduleBadgeLoaded = true;
         refreshScheduleQueue(pre);
-      } else if (tabName === "parser") {
+      } else if (tabName === "quickPost") {
         if (!quickPostLoaded) {
           ensureQuickPostLoaded();
         } else {
@@ -1035,6 +1092,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           renderQuickPostPresets();
           renderQuickPostImages();
         }
+      } else if (tabName === "parser") {
         if (!parsedDraftLoaded) {
           ensureParsedDraftLoaded();
         } else if (parserDirty) {
@@ -1089,19 +1147,37 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   tabNavSync?.addEventListener("click", () => switchTab("sync"));
   tabNavSchedule?.addEventListener("click", () => switchTab("schedule"));
+  tabNavQuickPost?.addEventListener("click", () => switchTab("quickPost"));
   tabNavParser?.addEventListener("click", () => switchTab("parser"));
-  btnContentModeQuick?.addEventListener("click", () => setContentPublishMode("quick"));
-  btnContentModeParser?.addEventListener("click", () => setContentPublishMode("parser"));
   tabNavLedger?.addEventListener("click", () => switchTab("ledger"));
   tabNavTopicPin?.addEventListener("click", () => switchTab("topicPin"));
   tabNavHotsearch?.addEventListener("click", () => switchTab("hotsearch"));
+  tabNavMore?.addEventListener("click", () => setNavMoreMenuOpen(!navMoreMenuOpen));
   tabNavSettings?.addEventListener("click", () => toggleUtilityTab("settings"));
   tabNavLogs?.addEventListener("click", () => toggleUtilityTab("logs"));
   footerLogStatus?.addEventListener("click", () => toggleUtilityTab("logs"));
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("click", (e) => {
+      if (!navMoreMenuOpen) return;
+      const target = e?.target || null;
+      if (
+        target &&
+        (target === tabNavMore ||
+          target === navMorePopover ||
+          tabNavMore?.contains?.(target) ||
+          navMorePopover?.contains?.(target))
+      ) {
+        return;
+      }
+      setNavMoreMenuOpen(false);
+    });
     document.addEventListener("keydown", (e) => {
       if (e?.key !== "Escape") return;
+      if (navMoreMenuOpen) {
+        setNavMoreMenuOpen(false);
+        return;
+      }
       if (activeTabName !== "logs" && activeTabName !== "settings") return;
       const tag = String(document.activeElement?.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -1790,8 +1866,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderNavCustomizeList();
     }
 
-    const rawSavedTab = stored.lastActivePopupTab;
-    const savedTab = rawSavedTab === "quickPost" ? "parser" : rawSavedTab;
+    const savedTab = stored.lastActivePopupTab;
     const visibleMainTabs = getVisibleMainTabs();
     const defaultMainTab = visibleMainTabs.includes(activeTabName) ? activeTabName : visibleMainTabs[0];
     const initialTab = !savedTab
@@ -1864,9 +1939,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else {
         const currentActive = document.querySelector(".nav-tab.active");
         if (currentActive) syncNavIndicator(currentActive, true);
-        if (initialTab === "parser") {
-          setContentPublishMode(getVisibleContentSubs()[0], { syncGlass: false });
+        if (initialTab === "quickPost") {
           ensureQuickPostLoaded();
+        } else if (initialTab === "parser") {
+          ensureParsedDraftLoaded();
         } else if (initialTab === "sync") {
           ensureScannedCacheLoaded();
           ensureScheduleBadgeLoaded();
@@ -1883,7 +1959,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       applyScannedCacheData(stored, initialTab === "sync");
       applyParsedDraftData(stored, initialTab === "parser");
       applyQuickPostData(stored);
-      setContentPublishMode(getVisibleContentSubs()[0], { syncGlass: false });
       if (tabSwitchSeq === 0 && initialTab !== activeTabName) {
         switchTab(initialTab, false);
       }
@@ -3527,8 +3602,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  const btnToggleSchedSearch = document.getElementById("btnToggleSchedSearch");
+  const schedSearchDrawer = document.getElementById("schedSearchDrawer");
+  const syncSchedSearchToggleState = () => {
+    if (!btnToggleSchedSearch) return;
+    const isOpen = Boolean(schedSearchDrawer && schedSearchDrawer.style.display !== "none");
+    const hasQuery = Boolean(String(schedSearchInput?.value || "").trim());
+    btnToggleSchedSearch.classList?.toggle("is-active", isOpen || hasQuery);
+  };
+  btnToggleSchedSearch?.addEventListener("click", () => {
+    if (!schedSearchDrawer) return;
+    const nextOpen = schedSearchDrawer.style.display === "none";
+    schedSearchDrawer.style.display = nextOpen ? "flex" : "none";
+    syncSchedSearchToggleState();
+    if (nextOpen) schedSearchInput?.focus?.();
+  });
+
   if (schedSearchInput) {
     schedSearchInput.addEventListener("input", debounceInBrowser(() => {
+      syncSchedSearchToggleState();
       if (Array.isArray(cachedScheduledTasks) && cachedScheduledTasks.length > 0) {
         refreshScheduleQueue({
           scheduledTasks: cachedScheduledTasks,
@@ -9667,7 +9759,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       .filter((it) => it.kind === "file" && /^image\//i.test(it.type))
       .map((it) => it.getAsFile())
       .filter(Boolean);
-    if (activeTabName === "parser" && contentPublishMode === "parser") {
+    if (activeTabName === "parser") {
       const plainText = String(e.clipboardData?.getData?.("text/plain") || "").trim();
       const inDropzone = Boolean(
         parserImagesDropzone &&
@@ -9685,7 +9777,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       return;
     }
-    if (activeTabName === "parser" && contentPublishMode === "quick") {
+    if (activeTabName === "quickPost") {
       const targetEl = e.target;
       const targetTag = String(targetEl?.tagName || "").toUpperCase();
       const isOtherField = (targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT") && targetEl !== qpContentInput;
@@ -10622,7 +10714,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
     if (qpDispatchHintBanner) {
-      const hintMsg = isContentSubHidden("parser") ? "" : detectQuickPostDispatchHint(text);
+      const hintMsg = isMainTabHidden("parser") ? "" : detectQuickPostDispatchHint(text);
       if (hintMsg) {
         if (qpDispatchHintText) qpDispatchHintText.textContent = hintMsg;
         qpDispatchHintBanner.style.display = "flex";
@@ -10778,7 +10870,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderParserSharedImages();
     }
     clearQuickPostComposer({ clearAccounts: false });
-    setContentPublishMode("parser");
+    switchTab("parser");
     await runParseTasksPreview();
     appendLog("已将内容与配图转入「任务解析」并完成自动预览", "info");
   });
