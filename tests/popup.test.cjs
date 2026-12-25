@@ -1337,7 +1337,7 @@ test('点击智能解析预览左侧的一键粘贴解析按钮可将剪贴板�
   await app.elements.get('btnPasteParser').click();
   assert.equal(input.value, clipText);
   assert.equal(input.style.display, 'none');
-  assert.equal(app.elements.get('btnToggleParserInput').textContent, '🔽 展开原文');
+  assert.equal(app.elements.get('btnToggleParserInput').textContent, '展开原文');
   assert.equal(app.elements.get('parserCountBadge').textContent, '已解析 4 条任务');
 });
 
@@ -2008,7 +2008,7 @@ test('任务解析支持先上传配图再解析5个账号，并合并下发同�
   for (const t of app1.storage.cachedParsedTasks) {
     assert.deepEqual([...t.imgUrls], [...firstUrls]);
   }
-  assert.match(app1.elements.get('parsedTasksPreviewContainer').children[0].innerHTML, /🖼️ 2图/);
+  assert.match(app1.elements.get('parsedTasksPreviewContainer').children[0].innerHTML, />2图</);
 
   // 模拟关闭重开弹窗后，通用配图与 5 条带图任务完整恢复
   const app2 = await loadPopup(app1.storage, {
@@ -2437,6 +2437,345 @@ test('方案A+C：排队返回正确提示、formatPipelineSummary 显示异步�
   app.api.setParsedTasks([{ account: '新浪热点', content: '排队测试文案', poll: null }]);
   await app.elements.get('btnParserRunNow').click();
   assert.ok(app.elements.get('logWindow').children.some((node) => node.textContent.includes('已加入排队队列（第 2 位）')));
+});
+
+test('内容发布（快捷直发模式）：账号多选/搜索/分组预设、话题闭合校验、立即/散列/转发与定时发布', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点', '新浪AI', '微资讯', '禁用号'],
+      disabledAccounts: ['禁用号'],
+      quickPostAccountPresets: [
+        { id: 'p1', name: '核心双号', accounts: ['新浪热点', '新浪AI'] },
+      ],
+      quickPostDraft: {
+        accounts: ['新浪热点'],
+        content: '#未闭合话题 正文测试',
+        repostUrl: 'https://weibo.com/123456/OrigPost1',
+        commentOriginal: true,
+        imgUrls: [],
+      },
+    },
+    {
+      START_PIPELINE: { ok: true, summary: { processed: 2, published: 2, writtenBack: 0, queuedWriteBacks: 0 } },
+      ADD_SCHEDULE_TASKS: { ok: true, res: { added: 2 } },
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  // 默认进入内容发布并停在快捷直发，支持通过紧凑双卡一键切换到任务解析再切回
+  await app.elements.get('tabNavParser').click();
+  assert.equal(app.elements.get('panelParser').style.display, 'block');
+  assert.equal(app.elements.get('btnContentModeQuick').classList.contains('active'), true);
+  assert.equal(app.elements.get('btnContentModeParser').classList.contains('active'), false);
+  await app.elements.get('btnContentModeParser').click();
+  assert.equal(app.elements.get('btnContentModeParser').classList.contains('active'), true);
+  assert.equal(app.elements.get('contentSubParser').style.display, 'flex');
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
+  await app.elements.get('btnContentModeQuick').click();
+  assert.equal(app.elements.get('btnContentModeQuick').classList.contains('active'), true);
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 1 个');
+  assert.equal(app.elements.get('qpTopicWarnBanner').style.display, 'block');
+  assert.match(app.elements.get('qpTopicWarnBanner').textContent, /未闭合/);
+
+  // 禁用号不会出现在账号选择网格中
+  const gridChips = app.elements.get('qpAccountGrid').children;
+  assert.equal(gridChips.some((c) => c.dataset?.acct === '禁用号'), false);
+  assert.equal(gridChips.some((c) => c.dataset?.acct === '新浪热点'), true);
+
+  // 点击账号分组预设，一键选中核心双号
+  const presetChip = app.elements.get('qpPresetsBar').children[0];
+  await presetChip.click();
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 2 个');
+
+  // 补齐闭合 # 后告警消失，且 URL 里的 # 不误报
+  app.elements.get('qpContentInput').value = '#闭合话题# 正文测试 https://weibo.com/1/abc#frag';
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpTopicWarnBanner').style.display, 'none');
+
+  // 点击散列发布，验证 START_PIPELINE 参数（2 账号 + 转发链 + 同时评论 + 散列）
+  await app.elements.get('btnQpScatterSend').click();
+  const scatterMsg = app.sent.find((m) => m.action === 'START_PIPELINE');
+  assert.ok(scatterMsg);
+  assert.equal(scatterMsg.config.dryRun, false);
+  assert.equal(scatterMsg.config.selectedTasks.length, 2);
+  assert.deepEqual(Array.from(scatterMsg.config.selectedTasks.map((t) => t.account)), ['新浪热点', '新浪AI']);
+  assert.equal(scatterMsg.config.selectedTasks[0].scatterPublish, true);
+  assert.equal(scatterMsg.config.selectedTasks[0].repostUrl, 'https://weibo.com/123456/OrigPost1');
+  assert.equal(scatterMsg.config.selectedTasks[0].commentOriginal, true);
+  assert.equal(scatterMsg.config.selectedTasks[0].docName, '快捷发博');
+  // 实盘发送成功后清空正文草稿但保留账号勾选
+  assert.equal(app.elements.get('qpContentInput').value, '');
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 2 个');
+
+  // 定时发布验证
+  app.elements.get('qpContentInput').value = '快捷定时正文测试';
+  await app.elements.get('btnQpToggleSchedule').click();
+  assert.equal(app.elements.get('qpScheduleBox').style.display, 'flex');
+  const futureDt = new Date(Date.now() + 30 * 60 * 1000);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  app.elements.get('qpScheduleDateTime').value = `${futureDt.getFullYear()}-${pad2(futureDt.getMonth() + 1)}-${pad2(futureDt.getDate())}T${pad2(futureDt.getHours())}:${pad2(futureDt.getMinutes())}`;
+  await app.elements.get('btnQpConfirmSchedule').click();
+  const schedMsg = app.sent.find((m) => m.action === 'ADD_SCHEDULE_TASKS');
+  assert.ok(schedMsg);
+  assert.equal(schedMsg.tasks.length, 2);
+  assert.equal(schedMsg.tasks[0].docName, '快捷发博');
+  assert.equal(schedMsg.tasks[0].content, '快捷定时正文测试');
+});
+
+test('快捷发博编辑框深度同步：一键粘贴文字+账号前缀、话题高亮强调色、话题词字数与勾选显隐、禁发4话题、舒适阅读', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点', '新浪AI', '新浪军事'],
+    },
+    {
+      START_PIPELINE: { ok: true, summary: { processed: 1, published: 1, writtenBack: 0, queuedWriteBacks: 0 } },
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    },
+    {
+      navigator: {
+        clipboard: {
+          read: async () => [{
+            types: ['text/plain'],
+            getType: async () => ({ text: async () => '军事：#航空母舰新突破# 现场画面 https://weibo.com/123/abc' }),
+          }],
+          readText: async () => '军事：#航空母舰新突破# 现场画面 https://weibo.com/123/abc',
+          writeText: async () => {},
+        },
+      },
+    }
+  );
+
+  await app.elements.get('tabNavParser').click();
+  await app.elements.get('btnContentModeQuick').click();
+  // 1) 一键粘贴：自动识别前缀「军事：」勾选「新浪军事」并填入正文
+  await app.elements.get('btnQpPasteClipboard').click();
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 1 个');
+  assert.equal(app.elements.get('qpContentInput').value, '#航空母舰新突破# 现场画面 https://weibo.com/123/abc');
+
+  // 2) 话题强调色 & 链接高亮层正确渲染
+  assert.equal(app.elements.get('qpHighlightWrap').classList.contains('has-content'), true);
+  assert.match(app.elements.get('qpContentHighlight').innerHTML, /class="qp-topic-token">#航空母舰新突破#<\/span>/);
+  assert.match(app.elements.get('qpContentHighlight').innerHTML, /class="qp-link-token">https:\/\/weibo\.com\/123\/abc<\/span>/);
+
+  // 3) 话题芯片栏展示话题词字数（不含 # 为 7 字），取消勾选移除话题、重新勾选恢复
+  const topicChips = app.elements.get('qpExtractedTopicsWrap').children;
+  assert.equal(topicChips.length, 1);
+  const countSpan = topicChips[0].children.find((el) => el.classList.contains('qp-topic-char-count'));
+  assert.equal(countSpan.textContent, '7字');
+  const topicCb = topicChips[0].children[0];
+  topicCb.checked = false;
+  await topicCb.emit('change');
+  assert.equal(app.elements.get('qpContentInput').value.includes('#航空母舰新突破#'), false);
+  const disabledChip = app.elements.get('qpExtractedTopicsWrap').children[0];
+  assert.equal(disabledChip.classList.contains('is-disabled'), true);
+  disabledChip.children[0].checked = true;
+  await disabledChip.children[0].emit('change');
+  assert.equal(app.elements.get('qpContentInput').value.includes('#航空母舰新突破#'), true);
+
+  // 4) 绝对禁止发布 4 个话题：实时预警且阻断提交
+  app.elements.get('qpContentInput').value = '#一# #二# #三# #四# 正文';
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpTopicWarnBanner').style.display, 'block');
+  assert.match(app.elements.get('qpTopicWarnBanner').textContent, /4 个话题/);
+  await app.elements.get('btnQpSendNow').click();
+  assert.equal(app.sent.some((m) => m.action === 'START_PIPELINE'), false);
+
+  // 5) 长文满 180 字自动开启舒适阅读，短文自动关闭
+  app.elements.get('qpContentInput').value = '长'.repeat(185);
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpComfyToggle').checked, true);
+  assert.equal(app.elements.get('qpHighlightWrap').classList.contains('comfy-mode'), true);
+  app.elements.get('qpContentInput').value = '短文';
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpComfyToggle').checked, false);
+});
+
+test('快捷发博粘贴微博完整复制文案时自动通过旁路桥接导入原图并随发博提交', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点'],
+    },
+    {
+      MATCH_WEIBO_COPY_BRIDGE: {
+        ok: true,
+        matched: true,
+        images: [
+          { url: 'localimg://img_wb_1', filename: 'weibo_01.jpg', mime: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AA==' },
+          { url: 'localimg://img_wb_2', filename: 'weibo_02.jpg', mime: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,BB==' },
+        ],
+      },
+      START_PIPELINE: { ok: true, summary: { processed: 1, published: 1, writtenBack: 0, queuedWriteBacks: 0 } },
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    },
+    {
+      navigator: {
+        clipboard: {
+          read: async () => [{
+            types: ['text/plain'],
+            getType: async () => ({ text: async () => '#现场直击# 完整复制过来的图文微博' }),
+          }],
+          readText: async () => '#现场直击# 完整复制过来的图文微博',
+        },
+      },
+    }
+  );
+
+  await app.elements.get('tabNavParser').click();
+  await app.elements.get('btnContentModeQuick').click();
+  await app.elements.get('btnQpSelectAll').click();
+  await app.elements.get('btnQpPasteClipboard').click();
+
+  assert.equal(app.sent.some((m) => m.action === 'MATCH_WEIBO_COPY_BRIDGE'), true);
+  assert.match(app.elements.get('qpImagesHint').textContent, /2\/9/);
+
+  await app.elements.get('btnQpSendNow').click();
+  const postMsg = app.sent.find((m) => m.action === 'START_PIPELINE');
+  assert.ok(postMsg);
+  assert.deepEqual(Array.from(postMsg.config.selectedTasks[0].imgUrls), ['localimg://img_wb_1', 'localimg://img_wb_2']);
+});
+
+test('内容发布智能联动：快捷直发检测到派单指令时展示一键转派单解析，点击后带文带图切入解析视图', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点', '新浪AI'],
+      quickPostDraft: {
+        accounts: ['新浪热点'],
+        content: '',
+        imgUrls: [{ url: 'localimg://img_carry_1', filename: 'carry.png', mime: 'image/png' }],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  await app.elements.get('tabNavParser').click();
+  app.elements.get('qpContentInput').value = '辛苦大号+2中号 @新浪热点值班\n#合并测试# 这是一段派单正文内容';
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpDispatchHintBanner').style.display, 'flex');
+
+  await app.elements.get('btnQpSendToParser').click();
+  assert.equal(app.elements.get('contentSubParser').style.display, 'flex');
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
+  assert.match(app.elements.get('taskParserInput').value, /大号\+2中号/);
+  assert.match(app.elements.get('parserImagesHint').textContent, /1\/9/);
+});
+
+test('导航栏与内容发布二级模式自定义：支持排序、隐藏、至少保留1项护栏、单模式自动收起切换条及恢复默认', async () => {
+  const app = await loadPopup(
+    {
+      lastActivePopupTab: 'sync',
+      navCustomConfig: {
+        order: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
+        hidden: ['sync', 'ledger'],
+        contentSubOrder: ['quick', 'parser'],
+        contentSubHidden: ['parser'],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  // 上次停留的 sync 已被隐藏，启动自动回退到排在第一位的可见标签 hotsearch
+  assert.equal(app.elements.get('tabNavSync').style.display, 'none');
+  assert.equal(app.elements.get('tabNavLedger').style.display, 'none');
+  assert.equal(app.elements.get('tabNavHotsearch').style.display, '');
+  assert.equal(app.elements.get('panelHotsearch').style.display, 'block');
+  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '4/6 显示');
+
+  // 切到内容发布：因隐藏了「任务解析」，双卡切换栏自动隐藏、停留在「快捷直发」、派单跳转提示条不再弹出
+  await app.elements.get('tabNavParser').click();
+  assert.equal(app.elements.get('panelParser').style.display, 'block');
+  assert.equal(app.elements.get('contentPublishModeBar').style.display, 'none');
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
+  assert.equal(app.elements.get('contentSubParser').style.display, 'none');
+  app.elements.get('qpContentInput').value = '辛苦大号+2中号 @新浪热点值班\n#隐藏解析模式测试# 正文';
+  await app.elements.get('qpContentInput').emit('input');
+  assert.equal(app.elements.get('qpDispatchHintBanner').style.display, 'none');
+
+  // 极端异常配置（企图隐藏全部主导航与全部二级模式）会被护栏兜底至少保留 1 项
+  const appGuard = await loadPopup(
+    {
+      navCustomConfig: {
+        order: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
+        hidden: ['hotsearch', 'parser', 'sync', 'schedule', 'ledger', 'topicPin'],
+        contentSubOrder: ['parser', 'quick'],
+        contentSubHidden: ['parser', 'quick'],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+  assert.equal(appGuard.elements.get('navCustomizeCountBadge').textContent, '1/6 显示');
+  assert.equal(appGuard.elements.get('tabNavHotsearch').style.display, '');
+  assert.equal(appGuard.elements.get('contentSubParser').style.display, 'flex');
+  assert.equal(appGuard.elements.get('panelQuickPost').style.display, 'none');
+
+  // 点击「恢复默认」恢复全部 6 个导航与 2 个内容发布子模式
+  await app.elements.get('btnResetNavCustom').click();
+  assert.equal(app.elements.get('navCustomizeCountBadge').textContent, '6/6 显示');
+  assert.equal(app.elements.get('tabNavSync').style.display, '');
+  assert.equal(app.elements.get('tabNavLedger').style.display, '');
+  assert.equal(app.elements.get('contentPublishModeBar').style.display, '');
+  assert.deepEqual(Array.from(app.storage.navCustomConfig.order), ['sync', 'schedule', 'parser', 'ledger', 'topicPin', 'hotsearch']);
+  assert.deepEqual(Array.from(app.storage.navCustomConfig.hidden), []);
+  assert.deepEqual(Array.from(app.storage.navCustomConfig.contentSubHidden), []);
+});
+
+test('快捷直发散列发布：收到后台首条成功广播 QUICK_POST_DRAFT_CLEARED 时立即清内容并保留已选账号，且不误清用户已改写的新文案', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点', '新浪AI'],
+      quickPostDraft: {
+        accounts: ['新浪热点', '新浪AI'],
+        content: '#散列首条清理测试# 第一条散列文案',
+        repostUrl: '',
+        commentOriginal: false,
+        imgUrls: [{ url: 'localimg://img_sc_1', filename: 'sc.png', mime: 'image/png' }],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  // 广播内容与当前编辑框一致 → 立即清空正文与配图，保留已勾选账号并解锁散列按钮
+  app.elements.get('btnQpScatterSend').disabled = true;
+  for (const fn of app.messages) {
+    fn({
+      action: 'QUICK_POST_DRAFT_CLEARED',
+      payload: {
+        content: '#散列首条清理测试# 第一条散列文案',
+        repostUrl: '',
+        scatterPublish: true,
+      },
+    });
+  }
+  assert.equal(app.elements.get('qpContentInput').value, '');
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 2 个');
+  assert.equal(app.elements.get('btnQpScatterSend').disabled, false);
+
+  // 用户已开始输入第二条新文案，此时若再收到旧文案的广播不得误清
+  app.elements.get('qpContentInput').value = '#第二条新文案# 正在编辑中';
+  for (const fn of app.messages) {
+    fn({
+      action: 'QUICK_POST_DRAFT_CLEARED',
+      payload: {
+        content: '#散列首条清理测试# 第一条散列文案',
+        repostUrl: '',
+        scatterPublish: true,
+      },
+    });
+  }
+  assert.equal(app.elements.get('qpContentInput').value, '#第二条新文案# 正在编辑中');
 });
 
 

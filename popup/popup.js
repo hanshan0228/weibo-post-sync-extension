@@ -226,6 +226,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   const panelSync = document.getElementById("panelSync");
   const panelSchedule = document.getElementById("panelSchedule");
   const panelParser = document.getElementById("panelParser");
+  const panelQuickPost = document.getElementById("panelQuickPost");
+  const contentSubParser = document.getElementById("contentSubParser");
+  const contentPublishModeBar = document.getElementById("contentPublishModeBar");
+  const btnContentModeQuick = document.getElementById("btnContentModeQuick");
+  const btnContentModeParser = document.getElementById("btnContentModeParser");
+  const navCustomizeList = document.getElementById("navCustomizeList");
+  const navCustomizeCountBadge = document.getElementById("navCustomizeCountBadge");
+  const btnResetNavCustom = document.getElementById("btnResetNavCustom");
   const panelLedger = document.getElementById("panelLedger");
   const panelTopicPin = document.getElementById("panelTopicPin");
   const panelHotsearch = document.getElementById("panelHotsearch");
@@ -284,10 +292,89 @@ document.addEventListener("DOMContentLoaded", async () => {
   const footerStatusDot = document.getElementById("footerStatusDot");
 
   const navTabIndicator = document.getElementById("navTabIndicator");
-  const tabOrder = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch", "settings", "logs"];
-  const mainTabNames = new Set(["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch"]);
+  const DEFAULT_MAIN_NAV_ORDER = ["sync", "schedule", "parser", "ledger", "topicPin", "hotsearch"];
+  const DEFAULT_CONTENT_SUB_ORDER = ["quick", "parser"];
+  const NAV_TAB_LABELS = {
+    sync: "文档发布",
+    schedule: "定时管理",
+    parser: "内容发布",
+    ledger: "发博记录",
+    topicPin: "话题置顶",
+    hotsearch: "热搜写入",
+  };
+  const CONTENT_SUB_LABELS = {
+    quick: "快捷直发",
+    parser: "任务解析",
+  };
+
+  let navCustomConfig = {
+    order: [...DEFAULT_MAIN_NAV_ORDER],
+    hidden: [],
+    contentSubOrder: [...DEFAULT_CONTENT_SUB_ORDER],
+    contentSubHidden: [],
+  };
+
+  const normalizeNavCustomConfig = (raw) => {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const validMain = new Set(DEFAULT_MAIN_NAV_ORDER);
+    const order = [];
+    for (const k of Array.isArray(src.order) ? src.order : []) {
+      if (validMain.has(k) && !order.includes(k)) order.push(k);
+    }
+    for (const k of DEFAULT_MAIN_NAV_ORDER) {
+      if (!order.includes(k)) order.push(k);
+    }
+    const hidden = [];
+    for (const k of Array.isArray(src.hidden) ? src.hidden : []) {
+      if (validMain.has(k) && !hidden.includes(k)) hidden.push(k);
+    }
+    if (hidden.length >= order.length) {
+      const keep = order[0] || "parser";
+      const idx = hidden.indexOf(keep);
+      if (idx !== -1) hidden.splice(idx, 1);
+    }
+
+    const validSub = new Set(DEFAULT_CONTENT_SUB_ORDER);
+    const contentSubOrder = [];
+    for (const k of Array.isArray(src.contentSubOrder) ? src.contentSubOrder : []) {
+      if (validSub.has(k) && !contentSubOrder.includes(k)) contentSubOrder.push(k);
+    }
+    for (const k of DEFAULT_CONTENT_SUB_ORDER) {
+      if (!contentSubOrder.includes(k)) contentSubOrder.push(k);
+    }
+    const contentSubHidden = [];
+    for (const k of Array.isArray(src.contentSubHidden) ? src.contentSubHidden : []) {
+      if (validSub.has(k) && !contentSubHidden.includes(k)) contentSubHidden.push(k);
+    }
+    if (contentSubHidden.length >= contentSubOrder.length) {
+      const keepSub = contentSubOrder[0] || "quick";
+      const idx = contentSubHidden.indexOf(keepSub);
+      if (idx !== -1) contentSubHidden.splice(idx, 1);
+    }
+
+    return { order, hidden, contentSubOrder, contentSubHidden };
+  };
+
+  const getVisibleMainTabs = (cfg = navCustomConfig) => {
+    const hiddenSet = new Set(cfg.hidden || []);
+    const list = (cfg.order || DEFAULT_MAIN_NAV_ORDER).filter((k) => !hiddenSet.has(k));
+    return list.length > 0 ? list : [DEFAULT_MAIN_NAV_ORDER[0]];
+  };
+
+  const getVisibleContentSubs = (cfg = navCustomConfig) => {
+    const hiddenSet = new Set(cfg.contentSubHidden || []);
+    const list = (cfg.contentSubOrder || DEFAULT_CONTENT_SUB_ORDER).filter((k) => !hiddenSet.has(k));
+    return list.length > 0 ? list : ["quick"];
+  };
+
+  const isMainTabHidden = (tabKey) => (navCustomConfig.hidden || []).includes(tabKey);
+  const isContentSubHidden = (subKey) => (navCustomConfig.contentSubHidden || []).includes(subKey);
+
+  const tabOrder = [...DEFAULT_MAIN_NAV_ORDER, "settings", "logs"];
+  const mainTabNames = new Set(DEFAULT_MAIN_NAV_ORDER);
   let activeTabName = "parser";
   let lastMainTabName = "parser";
+  let contentPublishMode = "quick";
   const isBrowserPaint = typeof requestAnimationFrame === "function";
   const debounceInBrowser = (fn, delayMs = 120) => {
     let timer = null;
@@ -559,8 +646,310 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   };
 
+  const setContentPublishMode = (mode, { syncGlass = true } = {}) => {
+    const visibleSubs = getVisibleContentSubs();
+    const requested = mode === "parser" ? "parser" : "quick";
+    const nextMode = visibleSubs.includes(requested) ? requested : visibleSubs[0];
+    contentPublishMode = nextMode;
+    btnContentModeQuick?.classList?.toggle("active", nextMode === "quick");
+    btnContentModeParser?.classList?.toggle("active", nextMode === "parser");
+    btnContentModeQuick?.setAttribute?.("aria-selected", nextMode === "quick" ? "true" : "false");
+    btnContentModeParser?.setAttribute?.("aria-selected", nextMode === "parser" ? "true" : "false");
+    if (panelQuickPost) panelQuickPost.style.display = nextMode === "quick" ? "flex" : "none";
+    if (contentSubParser) contentSubParser.style.display = nextMode === "parser" ? "flex" : "none";
+    if (nextMode === "quick") {
+      if (!quickPostLoaded) ensureQuickPostLoaded();
+      else {
+        renderQuickPostAccounts();
+        renderQuickPostPresets();
+        renderQuickPostImages();
+      }
+    } else {
+      if (!parsedDraftLoaded) ensureParsedDraftLoaded();
+      else if (parserDirty) {
+        parserDirty = false;
+        renderParserSharedImages();
+        renderParsedTasksPreview();
+      }
+    }
+    if (syncGlass && isBrowserPaint) {
+      requestAnimationFrame(() => syncAllSegmentedGlassRails(false));
+    }
+  };
+
+  let draggedNavKey = "";
+  const renderNavCustomizeList = () => {
+    if (!navCustomizeList) return;
+    const cfg = navCustomConfig;
+    const hiddenSet = new Set(cfg.hidden);
+    const subHiddenSet = new Set(cfg.contentSubHidden);
+    const visibleMainCount = cfg.order.length - hiddenSet.size;
+    const visibleSubCount = cfg.contentSubOrder.length - subHiddenSet.size;
+
+    if (navCustomizeCountBadge) {
+      navCustomizeCountBadge.textContent = `${visibleMainCount}/${cfg.order.length} 显示`;
+    }
+
+    navCustomizeList.innerHTML = "";
+    cfg.order.forEach((key, idx) => {
+      const isHidden = hiddenSet.has(key);
+      const isLastVisible = !isHidden && visibleMainCount <= 1;
+      const item = document.createElement("div");
+      item.className = `nav-custom-item${isHidden ? " is-hidden" : ""}`;
+      item.dataset.navKey = key;
+      if (typeof item.setAttribute === "function") item.setAttribute("draggable", "true");
+
+      const subRowHtml = key === "parser"
+        ? `
+          <div class="nav-custom-sub-row">
+            <div class="nav-custom-sub-pills">
+              ${cfg.contentSubOrder.map((subKey) => {
+                const subHidden = subHiddenSet.has(subKey);
+                const subLocked = !subHidden && visibleSubCount <= 1;
+                return `
+                  <label class="nav-custom-sub-pill${subHidden ? " is-sub-hidden" : ""}" title="${subLocked ? "至少保留 1 个发布模式，如需整体隐藏请关闭上方「内容发布」" : `显示或隐藏「${CONTENT_SUB_LABELS[subKey]}」`}">
+                    <span>${CONTENT_SUB_LABELS[subKey]}</span>
+                    <span class="toggle-switch nav-custom-switch-sm">
+                      <input type="checkbox" class="nav-sub-toggle" data-sub-key="${subKey}" ${subHidden ? "" : "checked"} ${subLocked ? "disabled" : ""}>
+                      <span class="slider"></span>
+                    </span>
+                  </label>
+                `;
+              }).join("")}
+            </div>
+            ${visibleSubCount >= 2 ? `<button type="button" class="btn-xs btn-outline btn-swap-content-subs" title="互换快捷直发与任务解析的左右位置">⇄ 互换顺序</button>` : ""}
+          </div>
+        `
+        : "";
+
+      item.innerHTML = `
+        <div class="nav-custom-row">
+          <div class="nav-custom-left">
+            <span class="nav-custom-drag" title="按住拖拽调整顺序" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
+                <circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/>
+                <circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/>
+                <circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/>
+              </svg>
+            </span>
+            <span class="nav-custom-title">${NAV_TAB_LABELS[key] || key}</span>
+            ${isHidden ? `<span class="nav-custom-hidden-tag">已隐藏</span>` : ""}
+          </div>
+          <div class="nav-custom-controls">
+            <button type="button" class="nav-custom-move-btn btn-nav-move-up" data-nav-key="${key}" title="上移" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="nav-custom-move-btn btn-nav-move-down" data-nav-key="${key}" title="下移" ${idx === cfg.order.length - 1 ? "disabled" : ""}>↓</button>
+            <label class="toggle-switch nav-custom-switch-sm" title="${isLastVisible ? "至少保留 1 个可见导航" : `显示或隐藏「${NAV_TAB_LABELS[key] || key}」`}">
+              <input type="checkbox" class="nav-main-toggle" data-nav-key="${key}" ${isHidden ? "" : "checked"} ${isLastVisible ? "disabled" : ""}>
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        ${subRowHtml}
+      `;
+
+      const moveNav = (delta) => {
+        const curIdx = navCustomConfig.order.indexOf(key);
+        const nextIdx = curIdx + delta;
+        if (curIdx === -1 || nextIdx < 0 || nextIdx >= navCustomConfig.order.length) return;
+        const nextOrder = [...navCustomConfig.order];
+        const [moved] = nextOrder.splice(curIdx, 1);
+        nextOrder.splice(nextIdx, 0, moved);
+        applyNavCustomConfig({ ...navCustomConfig, order: nextOrder }, { persist: true });
+      };
+
+      item.querySelector?.(".btn-nav-move-up")?.addEventListener?.("click", () => moveNav(-1));
+      item.querySelector?.(".btn-nav-move-down")?.addEventListener?.("click", () => moveNav(1));
+      item.querySelector?.(".nav-main-toggle")?.addEventListener?.("change", (ev) => {
+        const checked = Boolean(ev?.target?.checked);
+        const nextHidden = new Set(navCustomConfig.hidden);
+        if (checked) {
+          nextHidden.delete(key);
+        } else {
+          if (navCustomConfig.order.length - nextHidden.size <= 1) {
+            if (ev?.target) ev.target.checked = true;
+            return;
+          }
+          nextHidden.add(key);
+        }
+        applyNavCustomConfig({ ...navCustomConfig, hidden: Array.from(nextHidden) }, { persist: true });
+      });
+
+      item.querySelectorAll?.(".nav-sub-toggle")?.forEach?.((subCb) => {
+        subCb.addEventListener("change", (ev) => {
+          const subKey = subCb.dataset?.subKey;
+          if (!subKey) return;
+          const checked = Boolean(ev?.target?.checked);
+          const nextSubHidden = new Set(navCustomConfig.contentSubHidden);
+          if (checked) {
+            nextSubHidden.delete(subKey);
+          } else {
+            if (navCustomConfig.contentSubOrder.length - nextSubHidden.size <= 1) {
+              if (ev?.target) ev.target.checked = true;
+              return;
+            }
+            nextSubHidden.add(subKey);
+          }
+          applyNavCustomConfig(
+            { ...navCustomConfig, contentSubHidden: Array.from(nextSubHidden) },
+            { persist: true }
+          );
+        });
+      });
+
+      item.querySelector?.(".btn-swap-content-subs")?.addEventListener?.("click", () => {
+        const nextSubOrder = [...navCustomConfig.contentSubOrder].reverse();
+        applyNavCustomConfig({ ...navCustomConfig, contentSubOrder: nextSubOrder }, { persist: true });
+      });
+
+      if (typeof item.addEventListener === "function") {
+        item.addEventListener("dragstart", (ev) => {
+          draggedNavKey = key;
+          item.classList.add("is-dragging");
+          try {
+            ev.dataTransfer?.setData("text/plain", key);
+            if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "move";
+          } catch (_) {}
+        });
+        item.addEventListener("dragover", (ev) => {
+          if (!draggedNavKey || draggedNavKey === key) return;
+          ev.preventDefault?.();
+          const rect = item.getBoundingClientRect?.();
+          const midY = rect ? rect.top + rect.height / 2 : 0;
+          const before = rect ? (ev.clientY || 0) < midY : true;
+          item.classList.toggle("is-drag-over-top", before);
+          item.classList.toggle("is-drag-over-bottom", !before);
+        });
+        item.addEventListener("dragleave", () => {
+          item.classList.remove("is-drag-over-top", "is-drag-over-bottom");
+        });
+        item.addEventListener("drop", (ev) => {
+          ev.preventDefault?.();
+          const before = item.classList.contains("is-drag-over-top");
+          item.classList.remove("is-drag-over-top", "is-drag-over-bottom");
+          const fromKey = draggedNavKey;
+          draggedNavKey = "";
+          if (!fromKey || fromKey === key) return;
+          const nextOrder = navCustomConfig.order.filter((k) => k !== fromKey);
+          const targetIdx = nextOrder.indexOf(key);
+          if (targetIdx === -1) return;
+          nextOrder.splice(before ? targetIdx : targetIdx + 1, 0, fromKey);
+          applyNavCustomConfig({ ...navCustomConfig, order: nextOrder }, { persist: true });
+        });
+        item.addEventListener("dragend", () => {
+          draggedNavKey = "";
+          item.classList.remove("is-dragging", "is-drag-over-top", "is-drag-over-bottom");
+        });
+      }
+
+      navCustomizeList.appendChild(item);
+    });
+  };
+
+  const applyNavCustomConfig = (rawCfg, { persist = false, syncGlass = true } = {}) => {
+    const cfg = normalizeNavCustomConfig(rawCfg);
+    navCustomConfig = cfg;
+
+    try {
+      document.getElementById?.("wbNavBootStyle")?.remove?.();
+    } catch (_) {}
+
+    const mainBtnMap = {
+      sync: tabNavSync,
+      schedule: tabNavSchedule,
+      parser: tabNavParser,
+      ledger: tabNavLedger,
+      topicPin: tabNavTopicPin,
+      hotsearch: tabNavHotsearch,
+    };
+    const hiddenSet = new Set(cfg.hidden);
+    const navBarEl = tabNavParser?.parentElement || tabNavSync?.parentElement || null;
+
+    if (navBarEl && typeof navBarEl.appendChild === "function") {
+      cfg.order.forEach((key) => {
+        const btn = mainBtnMap[key];
+        if (btn) navBarEl.appendChild(btn);
+      });
+    }
+    cfg.order.forEach((key) => {
+      const btn = mainBtnMap[key];
+      if (!btn) return;
+      const isHidden = hiddenSet.has(key);
+      btn.style.display = isHidden ? "none" : "";
+      if (btn.dataset) btn.dataset.navHidden = isHidden ? "1" : "0";
+    });
+
+    const visibleMain = getVisibleMainTabs(cfg);
+    const hiddenMain = cfg.order.filter((k) => hiddenSet.has(k));
+    tabOrder.splice(0, tabOrder.length, ...visibleMain, ...hiddenMain, "settings", "logs");
+
+    if (!visibleMain.includes(lastMainTabName)) {
+      lastMainTabName = visibleMain[0];
+    }
+
+    // 内容发布二级模式（快捷直发 / 任务解析）显隐与排序
+    const subBtnMap = {
+      quick: btnContentModeQuick,
+      parser: btnContentModeParser,
+    };
+    const subHiddenSet = new Set(cfg.contentSubHidden);
+    const visibleSubs = getVisibleContentSubs(cfg);
+    if (contentPublishModeBar && typeof contentPublishModeBar.appendChild === "function") {
+      cfg.contentSubOrder.forEach((subKey) => {
+        const subBtn = subBtnMap[subKey];
+        if (subBtn) contentPublishModeBar.appendChild(subBtn);
+      });
+    }
+    cfg.contentSubOrder.forEach((subKey) => {
+      const subBtn = subBtnMap[subKey];
+      if (subBtn) subBtn.style.display = subHiddenSet.has(subKey) ? "none" : "";
+    });
+    if (contentPublishModeBar) {
+      contentPublishModeBar.style.display = visibleSubs.length <= 1 ? "none" : "";
+    }
+    if (!visibleSubs.includes(contentPublishMode)) {
+      setContentPublishMode(visibleSubs[0], { syncGlass: false });
+    }
+    if (typeof updateQuickPostContentMeta === "function") {
+      updateQuickPostContentMeta();
+    }
+
+    if (persist) {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("wb_nav_custom_config", JSON.stringify(cfg));
+        }
+      } catch (_) {}
+      chrome?.storage?.local?.set?.({ navCustomConfig: cfg })?.catch?.(() => {});
+    }
+
+    if (mainTabNames.has(activeTabName) && hiddenSet.has(activeTabName)) {
+      switchTab(visibleMain[0], persist);
+    } else if (syncGlass && isBrowserPaint) {
+      requestAnimationFrame(() => {
+        const currentActive = document.querySelector(".nav-tab.active");
+        if (currentActive) syncNavIndicator(currentActive, true);
+      });
+    }
+
+    renderNavCustomizeList();
+  };
+
+  btnResetNavCustom?.addEventListener?.("click", () => {
+    applyNavCustomConfig({
+      order: [...DEFAULT_MAIN_NAV_ORDER],
+      hidden: [],
+      contentSubOrder: [...DEFAULT_CONTENT_SUB_ORDER],
+      contentSubHidden: [],
+    }, { persist: true });
+    appendLog("已恢复默认导航栏顺序与显示设置", "info");
+  });
+
   let tabSwitchSeq = 0;
-  const switchTab = (tabName, persist = true) => {
+  const switchTab = (rawTabName, persist = true) => {
+    const tabName = rawTabName === "quickPost" ? "parser" : rawTabName;
+    if (rawTabName === "quickPost") {
+      setContentPublishMode("quick", { syncGlass: false });
+    }
     const seq = ++tabSwitchSeq;
     const prevIdx = tabOrder.indexOf(activeTabName);
     const nextIdx = tabOrder.indexOf(tabName);
@@ -639,6 +1028,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         scheduleBadgeLoaded = true;
         refreshScheduleQueue(pre);
       } else if (tabName === "parser") {
+        if (!quickPostLoaded) {
+          ensureQuickPostLoaded();
+        } else {
+          renderQuickPostAccounts();
+          renderQuickPostPresets();
+          renderQuickPostImages();
+        }
         if (!parsedDraftLoaded) {
           ensureParsedDraftLoaded();
         } else if (parserDirty) {
@@ -654,6 +1050,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else if (tabName === "hotsearch") {
         refreshHotsearchState();
       } else if (tabName === "settings") {
+        renderNavCustomizeList();
         renderSupportedAccountsList();
         renderAliasList();
         updateSchedulePauseUI(initialSchedulePausedFlag);
@@ -682,7 +1079,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const toggleUtilityTab = (tabName) => {
     if (activeTabName === tabName) {
-      switchTab(mainTabNames.has(lastMainTabName) ? lastMainTabName : "parser");
+      const visibleMain = getVisibleMainTabs();
+      const targetMain = visibleMain.includes(lastMainTabName) ? lastMainTabName : visibleMain[0];
+      switchTab(targetMain);
     } else {
       switchTab(tabName);
     }
@@ -691,6 +1090,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   tabNavSync?.addEventListener("click", () => switchTab("sync"));
   tabNavSchedule?.addEventListener("click", () => switchTab("schedule"));
   tabNavParser?.addEventListener("click", () => switchTab("parser"));
+  btnContentModeQuick?.addEventListener("click", () => setContentPublishMode("quick"));
+  btnContentModeParser?.addEventListener("click", () => setContentPublishMode("parser"));
   tabNavLedger?.addEventListener("click", () => switchTab("ledger"));
   tabNavTopicPin?.addEventListener("click", () => switchTab("topicPin"));
   tabNavHotsearch?.addEventListener("click", () => switchTab("hotsearch"));
@@ -1036,6 +1437,59 @@ document.addEventListener("DOMContentLoaded", async () => {
   let currentTaskDocFilter = "all";
   let currentTaskTeamFilter = "all";
   let currentLedgerFilter = "all";
+
+  // 快捷发博面板控件与状态（前置声明，避免初始化 storage 回调同步执行时触发 TDZ）
+  const qpSelectedCountBadge = document.getElementById("qpSelectedCountBadge");
+  const btnQpToggleAccts = document.getElementById("btnQpToggleAccts");
+  const btnQpSelectAll = document.getElementById("btnQpSelectAll");
+  const btnQpDeselectAll = document.getElementById("btnQpDeselectAll");
+  const qpAccountSearch = document.getElementById("qpAccountSearch");
+  const btnQpSavePreset = document.getElementById("btnQpSavePreset");
+  const qpPresetsBar = document.getElementById("qpPresetsBar");
+  const qpAccountGrid = document.getElementById("qpAccountGrid");
+  const qpCharCount = document.getElementById("qpCharCount");
+  const btnQpPasteClipboard = document.getElementById("btnQpPasteClipboard");
+  const qpExtractedTopicsWrap = document.getElementById("qpExtractedTopicsWrap");
+  const qpTopicClosureToggle = document.getElementById("qpTopicClosureToggle");
+  const qpComfyToggle = document.getElementById("qpComfyToggle");
+  const qpComfyHint = document.getElementById("qpComfyHint");
+  const qpHighlightWrap = document.getElementById("qpHighlightWrap");
+  const qpContentHighlight = document.getElementById("qpContentHighlight");
+  const btnQpClear = document.getElementById("btnQpClear");
+  const btnQpToggleRepost = document.getElementById("btnQpToggleRepost");
+  const qpRepostRow = document.getElementById("qpRepostRow");
+  const qpRepostUrl = document.getElementById("qpRepostUrl");
+  const qpCommentOriginal = document.getElementById("qpCommentOriginal");
+  const qpContentInput = document.getElementById("qpContentInput");
+  const qpTopicWarnBanner = document.getElementById("qpTopicWarnBanner");
+  const qpDispatchHintBanner = document.getElementById("qpDispatchHintBanner");
+  const qpDispatchHintText = document.getElementById("qpDispatchHintText");
+  const btnQpSendToParser = document.getElementById("btnQpSendToParser");
+  const qpImagesDropzone = document.getElementById("qpImagesDropzone");
+  const qpImageFileInput = document.getElementById("qpImageFileInput");
+  const btnQpPickImages = document.getElementById("btnQpPickImages");
+  const qpImagesHint = document.getElementById("qpImagesHint");
+  const btnQpClearImages = document.getElementById("btnQpClearImages");
+  const qpThumbsList = document.getElementById("qpThumbsList");
+  const qpAllowDuplicateOnceToggle = document.getElementById("qpAllowDuplicateOnceToggle");
+  const qpDraftHint = document.getElementById("qpDraftHint");
+  const qpScheduleBox = document.getElementById("qpScheduleBox");
+  const qpScheduleDateTime = document.getElementById("qpScheduleDateTime");
+  const qpScheduleScatterToggle = document.getElementById("qpScheduleScatterToggle");
+  const btnQpConfirmSchedule = document.getElementById("btnQpConfirmSchedule");
+  const btnQpToggleSchedule = document.getElementById("btnQpToggleSchedule");
+  const btnQpScatterSend = document.getElementById("btnQpScatterSend");
+  const btnQpSendNow = document.getElementById("btnQpSendNow");
+
+  let quickPostLoaded = false;
+  let quickPostLoadPromise = null;
+  let qpSelectedAccounts = new Set();
+  let qpAccountPresets = [];
+  let qpImages = [];
+  let qpImageGen = 0;
+  let qpTopicStateMap = {};
+  let qpComfyManualOverride = null;
+  let lastQpBridgeImport = { key: "", at: 0 };
   const docTeamFilterInput = document.getElementById("docTeamFilterInput");
   const docTeamFilterRow = document.getElementById("docTeamFilterRow");
   const btnToggleTeamFilter = document.getElementById("btnToggleTeamFilter");
@@ -1248,7 +1702,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       if (parsedTaskGroups.length > 0 && taskParserInput) {
         taskParserInput.style.display = "none";
-        if (btnToggleParserInput) btnToggleParserInput.textContent = "🔽 展开原文";
+        if (btnToggleParserInput) btnToggleParserInput.textContent = "展开原文";
       }
       if (parserCountBadge && stored.cachedParsedAt) {
         const draftTime = new Date(stored.cachedParsedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
@@ -1300,12 +1754,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     "docPresets", "docUrl", "linkCol", "dryRun", "silentMode", "allowDuplicateBypass",
     "schedulePaused", "stripKeywords", "lastActivePopupTab", "docTeamFilter",
     "cachedPlatformAccounts", "customAccounts", "disabledAccounts", "docSlotsCollapsed",
+    "navCustomConfig",
   ];
   const FULL_INIT_KEYS = [
     ...LIGHT_INIT_KEYS,
     "cachedScannedTasks", "cachedScannedAt", "cachedDocLinkCols",
     "scheduledTasks",
     "cachedParsedTasks", "cachedParsedSharedImages", "cachedParsedInput", "cachedParsedAt",
+    "quickPostDraft", "quickPostAccountPresets", "quickPostTopicClosure",
   ];
 
   chrome.storage.local.get(isBrowserPaint ? LIGHT_INIT_KEYS : FULL_INIT_KEYS, (stored) => {
@@ -1323,8 +1779,26 @@ document.addEventListener("DOMContentLoaded", async () => {
       syncTeamFilterVisibility();
     }
 
-    const savedTab = stored.lastActivePopupTab;
-    const initialTab = (savedTab && tabOrder.includes(savedTab)) ? savedTab : activeTabName;
+    if (stored.navCustomConfig) {
+      applyNavCustomConfig(stored.navCustomConfig, { persist: false, syncGlass: false });
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("wb_nav_custom_config", JSON.stringify(navCustomConfig));
+        }
+      } catch (_) {}
+    } else {
+      renderNavCustomizeList();
+    }
+
+    const rawSavedTab = stored.lastActivePopupTab;
+    const savedTab = rawSavedTab === "quickPost" ? "parser" : rawSavedTab;
+    const visibleMainTabs = getVisibleMainTabs();
+    const defaultMainTab = visibleMainTabs.includes(activeTabName) ? activeTabName : visibleMainTabs[0];
+    const initialTab = !savedTab
+      ? defaultMainTab
+      : tabOrder.includes(savedTab) && (!mainTabNames.has(savedTab) || !isMainTabHidden(savedTab))
+        ? savedTab
+        : visibleMainTabs[0];
     if (!isBrowserPaint || initialTab === "settings") {
       renderSupportedAccountsList();
     }
@@ -1390,8 +1864,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else {
         const currentActive = document.querySelector(".nav-tab.active");
         if (currentActive) syncNavIndicator(currentActive, true);
-        if (initialTab === "parser") ensureParsedDraftLoaded();
-        else if (initialTab === "sync") {
+        if (initialTab === "parser") {
+          setContentPublishMode(getVisibleContentSubs()[0], { syncGlass: false });
+          ensureQuickPostLoaded();
+        } else if (initialTab === "sync") {
           ensureScannedCacheLoaded();
           ensureScheduleBadgeLoaded();
         }
@@ -1406,6 +1882,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       applyScheduleBadgeAndSweep(Array.isArray(stored.scheduledTasks) ? stored.scheduledTasks : [], initialSchedulePausedFlag);
       applyScannedCacheData(stored, initialTab === "sync");
       applyParsedDraftData(stored, initialTab === "parser");
+      applyQuickPostData(stored);
+      setContentPublishMode(getVisibleContentSubs()[0], { syncGlass: false });
       if (tabSwitchSeq === 0 && initialTab !== activeTabName) {
         switchTab(initialTab, false);
       }
@@ -1771,6 +2249,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       if (dryRunActiveBanner) dryRunActiveBanner.style.display = "flex";
       btnStartText.textContent = `🛡️ 演练执行${countParen}`;
+      if (typeof syncQuickPostDryRunButtons === "function") syncQuickPostDryRunButtons(true);
     } else {
       if (dryRunDesc) {
         dryRunDesc.textContent = "调试专用：开启后仅验证文档抓取与中台装配，绝不向微博点击发送";
@@ -1778,6 +2257,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       if (dryRunActiveBanner) dryRunActiveBanner.style.display = "none";
       btnStartText.textContent = `立即发布${countParen}`;
+      if (typeof syncQuickPostDryRunButtons === "function") syncQuickPostDryRunButtons(false);
     }
   }
 
@@ -2687,7 +3167,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             taskParserInput.value = "";
             taskParserInput.style.display = "block";
           }
-          if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+          if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
           renderParserSharedImages();
           renderParsedTasksPreview();
           closeEnqueueScheduleModal();
@@ -4372,6 +4852,20 @@ document.addEventListener("DOMContentLoaded", async () => {
       scheduleRefreshPendingActionCenter(isBrowserPaint ? 200 : 0);
     }
 
+    if (request.action === "QUICK_POST_DRAFT_CLEARED") {
+      const payload = request.payload || {};
+      const expText = String(payload.content || "").trim();
+      const expRepost = String(payload.repostUrl || "").trim();
+      const curText = String(qpContentInput?.value || "").trim();
+      const curRepost = String(qpRepostUrl?.value || "").trim();
+      if (curText === expText && curRepost === expRepost && (curText || curRepost || qpImages.length > 0)) {
+        clearQuickPostComposer({ clearAccounts: false });
+      }
+      if (payload.scatterPublish && btnQpScatterSend) {
+        btnQpScatterSend.disabled = false;
+      }
+    }
+
     if (request.action === "TASK_ITEM_COMPLETED") {
       const result = request.payload || {};
       const published = !result.dryRun && !result.preparedOnly;
@@ -5371,6 +5865,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const customSet = new Set((customAccounts || []).map((n) => String(n || "").trim().toLowerCase()));
     if (supportedAccountsCountBadge) {
       supportedAccountsCountBadge.textContent = `${activeAccounts.length} 个账号`;
+    }
+    if (typeof renderQuickPostAccounts === "function" && quickPostLoaded) {
+      renderQuickPostAccounts();
     }
 
     supportedAccountsListContainer.innerHTML = "";
@@ -6607,7 +7104,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     parsedTasksPreviewContainer.innerHTML = "";
     if (parsedTaskGroups.length === 0) {
-      parsedTasksPreviewContainer.innerHTML = `<div class="empty-placeholder">粘贴任务文本或微博投票链接后，点击【🔍 智能解析预览】</div>`;
+      parsedTasksPreviewContainer.innerHTML = `<div class="empty-placeholder">粘贴任务文本或微博投票链接后，点击「智能解析预览」</div>`;
       return;
     }
 
@@ -6620,9 +7117,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       const pollTag = t.poll ? `<span class="sched-sub-meta" style="color:var(--primary);border-color:#C7D2FE;">📊 投票(${t.poll.options.length}项)</span>` : "";
       const repostTag = t.repostUrl ? `<span class="sched-sub-meta" style="color:#B45309;border-color:#FDE68A;background:#FEF3C7;">🔁 ${t.commentOriginal ? "转评原博" : "转发原博"}</span>` : "";
       const scatterTag = t.scatterPublish ? `<span class="sched-sub-meta" style="color:#0369A1;border-color:#BAE6FD;background:#E0F2FE;">🔀 散列发布</span>` : "";
-      const imgTag = imgList.length > 0 ? `<span class="sched-sub-meta is-img">🖼️ ${imgList.length}图</span>` : "";
+      const imgTag = imgList.length > 0 ? `<span class="sched-sub-meta is-img">${imgList.length}图</span>` : "";
       const addImgBtnHtml = imgList.length < MAX_WEIBO_IMAGES
-        ? `<button type="button" class="sched-btn-clean btn-add-parsed-img" data-idx="${idx}" title="为该任务添加本地配图（最多9张）">🖼️${imgList.length > 0 ? "+" : "配图"}</button>`
+        ? `<button type="button" class="sched-btn-clean btn-add-parsed-img" data-idx="${idx}" title="为该任务添加本地配图（最多9张）">${imgList.length > 0 ? "+图" : "+配图"}</button>`
         : "";
       const parsedImagesHtml = imgList.length > 0 ? `
         <div class="parsed-task-images-row">
@@ -6684,7 +7181,7 @@ document.addEventListener("DOMContentLoaded", async () => {
               <button type="button" class="sched-btn-clean danger btn-del-parsed" data-idx="${idx}" title="移除此条">✕</button>
             </div>
           </div>
-          <textarea class="ui-textarea parsed-content-input" data-idx="${idx}" rows="3" style="width:100%; font-size:11.5px; line-height:1.45; padding:4px 6px; resize:vertical; margin-top:4px;">${escapeHtml(t.content)}</textarea>
+          <textarea class="ui-textarea parsed-content-input" data-idx="${idx}" rows="4">${escapeHtml(t.content)}</textarea>
           ${parsedImagesHtml}
           ${repostDetailHtml}
           ${pollDetailHtml}
@@ -6912,7 +7409,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           saveParsedTasksDraft();
           if (parsedTaskGroups.length > 0 && taskParserInput) {
             taskParserInput.style.display = "none";
-            if (btnToggleParserInput) btnToggleParserInput.textContent = "🔽 展开原文";
+            if (btnToggleParserInput) btnToggleParserInput.textContent = "展开原文";
           }
           appendLog(
             `🎉 成功克隆原博投票活动！【${d.pollTitle}】(含 ${d.pollOptions.length} 个选项)，正文已就绪`,
@@ -6946,7 +7443,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       saveParsedTasksDraft();
       if (parsedTaskGroups.length > 0 && taskParserInput) {
         taskParserInput.style.display = "none";
-        if (btnToggleParserInput) btnToggleParserInput.textContent = "🔽 展开原文";
+        if (btnToggleParserInput) btnToggleParserInput.textContent = "展开原文";
       }
       const imgSuffix = sharedImgUrls.length > 0 ? `（已自动附带 ${sharedImgUrls.length} 张通用配图）` : "";
       appendLog(`✨ 任务智能解析完成，共拆分出 ${parsedTaskGroups.length} 条独立发博任务${imgSuffix}`, "success");
@@ -7022,7 +7519,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!text && typeof document !== "undefined" && typeof document.execCommand === "function") {
         if (taskParserInput.style.display === "none") {
           taskParserInput.style.display = "block";
-          if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+          if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
         }
         const prevValue = taskParserInput.value || "";
         taskParserInput.value = "";
@@ -7042,14 +7539,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       if (taskParserInput.style.display === "none") {
         taskParserInput.style.display = "block";
-        if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+        if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
       }
       taskParserInput.value = text;
       taskParserInput.focus?.();
       btnPasteParser.textContent = "✅ 已粘贴并解析";
       setTimeout(() => {
-        btnPasteParser.textContent = "📋 一键粘贴解析";
+        btnPasteParser.textContent = "一键粘贴解析";
       }, 1500);
+      await tryImportWeiboCopyBridgeImagesToParser(text);
       await runParseTasksPreview();
     } catch (err) {
       appendLog(`读取剪贴板失败: ${err.message || "请检查浏览器剪贴板权限"}`, "warn");
@@ -7062,7 +7560,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       taskParserInput.value = "";
       taskParserInput.style.display = "block";
     }
-    if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+    if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
     parsedTaskGroups = [];
     parserSharedImages = [];
     clearParsedTasksDraftStorage();
@@ -7074,7 +7572,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!taskParserInput) return;
     const isHidden = taskParserInput.style.display === "none";
     taskParserInput.style.display = isHidden ? "block" : "none";
-    btnToggleParserInput.textContent = isHidden ? "🔼 收起原文" : "🔽 展开原文";
+    btnToggleParserInput.textContent = isHidden ? "收起原文" : "展开原文";
   });
 
   btnParserToSchedule?.addEventListener("click", () => {
@@ -7152,7 +7650,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             taskParserInput.value = "";
             taskParserInput.style.display = "block";
           }
-          if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+          if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
           renderParsedTasksPreview();
         }
         if (resp.queued) {
@@ -7206,7 +7704,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                   taskParserInput.value = "";
                   taskParserInput.style.display = "block";
                 }
-                if (btnToggleParserInput) btnToggleParserInput.textContent = "🔼 收起原文";
+                if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
                 renderParsedTasksPreview();
               }
               appendLog(`任务解析批量执行完成！${formatPipelineSummary(resp.summary)}`, "success");
@@ -9169,8 +9667,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       .filter((it) => it.kind === "file" && /^image\//i.test(it.type))
       .map((it) => it.getAsFile())
       .filter(Boolean);
-    if (activeTabName === "parser") {
-      if (!imgFiles.length) return;
+    if (activeTabName === "parser" && contentPublishMode === "parser") {
       const plainText = String(e.clipboardData?.getData?.("text/plain") || "").trim();
       const inDropzone = Boolean(
         parserImagesDropzone &&
@@ -9178,9 +9675,56 @@ document.addEventListener("DOMContentLoaded", async () => {
         e.target &&
         parserImagesDropzone.contains(e.target)
       );
-      if (!plainText || inDropzone) {
+      if (imgFiles.length > 0 && (!plainText || inDropzone)) {
         e.preventDefault?.();
         addParserSharedImages(imgFiles);
+        return;
+      }
+      if (plainText && !imgFiles.length) {
+        tryImportWeiboCopyBridgeImagesToParser(plainText);
+      }
+      return;
+    }
+    if (activeTabName === "parser" && contentPublishMode === "quick") {
+      const targetEl = e.target;
+      const targetTag = String(targetEl?.tagName || "").toUpperCase();
+      const isOtherField = (targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT") && targetEl !== qpContentInput;
+      if (isOtherField && !imgFiles.length) return;
+      const plainText = String(e.clipboardData?.getData?.("text/plain") || "");
+      if (imgFiles.length > 0) {
+        addQuickPostImages(imgFiles);
+        if (!plainText.trim()) {
+          e.preventDefault?.();
+          return;
+        }
+      }
+      if (plainText.trim() && !isOtherField && qpContentInput) {
+        if (targetEl === qpContentInput) {
+          const start = qpContentInput.selectionStart ?? (qpContentInput.value || "").length;
+          const end = qpContentInput.selectionEnd ?? start;
+          const nextValue = (qpContentInput.value || "").slice(0, start) + plainText + (qpContentInput.value || "").slice(end);
+          const parsed = parseQuickPostLeadingAccountPrefix(nextValue);
+          if (parsed) {
+            e.preventDefault?.();
+            qpSelectedAccounts.add(parsed.account);
+            qpContentInput.value = parsed.content;
+            if (typeof qpContentInput.setSelectionRange === "function") {
+              qpContentInput.setSelectionRange(parsed.content.length, parsed.content.length);
+            }
+            renderQuickPostAccounts();
+            renderQuickPostPresets();
+            notifyQuickPostContentChanged();
+            appendLog(`已自动识别并勾选账号 [${parsed.account}]`, "info");
+            if (!imgFiles.length) tryImportWeiboCopyBridgeImages(parsed.content || plainText);
+            return;
+          }
+          setTimeout(() => notifyQuickPostContentChanged(), 0);
+          if (!imgFiles.length) tryImportWeiboCopyBridgeImages(plainText);
+        } else {
+          e.preventDefault?.();
+          applyPastedTextToQuickPost(plainText, { replace: !String(qpContentInput.value || "").trim() });
+          if (!imgFiles.length) tryImportWeiboCopyBridgeImages(plainText);
+        }
       }
       return;
     }
@@ -9501,6 +10045,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "stripKeywords",
     "topicPinConfig",
     "hotsearchConfig",
+    "navCustomConfig",
   ];
   const LEGACY_EXPORT_KEY_MAP = {
     docSlots: "docPresets",
@@ -9629,6 +10174,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         throw new Error("未在文件中找到可导入的配置项");
       }
       await chrome.storage.local.set(next);
+      if (next.navCustomConfig) {
+        applyNavCustomConfig(next.navCustomConfig, { persist: true, syncGlass: false });
+      }
       if (next.topicPinConfig) {
         await chrome.runtime.sendMessage({ action: "SAVE_TOPIC_PIN_CONFIG", config: next.topicPinConfig }).catch(() => {});
       }
@@ -9823,5 +10371,1081 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
   initModernSelectPopovers();
+
+  // ── 快捷发博面板（对齐 5000 端口账号直发输入框，复用插件排队与定时队列） ──
+  const QP_COMFY_AUTO_ON_LENGTH = 180;
+  const QP_COMFY_AUTO_OFF_LENGTH = 140;
+
+  function syncQuickPostRepostVisibility(forceShow = null) {
+    const hasVal = Boolean(String(qpRepostUrl?.value || "").trim());
+    if (qpRepostRow) {
+      if (forceShow === true || hasVal) qpRepostRow.style.display = "flex";
+      else if (forceShow === false) qpRepostRow.style.display = "none";
+    }
+    if (btnQpToggleRepost) {
+      btnQpToggleRepost.classList?.toggle("is-active", hasVal || qpRepostRow?.style?.display === "flex");
+      btnQpToggleRepost.textContent = hasVal ? "转发 · 已填" : "转发";
+    }
+  }
+
+  function syncQuickPostDryRunButtons(isDryRun) {
+    const dry = typeof isDryRun === "boolean" ? isDryRun : Boolean(dryRunToggle?.checked);
+    if (btnQpSendNow) btnQpSendNow.textContent = dry ? "🛡️ 演练发布" : "立即发布";
+    if (btnQpScatterSend) btnQpScatterSend.textContent = dry ? "🛡️ 演练散列" : "散列发布";
+  }
+
+  function hasBalancedQuickPostTopicPairs(text) {
+    const pairs = { "【": "】", "（": "）", "(": ")", "[": "]", "{": "}", "《": "》", "「": "」", "『": "』" };
+    const closing = Object.values(pairs);
+    const stack = [];
+    for (const ch of String(text || "")) {
+      if (pairs[ch]) {
+        stack.push(pairs[ch]);
+        continue;
+      }
+      if (closing.includes(ch)) {
+        if (!stack.length || stack[stack.length - 1] !== ch) return false;
+        stack.pop();
+      }
+    }
+    return stack.length === 0;
+  }
+
+  function validateQuickPostTopicClosure(rawText) {
+    const source = String(rawText || "").replace(/https?:\/\/\S+/gi, "");
+    let idx = 0;
+    while (idx < source.length) {
+      if (source[idx] !== "#") {
+        idx += 1;
+        continue;
+      }
+      const end = source.indexOf("#", idx + 1);
+      if (end < 0) return { ok: false, hardBlock: false, message: "检测到未闭合的 #话题# 标签，请检查是否漏写结尾 #" };
+      const topic = source.slice(idx + 1, end);
+      if (!topic.trim()) return { ok: false, hardBlock: false, message: "检测到空话题 ##，请检查正文话题格式" };
+      if (/[\r\n]/.test(topic)) return { ok: false, hardBlock: false, message: "检测到跨行未闭合的 #话题#，请确保起止 # 在同一行" };
+      if (!hasBalancedQuickPostTopicPairs(topic)) return { ok: false, hardBlock: false, message: `话题 #${topic}# 内部括号或书名号未配对` };
+      idx = end + 1;
+    }
+    const uniqueTopics = [];
+    for (const m of source.matchAll(/#([^#\r\n]+)#/g)) {
+      const rawTopic = m[0];
+      if (rawTopic && !uniqueTopics.includes(rawTopic)) uniqueTopics.push(rawTopic);
+    }
+    if (uniqueTopics.length === 4) {
+      return { ok: false, hardBlock: true, message: "绝对禁止发布 4 个话题！请取消勾选 1 个话题或调整为 1~3 个" };
+    }
+    return { ok: true, hardBlock: false, message: "" };
+  }
+
+  function renderQuickPostHighlightHtml(value) {
+    const escaped = escapeHtml(String(value || ""));
+    const highlighted = escaped.replace(
+      /https?:\/\/\S+|#([^#\n]+)#/g,
+      (token) => (token.startsWith("http://") || token.startsWith("https://"))
+        ? `<span class="qp-link-token">${token}</span>`
+        : `<span class="qp-topic-token">${token}</span>`
+    );
+    return `<span>${highlighted || "&nbsp;"}</span>`;
+  }
+
+  function syncQuickPostHighlightLayout() {
+    if (!qpContentInput || !qpContentHighlight) return;
+    qpContentHighlight.scrollTop = qpContentInput.scrollTop || 0;
+    qpContentHighlight.scrollLeft = qpContentInput.scrollLeft || 0;
+    if (qpContentInput.style?.height) {
+      qpContentHighlight.style.height = qpContentInput.style.height;
+    }
+  }
+
+  function autoResizeQuickPostInput() {
+    if (!qpContentInput || !isBrowserPaint) return;
+    const comfyEnabled = Boolean(qpComfyToggle?.checked);
+    const isWideScreen = typeof window !== "undefined" && Number(window.innerWidth || 0) >= 650;
+    const vh = typeof window !== "undefined" ? Number(window.innerHeight || 0) : 0;
+    const minHeight = isWideScreen
+      ? Math.round(Math.max(200, Math.min(260, (vh > 0 ? vh : 860) * 0.25)))
+      : 126;
+    const maxHeight = comfyEnabled ? (isWideScreen ? 480 : 420) : (isWideScreen ? 380 : 300);
+    qpContentInput.style.height = "auto";
+    const sh = Number(qpContentInput.scrollHeight || 0);
+    if (sh > 0) {
+      qpContentInput.style.height = `${Math.min(Math.max(sh, minHeight), maxHeight)}px`;
+    }
+    syncQuickPostHighlightLayout();
+  }
+
+  function updateQuickPostHighlight() {
+    if (!qpContentInput || !qpContentHighlight || !qpHighlightWrap) return;
+    const text = String(qpContentInput.value || "");
+    qpHighlightWrap.classList?.toggle("has-content", text.length > 0);
+    qpContentHighlight.innerHTML = renderQuickPostHighlightHtml(text);
+    syncQuickPostHighlightLayout();
+  }
+
+  function setQuickPostComfyMode(enabled, { reason = "manual" } = {}) {
+    const on = Boolean(enabled);
+    if (qpComfyToggle) qpComfyToggle.checked = on;
+    qpHighlightWrap?.classList?.toggle("comfy-mode", on);
+    if (qpComfyHint) {
+      if (reason === "auto") {
+        qpComfyHint.textContent = on
+          ? `已根据字数自动开启舒适阅读（≥${QP_COMFY_AUTO_ON_LENGTH}字）`
+          : `长文满 ${QP_COMFY_AUTO_ON_LENGTH} 字自动开启舒适阅读`;
+      } else {
+        qpComfyHint.textContent = on
+          ? "已开启舒适阅读模式，适合查看长文"
+          : `长文满 ${QP_COMFY_AUTO_ON_LENGTH} 字自动开启舒适阅读`;
+      }
+    }
+    autoResizeQuickPostInput();
+  }
+
+  function applyAutomaticQuickPostComfyMode() {
+    if (!qpContentInput || !qpComfyToggle) return;
+    const len = String(qpContentInput.value || "").trim().length;
+    if (!len) {
+      qpComfyManualOverride = null;
+      setQuickPostComfyMode(false, { reason: "auto" });
+      return;
+    }
+    if (qpComfyManualOverride !== null) {
+      setQuickPostComfyMode(Boolean(qpComfyManualOverride), { reason: "manual" });
+      return;
+    }
+    const currentlyOn = Boolean(qpComfyToggle.checked);
+    if (len >= QP_COMFY_AUTO_ON_LENGTH && !currentlyOn) {
+      setQuickPostComfyMode(true, { reason: "auto" });
+    } else if (len < QP_COMFY_AUTO_OFF_LENGTH && currentlyOn) {
+      setQuickPostComfyMode(false, { reason: "auto" });
+    }
+  }
+
+  function toggleQuickPostTopicInInput(topic, enable) {
+    if (!qpContentInput || !topic) return;
+    qpTopicStateMap[topic] = Boolean(enable);
+    let text = String(qpContentInput.value || "");
+    if (!enable) {
+      const escTopic = topic.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      text = text.replace(new RegExp(escTopic + "[ \\t\\u3000]?", "g"), "");
+    } else if (!text.includes(topic)) {
+      text = text.trim() ? `${text.trim()} ${topic}` : topic;
+    }
+    qpContentInput.value = text;
+    notifyQuickPostContentChanged();
+  }
+
+  function updateQuickPostExtractedTopics() {
+    if (!qpContentInput || !qpExtractedTopicsWrap) return;
+    const text = String(qpContentInput.value || "");
+    const currentTopics = [];
+    for (const m of text.matchAll(/#([^#\r\n]+)#/g)) {
+      const rawTopic = m[0];
+      if (rawTopic && !currentTopics.includes(rawTopic)) {
+        currentTopics.push(rawTopic);
+      }
+    }
+    currentTopics.forEach((t) => {
+      if (qpTopicStateMap[t] === undefined) qpTopicStateMap[t] = true;
+    });
+    const displayTopics = Object.keys(qpTopicStateMap).filter((t) => currentTopics.includes(t) || qpTopicStateMap[t] === false);
+    if (!displayTopics.length) {
+      qpExtractedTopicsWrap.innerHTML = "";
+      qpExtractedTopicsWrap.style.display = "none";
+      return;
+    }
+    qpExtractedTopicsWrap.style.display = "flex";
+    qpExtractedTopicsWrap.innerHTML = "";
+    displayTopics.forEach((topic) => {
+      const isChecked = qpTopicStateMap[topic] !== false;
+      const innerText = String(topic || "").replace(/^#+|#+$/g, "");
+      const innerCount = innerText.length;
+      const chip = document.createElement("label");
+      chip.className = `qp-extracted-topic-chip${isChecked ? "" : " is-disabled"}`;
+      chip.dataset.topic = topic;
+      chip.title = isChecked ? "取消勾选将从正文移除该话题；点击话题文字可复制" : "重新勾选将恢复该话题到正文";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = isChecked;
+      cb.addEventListener("change", () => {
+        toggleQuickPostTopicInInput(topic, cb.checked);
+      });
+      chip.appendChild(cb);
+
+      const textSpan = document.createElement("span");
+      textSpan.className = "qp-topic-label";
+      textSpan.textContent = topic;
+      textSpan.addEventListener("click", async (e) => {
+        e?.preventDefault?.();
+        e?.stopPropagation?.();
+        if (await writeTextToClipboard(topic)) {
+          appendLog(`已复制话题 ${topic}`, "info");
+        }
+      });
+      chip.appendChild(textSpan);
+
+      const countSpan = document.createElement("span");
+      countSpan.className = "qp-topic-char-count";
+      countSpan.textContent = `${innerCount}字`;
+      countSpan.title = `话题词字数（不含 #）：${innerCount} 字`;
+      chip.appendChild(countSpan);
+
+      qpExtractedTopicsWrap.appendChild(chip);
+    });
+  }
+
+  function detectQuickPostDispatchHint(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) return "";
+    if (/https?:\/\/vote\.weibo\.com\/\S+/i.test(text)) {
+      return "检测到微博投票链接，建议转到「任务解析」自动克隆投票";
+    }
+    if (/(?:大号|中号|小号)\s*[+＋]\s*\d+|(?:\d+\s*(?:个)?(?:大号|中号|小号))|辛苦[^\n]{0,12}(?:大号|中号|小号|散列)|@[^\s\n]{1,20}值班/.test(text)) {
+      return "检测到多账号派单指令，可一键转到「任务解析」自动拆单";
+    }
+    return "";
+  }
+
+  function updateQuickPostContentMeta() {
+    const text = String(qpContentInput?.value || "");
+    if (qpCharCount) qpCharCount.textContent = `${text.length} 字`;
+    const checkOn = qpTopicClosureToggle ? qpTopicClosureToggle.checked : true;
+    const validation = checkOn ? validateQuickPostTopicClosure(text) : { ok: true, message: "" };
+    if (qpTopicWarnBanner) {
+      if (!validation.ok) {
+        qpTopicWarnBanner.textContent = `⚠️ ${validation.message}`;
+        qpTopicWarnBanner.style.display = "block";
+      } else {
+        qpTopicWarnBanner.textContent = "";
+        qpTopicWarnBanner.style.display = "none";
+      }
+    }
+    if (qpDispatchHintBanner) {
+      const hintMsg = isContentSubHidden("parser") ? "" : detectQuickPostDispatchHint(text);
+      if (hintMsg) {
+        if (qpDispatchHintText) qpDispatchHintText.textContent = hintMsg;
+        qpDispatchHintBanner.style.display = "flex";
+      } else {
+        qpDispatchHintBanner.style.display = "none";
+      }
+    }
+  }
+
+  function notifyQuickPostContentChanged({ saveDraft = true } = {}) {
+    autoResizeQuickPostInput();
+    updateQuickPostHighlight();
+    applyAutomaticQuickPostComfyMode();
+    updateQuickPostExtractedTopics();
+    updateQuickPostContentMeta();
+    if (saveDraft) saveQuickPostDraftDebounced();
+  }
+
+  function parseQuickPostLeadingAccountPrefix(rawText) {
+    const source = String(rawText || "");
+    if (!source.trim()) return null;
+    const activeAccounts = getActiveOfficialAccounts();
+    const activeMap = new Map(activeAccounts.map((a) => [a.toLowerCase(), a]));
+    const escRe = (s) => String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const tryMatch = (candidate, resolvedAcct) => {
+      const esc = escRe(candidate);
+      const patterns = [
+        new RegExp(`^\\s*@\\s*${esc}\\s*[:：]\\s*`, "i"),
+        new RegExp(`^\\s*${esc}\\s*[:：]\\s*`, "i"),
+        new RegExp(`^\\s*@\\s*${esc}(?=\\s+)\\s*`, "i"),
+        new RegExp(`^\\s*${esc}(?=\\s+)\\s*`, "i"),
+      ];
+      for (const re of patterns) {
+        const m = source.match(re);
+        if (m) {
+          return { account: resolvedAcct, content: source.slice(m[0].length).replace(/^\s+/, "") };
+        }
+      }
+      return null;
+    };
+
+    const aliasPairs = [
+      ["新浪军事（军事）", "新浪军事"],
+      ["新浪军事(军事)", "新浪军事"],
+      ...Object.entries(typeof DEFAULT_ALIASES !== "undefined" && DEFAULT_ALIASES ? DEFAULT_ALIASES : {}),
+    ];
+    for (const [alias, target] of aliasPairs) {
+      const resolved = activeMap.get(String(target || "").toLowerCase());
+      if (!resolved) continue;
+      const hit = tryMatch(alias, resolved);
+      if (hit) return hit;
+    }
+
+    const sortedNames = activeAccounts.slice().sort((a, b) => b.length - a.length);
+    for (const name of sortedNames) {
+      const hit = tryMatch(name, name);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function applyPastedTextToQuickPost(rawText, { replace = false } = {}) {
+    if (!qpContentInput) return false;
+    const text = String(rawText || "").trim();
+    if (!text) return false;
+    const parsed = parseQuickPostLeadingAccountPrefix(text);
+    let nextBody = text;
+    if (parsed) {
+      qpSelectedAccounts.add(parsed.account);
+      nextBody = parsed.content;
+      renderQuickPostAccounts();
+      renderQuickPostPresets();
+      appendLog(`已自动识别并勾选账号 [${parsed.account}]`, "info");
+    }
+    if (replace || !String(qpContentInput.value || "").trim()) {
+      qpContentInput.value = nextBody;
+    } else {
+      qpContentInput.value = `${qpContentInput.value}\n${nextBody}`;
+    }
+    notifyQuickPostContentChanged();
+    return true;
+  }
+
+  async function tryImportWeiboCopyBridgeImagesToParser(pastedText) {
+    const cleanText = String(pastedText || "").trim();
+    if (!cleanText) return 0;
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - parserSharedImages.length);
+    if (remain <= 0) return 0;
+    const dedupeKey = `parser::${cleanText.slice(0, 120)}`;
+    const now = Date.now();
+    if (lastQpBridgeImport.key === dedupeKey && now - lastQpBridgeImport.at < 2500) return 0;
+    lastQpBridgeImport = { key: dedupeKey, at: now };
+
+    const gen = parserImageGen;
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "MATCH_WEIBO_COPY_BRIDGE",
+        pastedText: cleanText,
+      });
+      if (gen !== parserImageGen) return 0;
+      if (!resp || !resp.matched || !resp.ok) return 0;
+      const incoming = Array.isArray(resp.images) ? resp.images : [];
+      if (!incoming.length) return 0;
+      const space = Math.max(0, MAX_WEIBO_IMAGES - parserSharedImages.length);
+      const toAdd = incoming.slice(0, space);
+      const addedUrls = [];
+      for (const item of toAdd) {
+        if (!item?.url) continue;
+        if (item.dataUrl) setPreviewImageCache(item.url, item.dataUrl);
+        localImageMetaCache.set(item.url, { filename: item.filename || "weibo.jpg", mime: item.mime || "image/jpeg" });
+        parserSharedImages.push({
+          url: item.url,
+          filename: item.filename || "weibo.jpg",
+          mime: item.mime || "image/jpeg",
+        });
+        addedUrls.push(item.url);
+      }
+      if (addedUrls.length > 0) {
+        if (parsedTaskGroups.length > 0) {
+          parsedTaskGroups.forEach((t) => {
+            t.imgUrls = sanitizeImgUrlsList([...(Array.isArray(t.imgUrls) ? t.imgUrls : []), ...addedUrls]);
+          });
+        }
+        renderParserSharedImages();
+        renderParsedTasksPreview();
+        saveParsedTasksDraft();
+        appendLog(`🖼️ 已自动同步微博「完整」复制的 ${addedUrls.length} 张原图到任务解析`, "success");
+      }
+      return addedUrls.length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  btnQpSendToParser?.addEventListener("click", async () => {
+    const rawText = String(qpContentInput?.value || "").trim();
+    if (!rawText) return;
+    const carryImages = sanitizeParsedSharedImagesForStorage(qpImages);
+    if (taskParserInput) {
+      taskParserInput.value = rawText;
+      taskParserInput.style.display = "block";
+    }
+    if (btnToggleParserInput) btnToggleParserInput.textContent = "收起原文";
+    if (carryImages.length > 0) {
+      const existingSet = new Set(parserSharedImages.map((it) => it.url));
+      for (const item of carryImages) {
+        if (parserSharedImages.length >= MAX_WEIBO_IMAGES) break;
+        if (!existingSet.has(item.url)) {
+          parserSharedImages.push(item);
+          existingSet.add(item.url);
+        }
+      }
+      renderParserSharedImages();
+    }
+    clearQuickPostComposer({ clearAccounts: false });
+    setContentPublishMode("parser");
+    await runParseTasksPreview();
+    appendLog("已将内容与配图转入「任务解析」并完成自动预览", "info");
+  });
+
+  async function tryImportWeiboCopyBridgeImages(pastedText) {
+    const cleanText = String(pastedText || "").trim();
+    if (!cleanText) return 0;
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - qpImages.length);
+    if (remain <= 0) return 0;
+    const dedupeKey = cleanText.slice(0, 120);
+    const now = Date.now();
+    if (lastQpBridgeImport.key === dedupeKey && now - lastQpBridgeImport.at < 2500) {
+      return 0;
+    }
+    lastQpBridgeImport = { key: dedupeKey, at: now };
+
+    const gen = qpImageGen;
+    const prevHint = qpImagesHint ? qpImagesHint.textContent : "";
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "MATCH_WEIBO_COPY_BRIDGE",
+        pastedText: cleanText,
+      });
+      if (gen !== qpImageGen) return 0;
+      if (!resp || !resp.matched) return 0;
+      if (!resp.ok) {
+        if (resp.error) appendLog(resp.error, "warn");
+        return 0;
+      }
+      const incoming = Array.isArray(resp.images) ? resp.images : [];
+      if (!incoming.length) return 0;
+      if (qpImagesHint) qpImagesHint.textContent = `⏳ 正在载入 ${incoming.length} 张微博原图...`;
+      const space = Math.max(0, MAX_WEIBO_IMAGES - qpImages.length);
+      const toAdd = incoming.slice(0, space);
+      for (const item of toAdd) {
+        if (!item?.url) continue;
+        if (item.dataUrl) setPreviewImageCache(item.url, item.dataUrl);
+        localImageMetaCache.set(item.url, { filename: item.filename || "weibo.jpg", mime: item.mime || "image/jpeg" });
+        qpImages.push({
+          url: item.url,
+          filename: item.filename || "weibo.jpg",
+          mime: item.mime || "image/jpeg",
+        });
+      }
+      if (toAdd.length > 0) {
+        renderQuickPostImages();
+        saveQuickPostDraftNow();
+        appendLog(`🖼️ 已自动同步微博「完整」复制的 ${toAdd.length} 张原图`, "success");
+      }
+      return toAdd.length;
+    } catch (_) {
+      if (qpImagesHint && qpImages.length === 0 && prevHint) qpImagesHint.textContent = prevHint;
+      return 0;
+    }
+  }
+
+  async function pasteClipboardToQuickPost() {
+    let pastedText = "";
+    const pastedFiles = [];
+
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.read === "function") {
+      try {
+        const clipItems = await navigator.clipboard.read();
+        let imgIdx = 0;
+        for (const item of clipItems || []) {
+          const types = Array.isArray(item?.types) ? item.types : [];
+          const imgType = types.find((t) => /^image\//i.test(t));
+          if (imgType) {
+            try {
+              const blob = await item.getType(imgType);
+              if (blob && blob.size > 0) {
+                const ext = (imgType.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+                const file = typeof File === "function"
+                  ? new File([blob], `clipboard_${Date.now()}_${++imgIdx}.${ext}`, { type: imgType })
+                  : blob;
+                pastedFiles.push(file);
+              }
+            } catch (_) {}
+          }
+          if (!pastedText && types.includes("text/plain")) {
+            try {
+              const textBlob = await item.getType("text/plain");
+              const txt = textBlob && typeof textBlob.text === "function" ? await textBlob.text() : "";
+              if (txt && txt.trim()) pastedText = txt;
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!pastedText && typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      try {
+        pastedText = await navigator.clipboard.readText();
+      } catch (_) {}
+    }
+
+    if (!pastedText && !pastedFiles.length && qpContentInput && typeof document !== "undefined" && typeof document.execCommand === "function") {
+      try {
+        qpContentInput.focus?.();
+        document.execCommand("paste");
+        pastedText = String(qpContentInput.value || "");
+      } catch (_) {}
+    }
+
+    let didAnything = false;
+    let bridgeAddedCount = 0;
+    if (pastedFiles.length > 0) {
+      const added = await addQuickPostImages(pastedFiles);
+      if (added.length > 0) didAnything = true;
+    }
+    if (pastedText && pastedText.trim()) {
+      const ok = applyPastedTextToQuickPost(pastedText, { replace: !String(qpContentInput?.value || "").trim() });
+      if (ok) didAnything = true;
+      if (pastedFiles.length === 0) {
+        bridgeAddedCount = await tryImportWeiboCopyBridgeImages(pastedText);
+      }
+    }
+
+    if (didAnything) {
+      if (btnQpPasteClipboard) {
+        const orig = btnQpPasteClipboard.textContent;
+        btnQpPasteClipboard.textContent = "✅ 已粘贴";
+        setTimeout(() => {
+          if (btnQpPasteClipboard) btnQpPasteClipboard.textContent = orig || "一键粘贴";
+        }, 1200);
+      }
+      const parts = [];
+      if (pastedText.trim()) parts.push(`文字 (${pastedText.trim().length}字)`);
+      const totalImgs = pastedFiles.length + bridgeAddedCount;
+      if (totalImgs > 0) parts.push(`${totalImgs} 张图片`);
+      appendLog(`📋 已一键粘贴：${parts.join(" + ")}`, "success");
+    } else {
+      appendLog("剪贴板中暂无可粘贴的文字或图片（若被浏览器限制，请直接在框内按 Ctrl+V）", "warn");
+    }
+  }
+
+  function getFilteredQuickPostAccounts() {
+    const all = getActiveOfficialAccounts();
+    const q = String(qpAccountSearch?.value || "").trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((name) => name.toLowerCase().includes(q));
+  }
+
+  function updateQuickPostSelectedBadge() {
+    const activeSet = new Set(getActiveOfficialAccounts());
+    for (const acct of Array.from(qpSelectedAccounts)) {
+      if (!activeSet.has(acct)) qpSelectedAccounts.delete(acct);
+    }
+    if (qpSelectedCountBadge) {
+      qpSelectedCountBadge.textContent = `已选 ${qpSelectedAccounts.size} 个`;
+    }
+  }
+
+  function saveQuickPostDraftNow() {
+    const draft = {
+      accounts: Array.from(qpSelectedAccounts),
+      content: String(qpContentInput?.value || ""),
+      repostUrl: String(qpRepostUrl?.value || "").trim(),
+      commentOriginal: Boolean(qpCommentOriginal?.checked),
+      imgUrls: sanitizeParsedSharedImagesForStorage(qpImages),
+      updatedAt: Date.now(),
+    };
+    const hasAnything = draft.accounts.length > 0 || draft.content.trim() || draft.repostUrl || draft.imgUrls.length > 0;
+    chrome.storage.local.set({ quickPostDraft: hasAnything ? draft : null }).catch?.(() => {});
+    if (qpDraftHint) {
+      qpDraftHint.textContent = hasAnything ? "草稿已自动保存" : "草稿自动本地保存";
+    }
+  }
+  const saveQuickPostDraftDebounced = debounceInBrowser(saveQuickPostDraftNow, 220);
+
+  function renderQuickPostAccounts() {
+    updateQuickPostSelectedBadge();
+    if (!qpAccountGrid) return;
+    const list = getFilteredQuickPostAccounts();
+    qpAccountGrid.innerHTML = "";
+    if (!list.length) {
+      qpAccountGrid.innerHTML = `<div class="empty-placeholder" style="width:100%;padding:8px 0;">未找到匹配的启用账号（可在设置页管理账号）</div>`;
+      return;
+    }
+    list.forEach((acct) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSelected = qpSelectedAccounts.has(acct);
+      btn.className = `qp-acct-chip${isSelected ? " is-selected" : ""}`;
+      btn.dataset.acct = acct;
+      btn.textContent = acct;
+      btn.addEventListener("click", () => {
+        if (qpSelectedAccounts.has(acct)) qpSelectedAccounts.delete(acct);
+        else qpSelectedAccounts.add(acct);
+        renderQuickPostAccounts();
+        renderQuickPostPresets();
+        saveQuickPostDraftDebounced();
+      });
+      qpAccountGrid.appendChild(btn);
+    });
+  }
+
+  function renderQuickPostPresets() {
+    if (!qpPresetsBar) return;
+    if (!Array.isArray(qpAccountPresets) || qpAccountPresets.length === 0) {
+      qpPresetsBar.style.display = "none";
+      qpPresetsBar.innerHTML = "";
+      return;
+    }
+    qpPresetsBar.style.display = "flex";
+    qpPresetsBar.innerHTML = "";
+    const activeSet = new Set(getActiveOfficialAccounts());
+    qpAccountPresets.forEach((preset) => {
+      if (!preset || !preset.name) return;
+      const validAccts = (Array.isArray(preset.accounts) ? preset.accounts : []).filter((a) => activeSet.has(a));
+      const isExactMatch = validAccts.length > 0 && validAccts.length === qpSelectedAccounts.size && validAccts.every((a) => qpSelectedAccounts.has(a));
+      const chip = document.createElement("span");
+      chip.className = `qp-preset-chip${isExactMatch ? " is-active" : ""}`;
+      chip.dataset.presetId = preset.id || preset.name;
+      chip.title = `点击一键选中分组：${validAccts.join("、") || "无可用账号"}`;
+
+      const label = document.createElement("span");
+      label.textContent = `${preset.name} (${validAccts.length})`;
+      chip.appendChild(label);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "qp-preset-del";
+      delBtn.textContent = "✕";
+      delBtn.title = `删除分组「${preset.name}」`;
+      delBtn.addEventListener("click", (e) => {
+        e?.stopPropagation?.();
+        qpAccountPresets = qpAccountPresets.filter((p) => p !== preset);
+        chrome.storage.local.set({ quickPostAccountPresets: qpAccountPresets }).catch?.(() => {});
+        renderQuickPostPresets();
+        appendLog(`已删除快捷账号分组「${preset.name}」`, "info");
+      });
+      chip.appendChild(delBtn);
+
+      chip.addEventListener("click", () => {
+        if (isExactMatch) {
+          qpSelectedAccounts.clear();
+        } else {
+          qpSelectedAccounts = new Set(validAccts);
+        }
+        renderQuickPostAccounts();
+        renderQuickPostPresets();
+        saveQuickPostDraftDebounced();
+      });
+      qpPresetsBar.appendChild(chip);
+    });
+  }
+
+  function renderQuickPostImages() {
+    if (qpImagesHint) {
+      qpImagesHint.textContent = qpImages.length > 0
+        ? `已添加 ${qpImages.length}/${MAX_WEIBO_IMAGES} 张配图`
+        : "支持多选、拖拽或 Ctrl+V 粘贴（最多 9 张）";
+    }
+    if (btnQpClearImages) {
+      btnQpClearImages.style.display = qpImages.length > 0 ? "inline-flex" : "none";
+    }
+    if (!qpThumbsList) return;
+    if (!qpImages.length) {
+      qpThumbsList.style.display = "none";
+      qpThumbsList.innerHTML = "";
+      return;
+    }
+    qpThumbsList.style.display = "flex";
+    qpThumbsList.innerHTML = qpImages.map((item, idx) => {
+      const needsFetch = isLocalImgUrl(item.url) && !previewImageCache.has(item.url);
+      const srcAttr = needsFetch ? "" : `src="${escapeHtml(getPreviewImageSrc(item.url))}" `;
+      return `
+        <div class="hs-thumb-card" title="${escapeHtml(item.filename || `配图 ${idx + 1}`)}（点击放大预览）">
+          <img ${srcAttr}class="task-thumb-img" data-img-index="${idx}" data-raw-url="${escapeHtml(item.url)}" data-needs-fetch="${needsFetch ? "1" : "0"}" alt="${escapeHtml(item.filename || `配图 ${idx + 1}`)}">
+          <span class="parsed-thumb-order">${idx + 1}</span>
+          <button type="button" class="hs-thumb-remove btn-del-qp-img" data-img-url="${escapeHtml(item.url)}" title="移除此配图">✕</button>
+        </div>
+      `;
+    }).join("");
+    const urls = qpImages.map((it) => it.url).filter(Boolean);
+    bindThumbImages(qpThumbsList, urls, "");
+    qpThumbsList.querySelectorAll(".btn-del-qp-img").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e?.stopPropagation?.();
+        const url = btn.dataset?.imgUrl || "";
+        if (!url) return;
+        qpImages = qpImages.filter((it) => it.url !== url);
+        renderQuickPostImages();
+        saveQuickPostDraftDebounced();
+      });
+    });
+  }
+
+  async function addQuickPostImages(files) {
+    const imageFiles = Array.from(files || []).filter(isSupportedUploadImageFile);
+    if (!imageFiles.length) return [];
+    const remain = Math.max(0, MAX_WEIBO_IMAGES - qpImages.length);
+    if (remain <= 0) {
+      appendLog(`单条微博最多支持 ${MAX_WEIBO_IMAGES} 张配图，已达上限`, "warn");
+      return [];
+    }
+    const toProcess = imageFiles.slice(0, remain);
+    if (imageFiles.length > remain) {
+      appendLog(`单条微博最多 ${MAX_WEIBO_IMAGES} 张配图，已截取前 ${remain} 张`, "warn");
+    }
+    const gen = qpImageGen;
+    if (qpImagesHint) qpImagesHint.textContent = "⏳ 正在处理配图...";
+    try {
+      const saved = await saveLocalImageAssets(toProcess);
+      if (gen !== qpImageGen) return [];
+      if (!saved.length) return [];
+      qpImages.push(...saved);
+      renderQuickPostImages();
+      saveQuickPostDraftNow();
+      appendLog(`🖼️ 快捷发博已添加 ${saved.length} 张配图`, "success");
+      return saved;
+    } catch (err) {
+      renderQuickPostImages();
+      appendLog(`添加配图失败: ${err?.message || err}`, "error");
+      return [];
+    }
+  }
+
+  function applyQuickPostData(stored = {}) {
+    quickPostLoaded = true;
+    if (qpTopicClosureToggle) {
+      qpTopicClosureToggle.checked = stored.quickPostTopicClosure !== false;
+    }
+    if (Array.isArray(stored.quickPostAccountPresets)) {
+      qpAccountPresets = stored.quickPostAccountPresets.filter((p) => p && p.name && Array.isArray(p.accounts));
+    }
+    const draft = stored.quickPostDraft;
+    if (draft && typeof draft === "object") {
+      qpSelectedAccounts = new Set(Array.isArray(draft.accounts) ? draft.accounts.map((a) => String(a || "").trim()).filter(Boolean) : []);
+      if (qpContentInput && typeof draft.content === "string") qpContentInput.value = draft.content;
+      if (qpRepostUrl && typeof draft.repostUrl === "string") qpRepostUrl.value = draft.repostUrl;
+      if (qpCommentOriginal) qpCommentOriginal.checked = Boolean(draft.commentOriginal);
+      qpImages = sanitizeParsedSharedImagesForStorage(draft.imgUrls);
+    }
+    renderQuickPostAccounts();
+    renderQuickPostPresets();
+    renderQuickPostImages();
+    syncQuickPostRepostVisibility(Boolean(String(qpRepostUrl?.value || "").trim()));
+    notifyQuickPostContentChanged({ saveDraft: false });
+    syncQuickPostDryRunButtons();
+  }
+
+  function ensureQuickPostLoaded() {
+    if (quickPostLoaded) return Promise.resolve();
+    if (!quickPostLoadPromise) {
+      quickPostLoadPromise = new Promise((resolve) => {
+        chrome.storage.local.get(["quickPostDraft", "quickPostAccountPresets", "quickPostTopicClosure"], (res) => {
+          applyQuickPostData(res || {});
+          resolve();
+        });
+      });
+    }
+    return quickPostLoadPromise;
+  }
+
+  function clearQuickPostComposer({ clearAccounts = false } = {}) {
+    qpImageGen += 1;
+    qpTopicStateMap = {};
+    qpComfyManualOverride = null;
+    if (clearAccounts) qpSelectedAccounts.clear();
+    if (qpContentInput) qpContentInput.value = "";
+    if (qpRepostUrl) qpRepostUrl.value = "";
+    if (qpCommentOriginal) qpCommentOriginal.checked = false;
+    syncQuickPostRepostVisibility(false);
+    qpImages = [];
+    if (qpScheduleBox) qpScheduleBox.style.display = "none";
+    renderQuickPostAccounts();
+    renderQuickPostPresets();
+    renderQuickPostImages();
+    notifyQuickPostContentChanged({ saveDraft: false });
+    saveQuickPostDraftNow();
+  }
+
+  function buildQuickPostTasks({ scatterPublish = false } = {}) {
+    updateQuickPostSelectedBadge();
+    const accounts = Array.from(qpSelectedAccounts);
+    if (accounts.length === 0) {
+      appendLog("请先勾选至少 1 个发布账号！", "error");
+      return null;
+    }
+    const repostUrl = String(qpRepostUrl?.value || "").trim();
+    if (repostUrl && !/^https?:\/\/(?:[\w-]+\.)?(?:weibo\.com|weibo\.cn|t\.cn)\/\S+$/i.test(repostUrl)) {
+      appendLog("转发链接格式无效，请输入有效的微博链接（weibo.com / m.weibo.cn / t.cn）", "error");
+      return null;
+    }
+    let content = String(qpContentInput?.value || "").trim();
+    if (!content) {
+      if (repostUrl) {
+        content = "转发微博";
+      } else {
+        appendLog("请输入发博文案或填写转发微博链接！", "error");
+        return null;
+      }
+    }
+    const checkOn = qpTopicClosureToggle ? qpTopicClosureToggle.checked : true;
+    const topicCheck = checkOn ? validateQuickPostTopicClosure(content) : { ok: true, hardBlock: false, message: "" };
+    if (!topicCheck.ok) {
+      if (topicCheck.hardBlock) {
+        appendLog(topicCheck.message, "error");
+        return null;
+      }
+      if (typeof confirm === "function" && !confirm(`${topicCheck.message}\n\n确认仍要继续发布吗？`)) {
+        return null;
+      }
+    }
+    const commentOriginal = Boolean(repostUrl && qpCommentOriginal?.checked);
+    const imgUrls = sanitizeImgUrlsList(qpImages.map((it) => it.url));
+    const isDryRun = Boolean(dryRunToggle?.checked);
+    const nowTs = Date.now();
+    return accounts.map((acct, idx) => ({
+      id: `qp_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      row: idx + 1,
+      account: acct,
+      content,
+      targetCell: "-",
+      docId: "quick_post",
+      docName: "快捷发博",
+      docUrl: "",
+      targetSheetId: "",
+      poll: null,
+      repostUrl,
+      commentOriginal,
+      scatterPublish: Boolean(scatterPublish),
+      imgUrls,
+      dryRun: isDryRun,
+    }));
+  }
+
+  async function executeQuickPost(scatterPublish = false) {
+    const tasks = buildQuickPostTasks({ scatterPublish });
+    if (!tasks || tasks.length === 0) return;
+
+    const isDryRun = Boolean(dryRunToggle?.checked);
+    const allowDupOnce = Boolean(qpAllowDuplicateOnceToggle?.checked);
+    const allowDuplicateBypass = Boolean(allowDuplicateBypassToggle?.checked || allowDupOnce);
+    if (allowDupOnce && qpAllowDuplicateOnceToggle) {
+      qpAllowDuplicateOnceToggle.checked = false;
+    }
+
+    const activeBtn = scatterPublish ? btnQpScatterSend : btnQpSendNow;
+    if (activeBtn) activeBtn.disabled = true;
+    const submittedContent = String(tasks[0].content || "").trim();
+    const submittedRepost = String(tasks[0].repostUrl || "").trim();
+    const modeLabel = scatterPublish ? "散列发布" : (tasks[0].repostUrl ? "快捷转发" : "快捷发博");
+    appendLog(`🚀 开始${modeLabel}（${tasks.length} 个账号 | ${isDryRun ? "安全演练" : "真实发布"}）...`, "info");
+
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "START_PIPELINE",
+        config: {
+          docs: [],
+          dryRun: isDryRun,
+          silentMode: silentModeToggle ? silentModeToggle.checked : true,
+          allowDuplicateBypass,
+          clearQuickPostOnFirstSuccess: Boolean(scatterPublish && !isDryRun),
+          selectedTasks: tasks,
+        },
+      });
+      if (resp && resp.ok) {
+        const stillMatchesSubmitted =
+          String(qpContentInput?.value || "").trim() === submittedContent &&
+          String(qpRepostUrl?.value || "").trim() === submittedRepost;
+        if (!isDryRun && stillMatchesSubmitted && (resp.queued || Number(resp.summary?.published || 0) > 0)) {
+          clearQuickPostComposer({ clearAccounts: false });
+        }
+        if (resp.queued) {
+          appendLog(`${modeLabel}已加入排队队列（第 ${resp.queuePosition || 1} 位），前序任务完成后自动发布`, "info");
+        } else {
+          appendLog(`${modeLabel}完成：${formatPipelineSummary(resp.summary)}`, "success");
+        }
+      } else {
+        appendLog(`${modeLabel}失败: ${resp?.error || "未知异常"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`${modeLabel}通讯异常: ${err?.message || err}`, "error");
+    } finally {
+      if (activeBtn) activeBtn.disabled = false;
+      await refreshPipelineControls();
+    }
+  }
+
+  btnQpToggleAccts?.addEventListener("click", () => {
+    if (!qpAccountGrid) return;
+    const nextHidden = qpAccountGrid.style.display !== "none";
+    qpAccountGrid.style.display = nextHidden ? "none" : "flex";
+    btnQpToggleAccts.textContent = nextHidden ? "展开" : "收起";
+  });
+
+  btnQpSelectAll?.addEventListener("click", () => {
+    getFilteredQuickPostAccounts().forEach((acct) => qpSelectedAccounts.add(acct));
+    renderQuickPostAccounts();
+    renderQuickPostPresets();
+    saveQuickPostDraftDebounced();
+  });
+
+  btnQpDeselectAll?.addEventListener("click", () => {
+    qpSelectedAccounts.clear();
+    renderQuickPostAccounts();
+    renderQuickPostPresets();
+    saveQuickPostDraftDebounced();
+  });
+
+  qpAccountSearch?.addEventListener("input", () => {
+    renderQuickPostAccounts();
+  });
+
+  btnQpSavePreset?.addEventListener("click", () => {
+    updateQuickPostSelectedBadge();
+    const accts = Array.from(qpSelectedAccounts);
+    if (!accts.length) {
+      appendLog("请先勾选至少 1 个账号再保存分组", "warn");
+      return;
+    }
+    const rawName = typeof prompt === "function" ? prompt("请输入常用账号分组名称（如：核心矩阵、大号组）：", `分组 ${qpAccountPresets.length + 1}`) : "";
+    const name = String(rawName || "").trim();
+    if (!name) return;
+    const existingIdx = qpAccountPresets.findIndex((p) => p && p.name === name);
+    const nextPreset = { id: `qpp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, name, accounts: accts };
+    if (existingIdx >= 0) qpAccountPresets[existingIdx] = nextPreset;
+    else qpAccountPresets.push(nextPreset);
+    chrome.storage.local.set({ quickPostAccountPresets: qpAccountPresets }).catch?.(() => {});
+    renderQuickPostPresets();
+    appendLog(`已保存快捷账号分组「${name}」（${accts.length} 个账号）`, "success");
+  });
+
+  qpContentInput?.addEventListener("input", () => {
+    notifyQuickPostContentChanged();
+  });
+  qpContentInput?.addEventListener("scroll", () => {
+    syncQuickPostHighlightLayout();
+  });
+  qpContentInput?.addEventListener("keydown", (e) => {
+    if ((e?.ctrlKey || e?.metaKey) && e?.key === "Enter") {
+      e?.preventDefault?.();
+      executeQuickPost(false);
+    }
+  });
+  qpRepostUrl?.addEventListener("input", () => {
+    syncQuickPostRepostVisibility();
+    saveQuickPostDraftDebounced();
+  });
+  btnQpToggleRepost?.addEventListener("click", () => {
+    if (!qpRepostRow) return;
+    const isHidden = qpRepostRow.style.display === "none";
+    syncQuickPostRepostVisibility(isHidden);
+    if (isHidden) qpRepostUrl?.focus?.();
+  });
+  qpCommentOriginal?.addEventListener("change", saveQuickPostDraftDebounced);
+  qpTopicClosureToggle?.addEventListener("change", () => {
+    chrome.storage.local.set({ quickPostTopicClosure: Boolean(qpTopicClosureToggle.checked) }).catch?.(() => {});
+    updateQuickPostContentMeta();
+  });
+  qpComfyToggle?.addEventListener("change", () => {
+    qpComfyManualOverride = Boolean(qpComfyToggle.checked);
+    setQuickPostComfyMode(qpComfyManualOverride, { reason: "manual" });
+  });
+  btnQpPasteClipboard?.addEventListener("click", async () => {
+    await pasteClipboardToQuickPost();
+  });
+
+  btnQpClear?.addEventListener("click", () => {
+    clearQuickPostComposer({ clearAccounts: false });
+    appendLog("已清空快捷发博输入内容与配图", "info");
+  });
+
+  btnQpPickImages?.addEventListener("click", () => {
+    if (qpImageFileInput) {
+      qpImageFileInput.value = "";
+      qpImageFileInput.click?.();
+    }
+  });
+  qpImageFileInput?.addEventListener("change", async () => {
+    if (qpImageFileInput.files?.length) {
+      await addQuickPostImages(qpImageFileInput.files);
+      qpImageFileInput.value = "";
+    }
+  });
+  btnQpClearImages?.addEventListener("click", () => {
+    qpImageGen += 1;
+    qpImages = [];
+    renderQuickPostImages();
+    saveQuickPostDraftNow();
+  });
+  if (qpImagesDropzone) {
+    qpImagesDropzone.addEventListener("dragover", (e) => {
+      e?.preventDefault?.();
+      qpImagesDropzone.classList?.add("is-dragover");
+    });
+    qpImagesDropzone.addEventListener("dragleave", () => {
+      qpImagesDropzone.classList?.remove("is-dragover");
+    });
+    qpImagesDropzone.addEventListener("drop", async (e) => {
+      e?.preventDefault?.();
+      qpImagesDropzone.classList?.remove("is-dragover");
+      const files = e?.dataTransfer?.files;
+      if (files?.length) await addQuickPostImages(files);
+    });
+  }
+
+  btnQpSendNow?.addEventListener("click", () => executeQuickPost(false));
+  btnQpScatterSend?.addEventListener("click", () => executeQuickPost(true));
+
+  btnQpToggleSchedule?.addEventListener("click", () => {
+    if (!qpScheduleBox) return;
+    const nextOpen = qpScheduleBox.style.display === "none";
+    qpScheduleBox.style.display = nextOpen ? "flex" : "none";
+    if (nextOpen && qpScheduleDateTime && !qpScheduleDateTime.value) {
+      qpScheduleDateTime.value = formatDateTimeLocal(new Date(Date.now() + 10 * 60 * 1000));
+    }
+  });
+
+  qpScheduleBox?.querySelectorAll?.(".qp-time-chip")?.forEach?.((chip) => {
+    chip.addEventListener("click", () => {
+      if (!qpScheduleDateTime) return;
+      const mins = Number(chip.dataset?.qpMin || 0);
+      const preset = chip.dataset?.qpPreset || "";
+      if (mins > 0) {
+        qpScheduleDateTime.value = formatDateTimeLocal(new Date(Date.now() + mins * 60 * 1000));
+      } else if (preset === "tomorrow-10") {
+        const d = new Date();
+        d.setDate(d.getDate() + 1);
+        d.setHours(10, 0, 0, 0);
+        qpScheduleDateTime.value = formatDateTimeLocal(d);
+      }
+    });
+  });
+
+  btnQpConfirmSchedule?.addEventListener("click", async () => {
+    const scatter = Boolean(qpScheduleScatterToggle?.checked);
+    const tasks = buildQuickPostTasks({ scatterPublish: scatter });
+    if (!tasks || tasks.length === 0) return;
+
+    const dtVal = String(qpScheduleDateTime?.value || "").trim();
+    const fireTs = dtVal ? new Date(dtVal).getTime() : NaN;
+    if (!Number.isFinite(fireTs) || fireTs <= Date.now()) {
+      appendLog("请选择晚于当前时间的有效定时发布时间！", "error");
+      return;
+    }
+    const fireTimeStr = new Date(fireTs).toLocaleString("zh-CN", { hour12: false });
+    const scheduledPayload = tasks.map((t, idx) => ({
+      ...t,
+      id: `sched_qp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      fireAtTimestamp: fireTs,
+      fireAtTime: fireTimeStr,
+      fromSchedule: true,
+    }));
+
+    btnQpConfirmSchedule.disabled = true;
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "ADD_SCHEDULE_TASKS", tasks: scheduledPayload });
+      if (resp && resp.ok) {
+        appendLog(`⏰ 已将 ${scheduledPayload.length} 条快捷发博任务加入定时队列（${fireTimeStr}）`, "success");
+        if (!dryRunToggle?.checked) {
+          clearQuickPostComposer({ clearAccounts: false });
+        } else if (qpScheduleBox) {
+          qpScheduleBox.style.display = "none";
+        }
+        refreshScheduleQueue();
+      } else {
+        appendLog(`加入定时失败: ${resp?.error || "未知异常"}`, "error");
+      }
+    } catch (err) {
+      appendLog(`加入定时通讯异常: ${err?.message || err}`, "error");
+    } finally {
+      btnQpConfirmSchedule.disabled = false;
+    }
+  });
 
 });

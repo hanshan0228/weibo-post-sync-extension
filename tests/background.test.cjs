@@ -1552,8 +1552,11 @@ test('initRefererRules 同时注册 docs.qq.com 与扩展后台直连微博 Refe
   };
   await h.run('initRefererRules()');
   assert.ok(lastRulesPayload);
-  assert.deepEqual(Array.from(lastRulesPayload.removeRuleIds), [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008]);
-  assert.equal(lastRulesPayload.addRules.length, 8);
+  assert.deepEqual(Array.from(lastRulesPayload.removeRuleIds), [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009]);
+  assert.equal(lastRulesPayload.addRules.length, 9);
+  const sinaImgReferer = lastRulesPayload.addRules.find((r) => r.id === 1009);
+  assert.equal(sinaImgReferer?.condition?.urlFilter, '||sinaimg.cn/');
+  assert.equal(sinaImgReferer?.action?.requestHeaders?.[0]?.value, 'https://weibo.com/');
   const mWeiboReferer = lastRulesPayload.addRules.find((r) => r.id === 1004);
   const mWeiboOrigin = lastRulesPayload.addRules.find((r) => r.id === 1007);
   assert.equal(mWeiboReferer.action.requestHeaders[0].value, 'https://m.s.weibo.com/');
@@ -3546,6 +3549,204 @@ test('方案C：异步回写失败时保留已发回执与报错，清除 writeB
   assert.equal(h.data.publishLedger[0].writeBackOk, false);
   assert.equal(h.data.publishLedger[0].writeBackPending, false);
   assert.match(h.data.publishLedger[0].writeBackError, /Mock异步回写网络断开/);
+});
+
+test('pruneOrphanLocalImages 保留快捷发博草稿中引用的 localimg 图片', async () => {
+  const oldTs = Date.now() - 48 * 60 * 60 * 1000;
+  const h = harness({
+    __localImgAssetIndex__: [
+      { id: 'img_qp_keep', createdAt: oldTs },
+      { id: 'img_orphan_drop', createdAt: oldTs },
+    ],
+    'localImgAsset:img_qp_keep': { id: 'img_qp_keep', dataUrl: 'data:image/png;base64,AA==' },
+    'localImgAsset:img_orphan_drop': { id: 'img_orphan_drop', dataUrl: 'data:image/png;base64,BB==' },
+    quickPostDraft: {
+      accounts: ['新浪热点'],
+      content: '草稿文案',
+      imgUrls: [{ url: 'localimg://img_qp_keep', filename: 'a.png' }],
+    },
+  });
+  const removed = await h.run('pruneOrphanLocalImages()');
+  assert.equal(removed, 1);
+  assert.ok(h.data['localImgAsset:img_qp_keep']);
+  assert.equal(h.data['localImgAsset:img_orphan_drop'], undefined);
+});
+
+test('微博完整复制旁路桥接：捕获bid并拉取ajax原图，匹配粘贴正文后落盘localimg且拒绝无关文本', async () => {
+  const h = harness();
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ajax/statuses/show?id=RxhqWeD2j')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          mblogid: 'RxhqWeD2j',
+          text_raw: '#测试桥接话题# 这是一条带两张原图的测试微博全文 网页链接',
+          pic_ids: ['p1', 'p2'],
+          pic_infos: {
+            p1: { largest: { url: 'https://wx1.sinaimg.cn/large/p1.jpg' } },
+            p2: { mw2000: { url: 'https://wx2.sinaimg.cn/mw2000/p2.png' } },
+          },
+        }),
+      };
+    }
+    if (u.includes('sinaimg.cn')) {
+      return {
+        ok: true,
+        status: 200,
+        blob: async () => ({ arrayBuffer: async () => fakePng.buffer.slice(fakePng.byteOffset, fakePng.byteOffset + fakePng.byteLength) }),
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  assert.equal(h.run(`normalizeWeiboBridgeImageUrl('https://wx1.sinaimg.cn/orj360/abc.jpg')`), 'https://wx1.sinaimg.cn/large/abc.jpg');
+  assert.equal(h.run(`normalizeWeiboBridgeImageUrl('https://tvax1.sinaimg.cn/crop.0.0.100/avatar.jpg')`), '');
+
+  const capRes = await h.send({
+    action: 'WEIBO_TOOLKIT_COPY_CAPTURE',
+    payload: {
+      bid: 'RxhqWeD2j',
+      domImageUrls: ['https://wx1.sinaimg.cn/orj360/p1.jpg'],
+      cardText: '#测试桥接话题# 这是一条带两张原图的测试微博',
+    },
+  });
+  assert.equal(capRes.ok, true);
+
+  // 无关文案不命中
+  const missRes = await h.send({
+    action: 'MATCH_WEIBO_COPY_BRIDGE',
+    pastedText: '完全不相关的另一段聊天记录内容',
+  });
+  assert.equal(missRes.ok, true);
+  assert.equal(missRes.matched, false);
+  assert.equal(missRes.images.length, 0);
+
+  // 清洗后的完整复制文案命中并自动下载 2 张原图落盘为 localimg://
+  const hitRes = await h.send({
+    action: 'MATCH_WEIBO_COPY_BRIDGE',
+    pastedText: '#测试桥接话题# 这是一条带两张原图的测试微博全文',
+  });
+  assert.equal(hitRes.ok, true);
+  assert.equal(hitRes.matched, true);
+  assert.equal(hitRes.images.length, 2);
+  assert.ok(hitRes.images.every((img) => String(img.url).startsWith('localimg://') && String(img.dataUrl).startsWith('data:image/png;base64,')));
+  assert.equal((h.data.__localImgAssetIndex__ || []).length, 2);
+});
+
+test('Weibo Toolkit 旁路桥接：纯视频微博（接口 pic_ids 为空）绝不把 DOM 视频封面误导入为配图', async () => {
+  const h = harness();
+  let sinaimgFetchCount = 0;
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('weibo.com/ajax/statuses/show?id=VideoOnlyBid')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          mblogid: 'VideoOnlyBid',
+          text_raw: '#厉娜说看许飞唱歌有点心疼# 《后会友期》纯视频博文 http://t.cn/AXQDwE15',
+          pic_ids: [],
+          pic_infos: {},
+          page_info: {
+            type: 'video',
+            page_pic: 'https://wx3.sinaimg.cn/orj480/video_cover_poster.jpg',
+          },
+        }),
+      };
+    }
+    if (u.includes('sinaimg.cn')) {
+      sinaimgFetchCount += 1;
+      return { ok: true, status: 200, blob: async () => ({ arrayBuffer: async () => new ArrayBuffer(8) }) };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const capRes = await h.send({
+    action: 'WEIBO_TOOLKIT_COPY_CAPTURE',
+    payload: {
+      bid: 'VideoOnlyBid',
+      // 模拟 DOM 侧意外扫到了视频封面图
+      domImageUrls: ['https://wx3.sinaimg.cn/orj480/video_cover_poster.jpg'],
+      cardText: '#厉娜说看许飞唱歌有点心疼# 《后会友期》纯视频博文',
+    },
+  });
+  assert.equal(capRes.ok, true);
+
+  const matchRes = await h.send({
+    action: 'MATCH_WEIBO_COPY_BRIDGE',
+    pastedText: '#厉娜说看许飞唱歌有点心疼# 《后会友期》纯视频博文 http://t.cn/AXQDwE15',
+  });
+  assert.equal(matchRes.ok, true);
+  assert.equal(matchRes.matched, true);
+  assert.equal(matchRes.images.length, 0);
+  assert.equal(sinaimgFetchCount, 0);
+
+  // 场景 2：即使接口请求失败（dom-fallback）且 DOM 带入封面图，只要是视频卡或带 t.cn 短链也不导入未校验 DOM 图
+  h.context.fetch = async () => ({ ok: false, status: 403 });
+  await h.send({
+    action: 'WEIBO_TOOLKIT_COPY_CAPTURE',
+    payload: {
+      bid: 'VideoFallbackFail',
+      isVideoCard: true,
+      domImageUrls: ['https://wx3.sinaimg.cn/orj480/video_cover_poster2.jpg'],
+      cardText: '#视频回退兜底测试# 纯视频博文',
+    },
+  });
+  const fallbackRes = await h.send({
+    action: 'MATCH_WEIBO_COPY_BRIDGE',
+    pastedText: '#视频回退兜底测试# 纯视频博文 http://t.cn/AXQDwE15',
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.matched, true);
+  assert.equal(fallbackRes.images.length, 0);
+
+  // 场景 3：旧 schemaVersion 缓存会被自动作废，不再把重载前的视频封面吐出来
+  h.data.__weiboCopyBridgeCache__ = {
+    bid: 'OldStale',
+    cardText: '#厉娜说看许飞唱歌有点心疼# 旧缓存测试',
+    imageUrls: ['https://wx3.sinaimg.cn/large/stale_cover.jpg'],
+    phase: 'ready',
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  };
+  const staleRes = await h.send({
+    action: 'MATCH_WEIBO_COPY_BRIDGE',
+    pastedText: '#厉娜说看许飞唱歌有点心疼# 旧缓存测试',
+  });
+  assert.equal(staleRes.ok, true);
+  assert.equal(staleRes.matched, false);
+  assert.equal(staleRes.images.length, 0);
+});
+
+test('clearQuickPostDraftContentIfMatches：正文与转发链匹配时清理草稿内容但保留已选账号，已改写新文案时不误清', async () => {
+  const h = harness({
+    quickPostDraft: {
+      accounts: ['新浪热点', '新浪AI'],
+      content: '#散列首条清理# 正文A',
+      repostUrl: 'https://weibo.com/1/Orig',
+      commentOriginal: true,
+      imgUrls: [{ url: 'localimg://img_1', filename: 'a.png', mime: 'image/png' }],
+    },
+  });
+
+  // 文案不匹配时不误清
+  const skipped = await h.run(`clearQuickPostDraftContentIfMatches('#别的文案# 正文B', '')`);
+  assert.equal(skipped, false);
+  assert.equal(h.data.quickPostDraft.content, '#散列首条清理# 正文A');
+
+  // 匹配时清空正文、转发链与配图，但保留已选账号
+  const cleared = await h.run(`clearQuickPostDraftContentIfMatches('#散列首条清理# 正文A', 'https://weibo.com/1/Orig')`);
+  assert.equal(cleared, true);
+  assert.deepEqual(Array.from(h.data.quickPostDraft.accounts), ['新浪热点', '新浪AI']);
+  assert.equal(h.data.quickPostDraft.content, '');
+  assert.equal(h.data.quickPostDraft.repostUrl, '');
+  assert.equal(h.data.quickPostDraft.commentOriginal, false);
+  assert.equal(h.data.quickPostDraft.imgUrls.length, 0);
 });
 
 

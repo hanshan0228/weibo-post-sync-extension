@@ -31,6 +31,19 @@
   "host_permissions": [
     "<all_urls>"
   ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://weibo.com/*",
+        "https://*.weibo.com/*",
+        "https://m.weibo.cn/*"
+      ],
+      "js": [
+        "content_scripts/weibo_copy_bridge.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
   "background": {
     "service_worker": "background/service_worker.js"
   }

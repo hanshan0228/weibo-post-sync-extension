@@ -327,6 +327,20 @@ function initRefererRules() {
         urlFilter: "||alidocs.dingtalk.com/",
         resourceTypes: ["xmlhttprequest", "image", "other", "sub_frame"]
       }
+    },
+    {
+      id: 1009,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        requestHeaders: [
+          { header: "Referer", operation: "set", value: "https://weibo.com/" }
+        ]
+      },
+      condition: {
+        urlFilter: "||sinaimg.cn/",
+        resourceTypes: ["xmlhttprequest", "image", "other"]
+      }
     }
   ];
 
@@ -360,22 +374,63 @@ function initRefererRules() {
   }
 
   chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008],
+    removeRuleIds: [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009],
     addRules: rules
   }).catch((e) => console.warn("DeclarativeNetRequest init:", e));
 }
-if (chrome.storage?.session?.get) {
-  chrome.storage.session.get(["__refererRulesReady"]).then((res) => {
-    if (!res?.__refererRulesReady) {
-      initRefererRules();
-      chrome.storage.session.set({ __refererRulesReady: true }).catch(() => {});
+async function injectWeiboCopyBridgeIntoOpenTabs() {
+  if (!chrome?.tabs?.query || !chrome?.scripting?.executeScript) return 0;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ["https://weibo.com/*", "https://*.weibo.com/*", "https://m.weibo.cn/*"],
+    });
+    let injected = 0;
+    for (const tab of Array.isArray(tabs) ? tabs : []) {
+      if (!tab?.id || tab.discarded || tab.status === "unloaded") continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["content_scripts/weibo_copy_bridge.js"],
+        });
+        injected += 1;
+      } catch (_) {}
     }
-  }).catch(() => initRefererRules());
+    return injected;
+  } catch (_) {
+    return 0;
+  }
+}
+
+if (chrome.storage?.session?.get) {
+  chrome.storage.session.get(["__refererRulesReady_v2", "__weiboCopyBridgeInjected"]).then((res) => {
+    if (!res?.__refererRulesReady_v2) {
+      initRefererRules();
+      chrome.storage.session.set({ __refererRulesReady_v2: true }).catch(() => {});
+    }
+    if (!res?.__weiboCopyBridgeInjected) {
+      injectWeiboCopyBridgeIntoOpenTabs().catch(() => {});
+      chrome.storage.session.set({ __weiboCopyBridgeInjected: true }).catch(() => {});
+    }
+  }).catch(() => {
+    initRefererRules();
+    injectWeiboCopyBridgeIntoOpenTabs().catch(() => {});
+  });
 } else {
   initRefererRules();
 }
-if (chrome.runtime.onInstalled) chrome.runtime.onInstalled.addListener(initRefererRules);
-if (chrome.runtime.onStartup) chrome.runtime.onStartup.addListener(initRefererRules);
+if (chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    initRefererRules();
+    chrome.storage?.local?.remove?.([WEIBO_COPY_BRIDGE_KEY]).catch?.(() => {});
+    injectWeiboCopyBridgeIntoOpenTabs().catch(() => {});
+  });
+}
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    initRefererRules();
+    injectWeiboCopyBridgeIntoOpenTabs().catch(() => {});
+  });
+}
 
 function syncState() {
   if (!stateHydrated) {
@@ -8126,6 +8181,403 @@ async function fetchImageAsBase64(imageUrl, timeoutMs = 20000) {
   }
 }
 
+// ─────────────────────────────────────────────────────────────
+// 微博完整复制跨页图文桥接（不修改油猴脚本，旁路监听「完整」按钮 + ajax/statuses/show 原图提取）
+// ─────────────────────────────────────────────────────────────
+const WEIBO_COPY_BRIDGE_KEY = "__weiboCopyBridgeCache__";
+const WEIBO_COPY_BRIDGE_TTL_MS = 5 * 60 * 1000;
+let weiboCopyBridgeSeq = 0;
+let inFlightWeiboCopyBridgePromise = null;
+
+function normalizeWeiboBridgeImageUrl(rawUrl) {
+  try {
+    const clean = String(rawUrl || "").trim().replace(/^\/\//, "https://");
+    const u = new URL(clean);
+    const host = u.hostname.toLowerCase();
+    if (!/(?:^|\.)sinaimg\.cn$/i.test(host)) return "";
+    if (/^(?:tvax?\d*|h5|face|img)\./i.test(host)) return "";
+    if (/emoticon|face|avatar|icon|vip|badge/i.test(u.pathname)) return "";
+    if (!/\.(?:jpe?g|png|gif|webp)(?:$|[?#])/i.test(u.pathname)) return "";
+    u.pathname = u.pathname.replace(
+      /^\/(?:orj360|orj480|mw690|thumb150|thumb180|wap360|wap720|bmiddle|small|square)\//i,
+      "/large/"
+    );
+    return u.href;
+  } catch (_) {
+    return "";
+  }
+}
+
+function dedupeBridgeImageUrls(urls) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(urls) ? urls : []) {
+    const norm = normalizeWeiboBridgeImageUrl(raw);
+    if (!norm) continue;
+    const key = norm.replace(/^https?:\/\/[^/]+/i, "").toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(norm);
+    if (out.length >= 9) break;
+  }
+  return out;
+}
+
+const WEIBO_COPY_BRIDGE_SCHEMA_VERSION = 3;
+
+function isStrongVideoStatusObj(statusObj) {
+  if (!statusObj || typeof statusObj !== "object") return false;
+  const pageInfo = statusObj.page_info && typeof statusObj.page_info === "object" ? statusObj.page_info : null;
+  const pt = String(pageInfo?.type || pageInfo?.object_type || "").toLowerCase();
+  if (pt === "video" || pt === "story" || pt === "live") return true;
+  if (pageInfo?.media_info?.stream_url || pageInfo?.media_info?.mp4_hd_url || pageInfo?.media_info?.h5_url) return true;
+  if (statusObj.video_info || statusObj.media_info?.stream_url) return true;
+  const mixItems = Array.isArray(statusObj.mix_media_info?.items) ? statusObj.mix_media_info.items : [];
+  if (mixItems.length > 0 && mixItems.every((it) => String(it?.type || "").toLowerCase() === "video")) return true;
+  return false;
+}
+
+function collectVideoCoverKeysFromStatus(statusObj) {
+  const keys = new Set();
+  if (!statusObj || typeof statusObj !== "object") return keys;
+  const candidates = [
+    statusObj.page_info?.page_pic,
+    statusObj.page_info?.page_pic?.url,
+    statusObj.page_info?.media_info?.big_pic_info?.pic_big?.url,
+    statusObj.page_info?.media_info?.big_pic_info?.pic_small?.url,
+    statusObj.video_info?.cover,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const norm = normalizeWeiboBridgeImageUrl(raw);
+    if (!norm) continue;
+    keys.add(norm.replace(/^https?:\/\/[^/]+/i, "").toLowerCase());
+  }
+  return keys;
+}
+
+function extractImagesFromStatusObj(statusObj) {
+  if (!statusObj || typeof statusObj !== "object") return [];
+  const picInfos = statusObj.pic_infos && typeof statusObj.pic_infos === "object" ? statusObj.pic_infos : {};
+  const picIds = Array.isArray(statusObj.pic_ids) && statusObj.pic_ids.length > 0
+    ? statusObj.pic_ids
+    : Object.keys(picInfos);
+  const coverKeys = isStrongVideoStatusObj(statusObj) ? collectVideoCoverKeysFromStatus(statusObj) : new Set();
+  const urls = [];
+  for (const pid of picIds) {
+    const info = picInfos[pid];
+    if (String(info?.type || "").toLowerCase() === "video") continue;
+    const candidate =
+      info?.largest?.url ||
+      info?.original?.url ||
+      info?.mw2000?.url ||
+      info?.large?.url ||
+      info?.bmiddle?.url ||
+      (pid ? `https://wx1.sinaimg.cn/large/${pid}.jpg` : "");
+    if (!candidate) continue;
+    if (coverKeys.size > 0) {
+      const norm = normalizeWeiboBridgeImageUrl(candidate);
+      const key = norm ? norm.replace(/^https?:\/\/[^/]+/i, "").toLowerCase() : "";
+      if (key && coverKeys.has(key)) continue;
+    }
+    urls.push(candidate);
+  }
+  return dedupeBridgeImageUrls(urls);
+}
+
+async function getWeiboXsrfTokenSafe() {
+  try {
+    if (!chrome?.cookies?.get) return "";
+    const c = await chrome.cookies.get({ url: "https://weibo.com/", name: "XSRF-TOKEN" });
+    return String(c?.value || "").trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
+  const candidates = Array.from(new Set([String(idOrBid || "").trim(), String(fallbackId || "").trim()].filter(Boolean)));
+  if (!candidates.length) return null;
+  const xsrfToken = await getWeiboXsrfTokenSafe();
+  const desktopHeaders = {
+    Accept: "application/json, text/plain, */*",
+    "X-Requested-With": "XMLHttpRequest",
+    ...(xsrfToken ? { "X-XSRF-TOKEN": xsrfToken } : {}),
+  };
+
+  for (const cleanId of candidates) {
+    try {
+      const resp = await fetch(`https://weibo.com/ajax/statuses/show?id=${encodeURIComponent(cleanId)}&locale=zh-CN&isGetLongText=true`, {
+        method: "GET",
+        credentials: "include",
+        headers: desktopHeaders,
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (data && typeof data === "object" && data.ok !== 0 && (data.id || data.mid || data.mblogid || data.text_raw || data.text)) {
+          let textRaw = String(data.text_raw || data.longText?.longTextContent || data.text || "").replace(/<[^>]+>/g, "").trim();
+          if (data.isLongText && (!data.longText?.longTextContent) && (data.mblogid || cleanId)) {
+            try {
+              const ltResp = await fetch(`https://weibo.com/ajax/statuses/longtext?id=${encodeURIComponent(data.mblogid || cleanId)}`, {
+                method: "GET",
+                credentials: "include",
+                headers: desktopHeaders,
+              });
+              if (ltResp.ok) {
+                const ltJson = await ltResp.json().catch(() => null);
+                const lt = String(ltJson?.data?.longTextContent || "").trim();
+                if (lt.length > textRaw.length) textRaw = lt;
+              }
+            } catch (_) {}
+          }
+
+          const outerIsVideo = isStrongVideoStatusObj(data);
+          let imageUrls = extractImagesFromStatusObj(data);
+          let retweetTextRaw = "";
+          if (data.retweeted_status && typeof data.retweeted_status === "object") {
+            retweetTextRaw = String(data.retweeted_status.text_raw || data.retweeted_status.text || "").replace(/<[^>]+>/g, "").trim();
+            if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(data.retweeted_status)) {
+              imageUrls = extractImagesFromStatusObj(data.retweeted_status);
+            }
+          }
+          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo };
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 兜底尝试 m.weibo.cn/statuses/show
+  for (const cleanId of candidates) {
+    try {
+      const mResp = await fetch(`https://m.weibo.cn/statuses/show?id=${encodeURIComponent(cleanId)}`, {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/json, text/plain, */*" },
+      });
+      if (!mResp.ok) continue;
+      const mJson = await mResp.json().catch(() => null);
+      const mData = mJson?.data;
+      if (!mData || typeof mData !== "object") continue;
+      const textRaw = String(mData.raw_text || mData.text || "").replace(/<[^>]+>/g, "").trim();
+      const outerIsVideo = isStrongVideoStatusObj(mData);
+      const coverKeys = outerIsVideo ? collectVideoCoverKeysFromStatus(mData) : new Set();
+      const picUrls = (Array.isArray(mData.pics) ? mData.pics : [])
+        .map((p) => p?.large?.url || p?.url || "")
+        .filter((u) => {
+          if (!u) return false;
+          if (!coverKeys.size) return true;
+          const norm = normalizeWeiboBridgeImageUrl(u);
+          const key = norm ? norm.replace(/^https?:\/\/[^/]+/i, "").toLowerCase() : "";
+          return !(key && coverKeys.has(key));
+        });
+      let imageUrls = dedupeBridgeImageUrls(picUrls);
+      let retweetTextRaw = "";
+      if (mData.retweeted_status && typeof mData.retweeted_status === "object") {
+        retweetTextRaw = String(mData.retweeted_status.raw_text || mData.retweeted_status.text || "").replace(/<[^>]+>/g, "").trim();
+        if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(mData.retweeted_status) && Array.isArray(mData.retweeted_status.pics)) {
+          imageUrls = dedupeBridgeImageUrls(mData.retweeted_status.pics.map((p) => p?.large?.url || p?.url || "").filter(Boolean));
+        }
+      }
+      return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo };
+    } catch (_) {}
+  }
+  return null;
+}
+
+function normalizeBridgeMatchStr(text) {
+  return String(text || "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, "")
+    .toLowerCase();
+}
+
+function doesPastedTextMatchBridge(pastedText, record, now = Date.now()) {
+  if (!record || typeof record !== "object") return false;
+  if (!Number.isFinite(record.expiresAt) || now >= record.expiresAt) return false;
+  const pNorm = normalizeBridgeMatchStr(pastedText);
+  if (!pNorm) return false;
+
+  const candidates = [record.textRaw, record.cardText, record.retweetTextRaw]
+    .map(normalizeBridgeMatchStr)
+    .filter(Boolean);
+  if (!candidates.length) return false;
+
+  for (const cand of candidates) {
+    if (cand === pNorm) return true;
+    const minLen = Math.min(pNorm.length, cand.length);
+    if (minLen >= 6 && (cand.includes(pNorm) || pNorm.includes(cand))) return true;
+    if (minLen >= 16 && cand.slice(0, 16) === pNorm.slice(0, 16)) return true;
+    if (pNorm.length >= 16 && cand.length >= 16) {
+      const chunkLen = 8;
+      const chunks = [];
+      for (let i = 0; i <= pNorm.length - chunkLen; i += chunkLen) {
+        chunks.push(pNorm.slice(i, i + chunkLen));
+      }
+      if (chunks.length >= 2) {
+        const hits = chunks.filter((c) => cand.includes(c)).length;
+        if (hits >= 2 && hits / chunks.length >= 0.45) return true;
+      }
+    }
+    if (pNorm.length >= 2 && (cand.includes(pNorm) || pNorm.includes(cand)) && (now - Number(record.createdAt || 0) <= 90000)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleWeiboCopyCapture(payload = {}) {
+  const seq = ++weiboCopyBridgeSeq;
+  const now = Date.now();
+  const bid = String(payload.bid || "").trim();
+  const mid = String(payload.mid || "").trim();
+  const isVideoCard = Boolean(payload.isVideoCard);
+  const domImageUrls = isVideoCard ? [] : dedupeBridgeImageUrls(payload.domImageUrls);
+  const cardText = String(payload.cardText || "").slice(0, 3000).trim();
+
+  const lookupId = bid || mid;
+  const fallbackId = bid && mid && bid !== mid ? mid : "";
+  const initialRecord = {
+    schemaVersion: WEIBO_COPY_BRIDGE_SCHEMA_VERSION,
+    seq,
+    bid,
+    mid,
+    isVideoCard,
+    cardText,
+    textRaw: "",
+    retweetTextRaw: "",
+    // 有 bid/mid 时等待接口权威 pic_ids/pic_infos 结果，不先暴露可能含视频封面的 DOM 兜底图
+    imageUrls: lookupId ? [] : domImageUrls,
+    fallbackDomImageUrls: domImageUrls,
+    phase: lookupId ? "pending" : "dom-only",
+    createdAt: now,
+    expiresAt: now + WEIBO_COPY_BRIDGE_TTL_MS,
+  };
+  await chrome.storage.local.set({ [WEIBO_COPY_BRIDGE_KEY]: initialRecord }).catch(() => {});
+
+  if (!lookupId) {
+    inFlightWeiboCopyBridgePromise = null;
+    return { seq, images: domImageUrls.length, phase: "dom-only" };
+  }
+
+  const enrichPromise = (async () => {
+    const apiData = await fetchWeiboStatusForCopyBridge(lookupId, fallbackId);
+    if (seq !== weiboCopyBridgeSeq) return;
+    // 接口成功时以 apiData.imageUrls 为唯一真源（纯视频/纯文本微博合法为空数组 []，绝不回退 DOM 封面图）
+    const mergedUrls = apiData ? apiData.imageUrls : (isVideoCard ? [] : domImageUrls);
+    const finalRecord = {
+      ...initialRecord,
+      textRaw: apiData?.textRaw || "",
+      retweetTextRaw: apiData?.retweetTextRaw || "",
+      isVideoCard: isVideoCard || Boolean(apiData?.isVideo),
+      imageUrls: mergedUrls,
+      phase: apiData ? "ready" : "dom-fallback",
+    };
+    await chrome.storage.local.set({ [WEIBO_COPY_BRIDGE_KEY]: finalRecord }).catch(() => {});
+  })().catch(() => {}).finally(() => {
+    if (inFlightWeiboCopyBridgePromise === enrichPromise) {
+      inFlightWeiboCopyBridgePromise = null;
+    }
+  });
+  inFlightWeiboCopyBridgePromise = enrichPromise;
+  return { seq, images: domImageUrls.length, phase: initialRecord.phase };
+}
+
+async function saveBridgeImagesToLocalAssets(fetchedList) {
+  const valid = (Array.isArray(fetchedList) ? fetchedList : []).filter((it) => it && it.dataUrl);
+  if (!valid.length) return [];
+  const now = Date.now();
+  const payload = {};
+  const newEntries = [];
+  const saved = [];
+  for (let i = 0; i < valid.length; i++) {
+    const item = valid[i];
+    const id = `img_wb_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+    const url = `${LOCAL_IMG_URI_PREFIX}${id}`;
+    const storageKey = `${LOCAL_IMG_STORAGE_PREFIX}${id}`;
+    const ext = item.mime?.includes("png") ? "png" : item.mime?.includes("gif") ? "gif" : item.mime?.includes("webp") ? "webp" : "jpg";
+    const filename = `weibo_${String(i + 1).padStart(2, "0")}.${ext}`;
+    payload[storageKey] = {
+      id,
+      filename,
+      mime: item.mime || "image/jpeg",
+      dataUrl: item.dataUrl,
+      createdAt: now,
+    };
+    newEntries.push({ id, createdAt: now });
+    saved.push({ url, filename, mime: item.mime || "image/jpeg", dataUrl: item.dataUrl });
+  }
+  const existingRes = await chrome.storage.local.get([LOCAL_IMG_INDEX_KEY]).catch(() => ({}));
+  const existingIndex = Array.isArray(existingRes?.[LOCAL_IMG_INDEX_KEY]) ? existingRes[LOCAL_IMG_INDEX_KEY] : [];
+  const seenIds = new Set(existingIndex.map((e) => e?.id).filter(Boolean));
+  payload[LOCAL_IMG_INDEX_KEY] = [...existingIndex, ...newEntries.filter((e) => !seenIds.has(e.id))];
+  await chrome.storage.local.set(payload);
+  return saved;
+}
+
+async function handleMatchWeiboCopyBridge(pastedText) {
+  const cleanText = String(pastedText || "").trim();
+  if (!cleanText) return { ok: true, matched: false, images: [] };
+
+  if (inFlightWeiboCopyBridgePromise) {
+    await Promise.race([
+      inFlightWeiboCopyBridgePromise,
+      new Promise((resolve) => setTimeout(resolve, 4000)),
+    ]);
+  }
+
+  const stored = await chrome.storage.local.get([WEIBO_COPY_BRIDGE_KEY]).catch(() => ({}));
+  let record = stored?.[WEIBO_COPY_BRIDGE_KEY];
+  if (record && record.schemaVersion !== WEIBO_COPY_BRIDGE_SCHEMA_VERSION) {
+    // 丢弃旧版本缓存（避免重载插件后继续命中修复前混入视频封面的旧缓存）
+    await chrome.storage.local.remove([WEIBO_COPY_BRIDGE_KEY]).catch(() => {});
+    record = null;
+  }
+  if (record && record.phase === "pending" && (record.bid || record.mid)) {
+    const apiData = await fetchWeiboStatusForCopyBridge(record.bid || record.mid, record.bid && record.mid ? record.mid : "");
+    const fallbackDom = !record.isVideoCard && Array.isArray(record.fallbackDomImageUrls) ? record.fallbackDomImageUrls : [];
+    record = {
+      ...record,
+      textRaw: apiData?.textRaw || record.textRaw || "",
+      retweetTextRaw: apiData?.retweetTextRaw || record.retweetTextRaw || "",
+      isVideoCard: Boolean(record.isVideoCard || apiData?.isVideo),
+      imageUrls: apiData ? apiData.imageUrls : fallbackDom,
+      phase: apiData ? "ready" : "dom-fallback",
+    };
+    await chrome.storage.local.set({ [WEIBO_COPY_BRIDGE_KEY]: record }).catch(() => {});
+  }
+  if (!record || !doesPastedTextMatchBridge(cleanText, record)) {
+    // 若尚未注入到用户之前已打开的微博页，后台静默补注入一次，确保下次点击「完整」即刻生效
+    injectWeiboCopyBridgeIntoOpenTabs().catch(() => {});
+    return { ok: true, matched: false, images: [] };
+  }
+  // 非接口权威兜底模式（dom-only / dom-fallback）下，若粘贴文本自身带视频链接或视频卡标记，拒绝导入未校验的 DOM 图片
+  const pastedLooksLikeVideoOnly =
+    record.phase !== "ready" &&
+    (record.isVideoCard || /(?:video\.weibo\.com|weibo\.com\/tv\/show\/|https?:\/\/t\.cn\/[A-Za-z0-9]+)/i.test(cleanText));
+  const urls = pastedLooksLikeVideoOnly ? [] : dedupeBridgeImageUrls(record.imageUrls);
+  if (!urls.length) {
+    return { ok: true, matched: true, images: [] };
+  }
+
+  const results = new Array(urls.length).fill(null);
+  let cursor = 0;
+  const workerCount = Math.min(3, urls.length);
+  const worker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= urls.length) return;
+      results[idx] = await fetchImageAsBase64(urls[idx], 15000);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const fetched = results.filter(Boolean);
+  if (!fetched.length) {
+    return { ok: false, matched: true, images: [], error: "匹配到微博原图但下载失败，请检查网络或微博登录态" };
+  }
+  const savedImages = await saveBridgeImagesToLocalAssets(fetched);
+  return { ok: true, matched: true, images: savedImages };
+}
+
 async function resolveDriveUrlsInDocTab(tabId, docUrl, objKeys) {
   const keys = Array.from(new Set((objKeys || []).map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)));
   if (!tabId || !keys.length) return {};
@@ -9025,6 +9477,33 @@ async function scanDocTasks(config, docTitlesOut = null, docLinkColsOut = null) 
   return allTasks;
 }
 
+async function clearQuickPostDraftContentIfMatches(expectedContent, expectedRepostUrl = "") {
+  try {
+    const stored = await chrome.storage.local.get(["quickPostDraft"]).catch(() => ({}));
+    const draft = stored?.quickPostDraft;
+    if (!draft || typeof draft !== "object") return false;
+    const expText = String(expectedContent || "").trim();
+    const expRepost = String(expectedRepostUrl || "").trim();
+    if (String(draft.content || "").trim() !== expText) return false;
+    if (String(draft.repostUrl || "").trim() !== expRepost) return false;
+    const accounts = Array.isArray(draft.accounts) ? draft.accounts : [];
+    const nextDraft = accounts.length > 0
+      ? {
+          accounts,
+          content: "",
+          repostUrl: "",
+          commentOriginal: false,
+          imgUrls: [],
+          updatedAt: Date.now(),
+        }
+      : null;
+    await chrome.storage.local.set({ quickPostDraft: nextDraft }).catch(() => {});
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function startPipeline(config, reservation = null) {
   if (state.isRunning || (pipelineReservation && pipelineReservation !== reservation)) {
     throw new Error("已有流水线正在执行中，请勿重复启动");
@@ -9234,6 +9713,7 @@ async function startPipeline(config, reservation = null) {
     let preparedCount = 0;
     let writtenBackCount = 0;
     let queuedWriteBacks = 0;
+    let quickPostEarlyCleared = false;
     const useAsyncWriteBack = config.asyncWriteBack === true;
     const deferredBatchFailures = [];
     const deferredPreflightFailures = [];
@@ -10862,6 +11342,23 @@ async function startPipeline(config, reservation = null) {
               }).catch((err) => appendLog(`[话题置顶] 自动入队异常: ${err.message}`, "warn"));
             }
           }
+          // 快捷直发散列发布：只要有任意 1 条真实博文发布成功，立即清理草稿内容并广播清空编辑框（保留已选账号）
+          if (
+            !quickPostEarlyCleared &&
+            bTask.docId === "quick_post" &&
+            (isScatter || config.clearQuickPostOnFirstSuccess)
+          ) {
+            quickPostEarlyCleared = true;
+            await clearQuickPostDraftContentIfMatches(bTask.content, bTask.repostUrl || "");
+            chrome.runtime.sendMessage({
+              action: "QUICK_POST_DRAFT_CLEARED",
+              payload: {
+                content: String(bTask.content || ""),
+                repostUrl: String(bTask.repostUrl || ""),
+                scatterPublish: Boolean(isScatter),
+              },
+            }).catch(() => {});
+          }
         }
 
         successCount++;
@@ -11013,6 +11510,7 @@ async function pruneOrphanLocalImages(now = Date.now()) {
       LOCAL_IMG_INDEX_KEY,
       "cachedParsedTasks",
       "cachedParsedSharedImages",
+      "quickPostDraft",
       "scheduledTasks",
       "cachedScannedTasks",
     ]);
@@ -11035,6 +11533,12 @@ async function pruneOrphanLocalImages(now = Date.now()) {
     collectFromTaskList(stored?.cachedScannedTasks);
     if (Array.isArray(stored?.cachedParsedSharedImages)) {
       for (const item of stored.cachedParsedSharedImages) {
+        const id = extractLocalImgId(typeof item === "string" ? item : item?.url);
+        if (id) referencedIds.add(id);
+      }
+    }
+    if (Array.isArray(stored?.quickPostDraft?.imgUrls)) {
+      for (const item of stored.quickPostDraft.imgUrls) {
         const id = extractLocalImgId(typeof item === "string" ? item : item?.url);
         if (id) referencedIds.add(id);
       }
@@ -12234,6 +12738,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
       sendResponse({ ok: true });
     }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "WEIBO_TOOLKIT_COPY_CAPTURE") {
+    handleWeiboCopyCapture(request.payload || {})
+      .then((res) => sendResponse({ ok: true, res }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "MATCH_WEIBO_COPY_BRIDGE") {
+    handleMatchWeiboCopyBridge(request.pastedText || "")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, matched: false, error: err?.message || String(err) }));
     return true;
   }
 
