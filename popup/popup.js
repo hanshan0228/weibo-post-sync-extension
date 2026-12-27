@@ -5020,21 +5020,28 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       parsedDraftLoaded = true;
       parserImageGen += 1;
-      parsedTaskGroups = [];
+      const incomingTasks = Array.isArray(payload.parsedTasks) ? sanitizeParsedTasksForStorage(payload.parsedTasks) : [];
+      parsedTaskGroups = incomingTasks;
       parserSharedImages = sanitizeParsedSharedImagesForStorage(incomingImages);
       if (taskParserInput) {
         taskParserInput.value = String(payload.inputText || "");
-        taskParserInput.style.display = "block";
+        taskParserInput.style.display = incomingTasks.length > 0 ? "none" : "block";
       }
       if (btnToggleParserInput) {
-        btnToggleParserInput.textContent = "收起原文";
+        btnToggleParserInput.textContent = incomingTasks.length > 0 ? "展开原文" : "收起原文";
       }
       renderParserSharedImages();
       renderParsedTasksPreview();
       if (payload.switchToParser && activeTabName !== "parser" && !isMainTabHidden("parser")) {
         switchTab("parser");
       }
-      taskParserInput?.focus?.();
+      if (incomingTasks.length > 0 && payload.pollParsed) {
+        const pTitle = String(payload.pollTitle || incomingTasks[0]?.poll?.title || "参与投票");
+        const pCount = Number(payload.pollOptionCount || incomingTasks[0]?.poll?.options?.length || 0);
+        appendLog(`🎉 已从微博页直发自动解析投票：【${pTitle}】（${pCount} 个选项）`, "success", { silentToast: true });
+      } else {
+        taskParserInput?.focus?.();
+      }
     }
 
     if (request.action === "TASK_ITEM_COMPLETED") {

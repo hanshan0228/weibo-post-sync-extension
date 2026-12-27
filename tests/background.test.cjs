@@ -3898,7 +3898,7 @@ test('快捷发博含新浪热点独立首发标记时：先单独发布新浪�
   assert.equal(reloadCount, 1);
 });
 
-test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务解析输入框并保留快捷直发原草稿', async () => {
+test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时直接解析出投票任务卡片并保留快捷直发原草稿', async () => {
   const h = harness({
     lastActivePopupTab: 'quickPost',
     quickPostDraft: {
@@ -3910,6 +3910,16 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务�
     },
     cachedParsedTasks: [{ id: 'old_1', account: '新浪AI', content: '旧解析任务' }],
   });
+  let deepCloneCalls = 0;
+  h.context.__onDeepClone = () => { deepCloneCalls++; };
+  h.run(`extractPollFromWeiboUrl = async (url) => {
+    __onDeepClone();
+    if (String(url).includes('5199999999999999')) {
+      return { content: '深度克隆正文', pollTitle: '你更看好谁', pollOptions: ['甲方', '乙方', '丙方', '丁方'] };
+    }
+    throw new Error('模拟深度克隆失败');
+  };`);
+
   h.context.fetch = async (url) => {
     const u = String(url);
     if (u.includes('/ajax/statuses/show?id=VoteBid01')) {
@@ -3926,6 +3936,10 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务�
               object_type: 'vote',
               object_id: '1022:23171620260101',
               page_url: 'https://vote.weibo.com/h5/index/index?vote_id=123',
+              vote_info: {
+                question: '你支持哪一方？',
+                vote_options: [{ title: '支持正方' }, { title: '支持反方' }],
+              },
             },
           };
         },
@@ -3934,7 +3948,7 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务�
     throw new Error('Unexpected fetch: ' + u);
   };
 
-  // 场景 1：接口识别 page_info.object_type === 'vote'
+  // 场景 1：接口直接含完整 2 项投票，0 额外开窗直接解析出投票任务卡片
   const voteRes = await h.send({
     action: 'SEND_WEIBO_TO_QUICK_POST',
     payload: {
@@ -3946,14 +3960,22 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务�
   assert.equal(voteRes.ok, true);
   assert.equal(voteRes.targetTab, 'parser');
   assert.equal(voteRes.isVote, true);
+  assert.equal(voteRes.pollParsed, true);
+  assert.equal(voteRes.pollTitle, '你支持哪一方？');
+  assert.equal(voteRes.pollOptionCount, 2);
+  assert.equal(deepCloneCalls, 0);
   assert.equal(h.data.lastActivePopupTab, 'parser');
   assert.equal(h.data.cachedParsedInput, 'https://weibo.com/1618051664/VoteBid01');
-  assert.equal(h.data.cachedParsedTasks.length, 0);
+  assert.equal(h.data.cachedParsedTasks.length, 1);
+  assert.equal(h.data.cachedParsedTasks[0].docName, '投票克隆');
+  assert.equal(h.data.cachedParsedTasks[0].content, '#你支持哪一方# 欢迎参与投票');
+  assert.equal(h.data.cachedParsedTasks[0].poll.title, '你支持哪一方？');
+  assert.deepEqual(Array.from(h.data.cachedParsedTasks[0].poll.options), ['支持正方', '支持反方']);
   // 快捷直发原有草稿和已选账号不被污染
   assert.equal(h.data.quickPostDraft.content, '快捷直发原有草稿不能被投票覆盖');
   assert.deepEqual(Array.from(h.data.quickPostDraft.accounts), ['新浪热点', '民生温度计']);
 
-  // 场景 2：无接口返回，仅靠前端 DOM isVoteCard + postUrl 兜底也能准确进入任务解析
+  // 场景 2：接口未返回选项，前端 DOM isVoteCard 触发后台深度克隆并直接产出 4 项投票任务
   h.context.fetch = async () => ({ ok: false });
   const domVoteRes = await h.send({
     action: 'SEND_WEIBO_TO_QUICK_POST',
@@ -3967,8 +3989,28 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务�
   });
   assert.equal(domVoteRes.ok, true);
   assert.equal(domVoteRes.targetTab, 'parser');
-  assert.equal(domVoteRes.isVote, true);
-  assert.equal(h.data.cachedParsedInput, 'https://weibo.com/detail/5199999999999999');
+  assert.equal(domVoteRes.pollParsed, true);
+  assert.equal(domVoteRes.pollOptionCount, 4);
+  assert.equal(deepCloneCalls, 1);
+  assert.equal(h.data.cachedParsedTasks.length, 1);
+  assert.deepEqual(Array.from(h.data.cachedParsedTasks[0].poll.options), ['甲方', '乙方', '丙方', '丁方']);
+
+  // 场景 3：深度克隆也失败时优雅降级为填入链接输入框，不丢任务
+  const fallbackRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: '',
+      mid: '5188888888888888',
+      postUrl: 'https://weibo.com/detail/5188888888888888',
+      copiedText: '降级投票卡片正文',
+      isVoteCard: true,
+    },
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.targetTab, 'parser');
+  assert.equal(fallbackRes.pollParsed, false);
+  assert.equal(h.data.cachedParsedInput, 'https://weibo.com/detail/5188888888888888');
+  assert.equal(h.data.cachedParsedTasks.length, 0);
 });
 
 

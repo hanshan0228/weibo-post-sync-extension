@@ -414,7 +414,15 @@
       }
 
       if (resp.targetTab === "parser" || resp.isVote) {
-        if (resp.popupOpened) {
+        if (resp.pollParsed) {
+          const pTitle = String(resp.pollTitle || "参与投票").slice(0, 24);
+          const pCount = Number(resp.pollOptionCount || 0);
+          if (resp.popupOpened) {
+            showDirectToast(`已直接解析投票【${pTitle}】（${pCount} 个选项）`);
+          } else {
+            showDirectToast(`已解析投票【${pTitle}】（${pCount} 个选项），点右上角图标即可发布`);
+          }
+        } else if (resp.popupOpened) {
           showDirectToast("检测到投票微博，已填入「任务解析」输入框");
         } else {
           showDirectToast("检测到投票微博，已填入插件「任务解析」，点右上角图标即可解析");

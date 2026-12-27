@@ -8327,6 +8327,123 @@ function isVoteStatusObj(statusObj) {
   return false;
 }
 
+function cleanVotePostBodyText(rawText) {
+  return String(rawText || "")
+    .replace(/https?:\/\/t\.cn\/\S+/gi, "")
+    .replace(/\s*的?微博投票\s*$/g, "")
+    .trim();
+}
+
+function extractPollInfoFromStatusObj(root) {
+  if (!root || typeof root !== "object") return null;
+  const visited = new Set();
+  const stack = [root];
+  const candidates = [];
+
+  const extractOptText = (o) => {
+    if (typeof o === "string") return o.trim();
+    if (o && typeof o === "object") {
+      const direct =
+        o.option_name ||
+        o.option ||
+        o.text ||
+        o.title ||
+        o.content ||
+        o.name ||
+        o.desc ||
+        o.label ||
+        o.choice ||
+        o.item ||
+        o.item_title ||
+        o.item_name ||
+        o.vote_title ||
+        o.desc_raw ||
+        "";
+      if (typeof direct === "string") return direct.trim();
+      if (direct && typeof direct === "object") {
+        return String(direct.text || direct.content || direct.title || direct.name || "").trim();
+      }
+    }
+    return "";
+  };
+
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+
+    if (!Array.isArray(cur)) {
+      const strongOpts =
+        cur.vote_options ||
+        cur.vote_list ||
+        cur.choice_list ||
+        cur.option_list ||
+        cur.choices ||
+        cur.options;
+      const weakOpts = cur.items || cur.list;
+      const pairs = [
+        { arr: strongOpts, isStrong: true },
+        { arr: weakOpts, isStrong: false },
+      ];
+      for (const { arr, isStrong } of pairs) {
+        if (!Array.isArray(arr) || arr.length < 2) continue;
+        const parsedOpts = [];
+        for (const o of arr) {
+          const txt = extractOptText(o);
+          if (txt && !parsedOpts.includes(txt)) parsedOpts.push(txt);
+        }
+        if (parsedOpts.length >= 2) {
+          const hasVoteSemantics =
+            isStrong ||
+            Boolean(
+              cur.question ||
+                cur.vote_title ||
+                cur.partic_num ||
+                cur.total_num ||
+                cur.end_time ||
+                cur.vote_id ||
+                String(cur.type || "").toLowerCase().includes("vote") ||
+                String(cur.object_type || "").toLowerCase().includes("vote")
+            );
+          if (!hasVoteSemantics) continue;
+          const title = String(
+            cur.question || cur.vote_title || cur.title || cur.subject || cur.name || cur.desc || "参与投票"
+          ).trim();
+          const score = (isStrong ? 100 : 0) + (cur.question || cur.vote_title ? 20 : 0) + parsedOpts.length * 10;
+          candidates.push({ title, options: parsedOpts, score });
+        }
+      }
+      for (const k of Object.keys(cur)) {
+        if (cur[k] && typeof cur[k] === "object") stack.push(cur[k]);
+      }
+    } else {
+      for (const item of cur) {
+        if (item && typeof item === "object") stack.push(item);
+      }
+    }
+  }
+
+  let voteUrl = "";
+  try {
+    const jsonStr = JSON.stringify(root).replace(/\\\//g, "/");
+    const vMatch = jsonStr.match(/(?:https?:)?\/\/vote\.weibo\.com\/[^\s"'<>\\]+/i);
+    if (vMatch) {
+      voteUrl = vMatch[0].startsWith("//") ? "https:" + vMatch[0] : vMatch[0];
+    }
+  } catch (_) {}
+
+  if (!candidates.length) {
+    return voteUrl ? { title: "", options: [], voteUrl } : null;
+  }
+  candidates.sort((a, b) => b.options.length - a.options.length || b.score - a.score);
+  return {
+    title: candidates[0].title || "参与投票",
+    options: candidates[0].options,
+    voteUrl,
+  };
+}
+
 function buildCanonicalWeiboUrlFromStatus(statusObj, fallbackId = "") {
   if (statusObj && typeof statusObj === "object") {
     const uid = String(statusObj.user?.id || statusObj.user?.idstr || "").trim();
@@ -8386,6 +8503,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
             (data.retweeted_status && typeof data.retweeted_status === "object" && isVoteStatusObj(data.retweeted_status))
           );
           const weiboUrl = buildCanonicalWeiboUrlFromStatus(data, cleanId);
+          const pollInfo = isVote ? extractPollInfoFromStatusObj(data) : null;
           let imageUrls = extractImagesFromStatusObj(data);
           let videoShortUrl = "";
           if (outerIsVideo) {
@@ -8403,7 +8521,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
               imageUrls = extractImagesFromStatusObj(data.retweeted_status);
             }
           }
-          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, videoShortUrl, isVote, weiboUrl };
+          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, videoShortUrl, isVote, weiboUrl, pollInfo };
         }
       }
     } catch (_) {}
@@ -8428,6 +8546,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
         (mData.retweeted_status && typeof mData.retweeted_status === "object" && isVoteStatusObj(mData.retweeted_status))
       );
       const weiboUrl = buildCanonicalWeiboUrlFromStatus(mData, cleanId);
+      const pollInfo = isVote ? extractPollInfoFromStatusObj(mData) : null;
       const coverKeys = outerIsVideo ? collectVideoCoverKeysFromStatus(mData) : new Set();
       const picUrls = (Array.isArray(mData.pics) ? mData.pics : [])
         .map((p) => p?.large?.url || p?.url || "")
@@ -8446,7 +8565,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
           imageUrls = dedupeBridgeImageUrls(mData.retweeted_status.pics.map((p) => p?.large?.url || p?.url || "").filter(Boolean));
         }
       }
-      return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, isVote, weiboUrl };
+      return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, isVote, weiboUrl, pollInfo };
     } catch (_) {}
   }
   return null;
@@ -8725,7 +8844,7 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
     }
   };
 
-  // 投票微博自动分流至「任务解析」输入框（优先填规范微博链接以便直接克隆投票，不覆盖快捷直发草稿）
+  // 投票微博自动分流至「任务解析」并直接解析出投票任务卡片（失败时优雅降级填输入框，不覆盖快捷直发草稿）
   if (isVotePost) {
     const canonicalPostUrl =
       String(apiData?.weiboUrl || "").trim() ||
@@ -8740,21 +8859,83 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
       filename: item.filename || "weibo.jpg",
       mime: item.mime || "image/jpeg",
     }));
+
+    let resolvedPoll = null;
+    const apiPoll = apiData?.pollInfo;
+    if (apiPoll && Array.isArray(apiPoll.options) && apiPoll.options.length >= 2) {
+      resolvedPoll = {
+        content: cleanVotePostBodyText(finalContent || apiData?.textRaw || apiData?.retweetTextRaw || ""),
+        pollTitle: String(apiPoll.title || "参与投票").trim() || "参与投票",
+        pollOptions: apiPoll.options.slice(),
+      };
+    }
+
+    // 若接口未拿到选项，或疑似 3 项预览截断且存在独立 vote.weibo.com 地址，则调用完整投票克隆引擎补全
+    const needDeepClone =
+      Boolean(canonicalPostUrl) &&
+      (
+        !resolvedPoll ||
+        (resolvedPoll.pollOptions.length === 3 && Boolean(apiPoll?.voteUrl))
+      );
+    if (needDeepClone) {
+      try {
+        const cloned = await extractPollFromWeiboUrl(canonicalPostUrl);
+        if (cloned && Array.isArray(cloned.pollOptions) && cloned.pollOptions.length >= 2) {
+          if (!resolvedPoll || cloned.pollOptions.length >= resolvedPoll.pollOptions.length) {
+            resolvedPoll = {
+              content: String(cloned.content || "").trim() || cleanVotePostBodyText(finalContent || apiData?.textRaw || ""),
+              pollTitle: String(cloned.pollTitle || "参与投票").trim() || "参与投票",
+              pollOptions: cloned.pollOptions.slice(),
+            };
+          }
+        }
+      } catch (cloneErr) {
+        console.warn("直发自动克隆投票降级:", cloneErr?.message || cloneErr);
+      }
+    }
+
+    const parsedTasks = resolvedPoll && resolvedPoll.pollOptions.length >= 2
+      ? [
+          {
+            id: `parsed_${Date.now()}_clone`,
+            account: "",
+            content: resolvedPoll.content || parserInputText,
+            poll: {
+              title: resolvedPoll.pollTitle || "参与投票",
+              options: resolvedPoll.pollOptions,
+              days: 30,
+            },
+            repostUrl: "",
+            commentOriginal: false,
+            scatterPublish: false,
+            imgUrls: storedSharedImages.map((it) => it.url).filter(Boolean),
+            docName: "投票克隆",
+            row: "1",
+            targetCell: "-",
+          },
+        ]
+      : [];
+
     await chrome.storage.local.set({
       cachedParsedInput: parserInputText,
-      cachedParsedTasks: [],
+      cachedParsedTasks: parsedTasks,
       cachedParsedSharedImages: storedSharedImages,
       cachedParsedAt: Date.now(),
       lastActivePopupTab: "parser",
     });
 
+    const pollParsed = parsedTasks.length > 0;
     chrome.runtime.sendMessage({
       action: "TASK_PARSER_INPUT_UPDATED",
       payload: {
         inputText: parserInputText,
+        parsedTasks,
         images: savedImages,
         switchToParser: true,
         isVote: true,
+        pollParsed,
+        pollTitle: pollParsed ? parsedTasks[0].poll.title : "",
+        pollOptionCount: pollParsed ? parsedTasks[0].poll.options.length : 0,
       },
     }).catch(() => {});
 
@@ -8763,6 +8944,9 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
       ok: true,
       targetTab: "parser",
       isVote: true,
+      pollParsed,
+      pollTitle: pollParsed ? parsedTasks[0].poll.title : "",
+      pollOptionCount: pollParsed ? parsedTasks[0].poll.options.length : 0,
       parserInput: parserInputText,
       contentLength: parserInputText.length,
       imageCount: savedImages.length,

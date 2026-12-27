@@ -2901,7 +2901,7 @@ test('快捷直发分组与发布顺序：只要包含新浪热点即强制置�
   assert.equal(lastSend.config.selectedTasks.every((t) => t.publishFirstSolo === false), true);
 });
 
-test('投票微博直发广播 TASK_PARSER_INPUT_UPDATED：切换至任务解析并填入输入框，不覆盖快捷直发草稿', async () => {
+test('投票微博直发广播 TASK_PARSER_INPUT_UPDATED：直接展示解析好的投票卡片，降级时展开输入框且不覆盖快捷直发草稿', async () => {
   const app = await loadPopup(
     {
       dryRun: false,
@@ -2920,27 +2920,59 @@ test('投票微博直发广播 TASK_PARSER_INPUT_UPDATED：切换至任务解析
     }
   );
 
-  // 先模拟任务解析框被收起
-  app.elements.get('taskParserInput').style.display = 'none';
-
+  // 1) 已直接解析出投票任务时：切到任务解析、收起原文框并直接渲染出投票卡片
   for (const fn of app.messages) {
     fn({
       action: 'TASK_PARSER_INPUT_UPDATED',
       payload: {
         inputText: 'https://weibo.com/1618051664/VoteBid01',
+        parsedTasks: [
+          {
+            id: 'parsed_clone_1',
+            account: '',
+            content: '#你支持哪一方# 欢迎参与投票',
+            poll: { title: '你支持哪一方？', options: ['支持正方', '支持反方'], days: 30 },
+            imgUrls: [],
+            docName: '投票克隆',
+            row: '1',
+            targetCell: '-',
+          },
+        ],
         images: [],
         switchToParser: true,
         isVote: true,
+        pollParsed: true,
+        pollTitle: '你支持哪一方？',
+        pollOptionCount: 2,
       },
     });
   }
 
   assert.equal(app.elements.get('panelParser').style.display, 'block');
   assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
-  assert.equal(app.elements.get('taskParserInput').style.display, 'block');
   assert.equal(app.elements.get('taskParserInput').value, 'https://weibo.com/1618051664/VoteBid01');
-  assert.equal(app.elements.get('btnToggleParserInput').textContent, '收起原文');
+  assert.equal(app.elements.get('taskParserInput').style.display, 'none');
+  assert.equal(app.elements.get('btnToggleParserInput').textContent, '展开原文');
+  assert.equal(app.elements.get('btnParserRunNow').disabled, false);
   assert.equal(app.elements.get('qpContentInput').value, '快捷直发保留正文');
+
+  // 2) 降级无 parsedTasks 时：展开输入框供手动解析
+  for (const fn of app.messages) {
+    fn({
+      action: 'TASK_PARSER_INPUT_UPDATED',
+      payload: {
+        inputText: 'https://weibo.com/detail/5188888888888888',
+        parsedTasks: [],
+        images: [],
+        switchToParser: true,
+        isVote: true,
+        pollParsed: false,
+      },
+    });
+  }
+  assert.equal(app.elements.get('taskParserInput').style.display, 'block');
+  assert.equal(app.elements.get('btnToggleParserInput').textContent, '收起原文');
+  assert.equal(app.elements.get('taskParserInput').value, 'https://weibo.com/detail/5188888888888888');
 });
 
 
