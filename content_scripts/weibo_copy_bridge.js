@@ -1,7 +1,7 @@
 /**
  * content_scripts/weibo_copy_bridge.js
  * 1) 旁路只读桥接：点击 Weibo Toolkit「完整」按钮时缓存 bid/mid 与图片，供「快捷直发」粘贴带图。
- * 2) 一键直发按钮：在 Weibo Toolkit 工具栏最左侧（「⚡快转」左边）注入「直发」按钮，
+ * 2) 一键直发按钮：在 Weibo Toolkit 工具栏「下载」后面（无下载按钮时追加在末尾）注入「直发」按钮，
  *    点击后提取完整正文与 1~9 张原图，直接覆盖写入扩展「快捷直发」草稿（保留已选账号）。
  */
 (function () {
@@ -160,7 +160,7 @@
 
     const rawCardText = card ? String(card.innerText || "").trim() : "";
     const cardText = rawCardText
-      .replace(/(?:直发\s*[|｜]\s*)?⚡快转\s*[|｜]\s*完整[\s\S]{0,60}/g, "")
+      .replace(/(?:直发\s*[|｜]\s*)?⚡快转\s*[|｜]\s*完整[\s\S]{0,80}(?:\s*[|｜]\s*直发)?/g, "")
       .slice(0, 3000)
       .trim();
 
@@ -440,8 +440,17 @@
       "user-select:none",
     ].join(";");
 
-    barEl.insertBefore(sep, barEl.firstChild);
-    barEl.insertBefore(btn, sep);
+    const downloadBtn = Array.from(barEl.children || []).find(
+      (el) => String(el.textContent || "").trim() === "下载"
+    );
+    if (downloadBtn && downloadBtn.parentNode === barEl) {
+      const afterDownload = downloadBtn.nextSibling;
+      barEl.insertBefore(sep, afterDownload);
+      barEl.insertBefore(btn, afterDownload);
+    } else {
+      barEl.appendChild(sep);
+      barEl.appendChild(btn);
+    }
   }
 
   function scanAndInjectDirectButtons() {
