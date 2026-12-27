@@ -2557,9 +2557,13 @@ test('快捷发博编辑框深度同步：一键粘贴文字+账号前缀、话�
   assert.match(app.elements.get('qpContentHighlight').innerHTML, /class="qp-topic-token">#航空母舰新突破#<\/span>/);
   assert.match(app.elements.get('qpContentHighlight').innerHTML, /class="qp-link-token">https:\/\/weibo\.com\/123\/abc<\/span>/);
 
-  // 3) 话题芯片栏展示话题词字数（不含 # 为 7 字），取消勾选移除话题、重新勾选恢复
+  // 3) 话题芯片栏展示圆点胶囊与话题词字数（不含 # 为 7 字），文字不再拦截点击，整颗胶囊直接点击取消/恢复
   const topicChips = app.elements.get('qpExtractedTopicsWrap').children;
   assert.equal(topicChips.length, 1);
+  const dotSpan = topicChips[0].children.find((el) => el.classList.contains('qp-topic-dot'));
+  assert.ok(dotSpan);
+  const labelSpan = topicChips[0].children.find((el) => el.classList.contains('qp-topic-label'));
+  assert.equal(labelSpan.listeners.has('click'), false);
   const countSpan = topicChips[0].children.find((el) => el.classList.contains('qp-topic-char-count'));
   assert.equal(countSpan.textContent, '7字');
   const topicCb = topicChips[0].children[0];

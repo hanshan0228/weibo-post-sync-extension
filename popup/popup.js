@@ -10701,7 +10701,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const chip = document.createElement("label");
       chip.className = `qp-extracted-topic-chip${isChecked ? "" : " is-disabled"}`;
       chip.dataset.topic = topic;
-      chip.title = isChecked ? "取消勾选将从正文移除该话题；点击话题文字可复制" : "重新勾选将恢复该话题到正文";
+      chip.title = isChecked ? "点击取消该话题（从正文移除）" : "点击恢复该话题到正文";
 
       const cb = document.createElement("input");
       cb.type = "checkbox";
@@ -10711,16 +10711,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
       chip.appendChild(cb);
 
+      const dotSpan = document.createElement("span");
+      dotSpan.className = "qp-topic-dot";
+      dotSpan.setAttribute?.("aria-hidden", "true");
+      chip.appendChild(dotSpan);
+
       const textSpan = document.createElement("span");
       textSpan.className = "qp-topic-label";
       textSpan.textContent = topic;
-      textSpan.addEventListener("click", async (e) => {
-        e?.preventDefault?.();
-        e?.stopPropagation?.();
-        if (await writeTextToClipboard(topic)) {
-          appendLog(`已复制话题 ${topic}`, "info");
-        }
-      });
       chip.appendChild(textSpan);
 
       const countSpan = document.createElement("span");
