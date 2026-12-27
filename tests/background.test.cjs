@@ -3749,6 +3749,155 @@ test('clearQuickPostDraftContentIfMatches：正文与转发链匹配时清理草
   assert.equal(h.data.quickPostDraft.imgUrls.length, 0);
 });
 
+test('SEND_WEIBO_TO_QUICK_POST：直接覆盖快捷直发正文与配图，保留已选账号，且视频帖不误带封面', async () => {
+  const h = harness({
+    quickPostDraft: {
+      accounts: ['民生温度计', '瑞峰财经'],
+      content: '旧草稿文案',
+      repostUrl: 'https://weibo.com/1/OldRepost',
+      commentOriginal: true,
+      imgUrls: [{ url: 'localimg://old_img', filename: 'old.png', mime: 'image/png' }],
+    },
+    lastActivePopupTab: 'sync',
+  });
+
+  // 场景 1：带图微博（copiedText 优先，接口权威 2 张原图覆盖旧配图，保留 2 个已选账号）
+  const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ajax/statuses/show?id=PhotoBid01')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: 1,
+            mblogid: 'PhotoBid01',
+            text_raw: '#接口正文# 测试',
+            pic_ids: ['p1', 'p2'],
+            pic_infos: {
+              p1: { large: { url: 'https://wx1.sinaimg.cn/large/p1.jpg' } },
+              p2: { large: { url: 'https://wx2.sinaimg.cn/large/p2.jpg' } },
+            },
+          };
+        },
+      };
+    }
+    if (u.includes('sinaimg.cn/large/p1.jpg') || u.includes('sinaimg.cn/large/p2.jpg')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'image/jpeg' },
+        blob: async () => ({
+          type: 'image/jpeg',
+          arrayBuffer: async () => fakeJpg.buffer.slice(fakeJpg.byteOffset, fakeJpg.byteOffset + fakeJpg.byteLength),
+        }),
+      };
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+
+  const photoRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: 'PhotoBid01',
+      copiedText: '#完整直发测试# 这是 Toolkit 提取的完整正文',
+      domImageUrls: [],
+      isVideoCard: false,
+    },
+  });
+  assert.equal(photoRes.ok, true);
+  assert.equal(photoRes.imageCount, 2);
+  assert.equal(photoRes.preservedAccounts, 2);
+  assert.equal(h.data.lastActivePopupTab, 'quickPost');
+  assert.deepEqual(Array.from(h.data.quickPostDraft.accounts), ['民生温度计', '瑞峰财经']);
+  assert.equal(h.data.quickPostDraft.content, '#完整直发测试# 这是 Toolkit 提取的完整正文');
+  assert.equal(h.data.quickPostDraft.repostUrl, '');
+  assert.equal(h.data.quickPostDraft.commentOriginal, false);
+  assert.equal(h.data.quickPostDraft.imgUrls.length, 2);
+  assert.ok(h.data.quickPostDraft.imgUrls[0].url.startsWith('localimg://'));
+
+  // 场景 2：纯视频微博且无 copiedText 时，回退接口正文 + 视频短链，且不导入视频封面图
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ajax/statuses/show?id=VideoBid02')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: 1,
+            mblogid: 'VideoBid02',
+            text_raw: '【#视频直发兜底#】完整正文',
+            page_info: {
+              type: 'video',
+              short_url: 'https://t.cn/AXVideo02',
+              page_pic: 'https://wx3.sinaimg.cn/large/cover02.jpg',
+            },
+            pic_ids: ['cover02'],
+            pic_infos: {
+              cover02: { large: { url: 'https://wx3.sinaimg.cn/large/cover02.jpg' } },
+            },
+          };
+        },
+      };
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+
+  const videoRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: 'VideoBid02',
+      copiedText: '',
+      domImageUrls: ['https://wx3.sinaimg.cn/large/cover02.jpg'],
+      isVideoCard: true,
+    },
+  });
+  assert.equal(videoRes.ok, true);
+  assert.equal(videoRes.imageCount, 0);
+  assert.deepEqual(Array.from(h.data.quickPostDraft.accounts), ['民生温度计', '瑞峰财经']);
+  assert.equal(h.data.quickPostDraft.content, '【#视频直发兜底#】完整正文 http://t.cn/AXVideo02');
+  assert.equal(h.data.quickPostDraft.imgUrls.length, 0);
+});
+
+test('快捷发博含新浪热点独立首发标记时：先单独发布新浪热点，再合并群发组内其余账号', async () => {
+  const dispatchedBatches = [];
+  let reloadCount = 0;
+  const h = harness({});
+  stubPipeline(h);
+  h.context.dispatchedBatches = dispatchedBatches;
+  h.context.chrome.tabs.reload = async () => {
+    reloadCount++;
+  };
+  h.run(`executeInTabDirect = async (id, func, args) => {
+    if (func === directCheckWeiboPlatformReady) return { ok: true, ready: true };
+    if (func === directPostToWeiboPlatform) {
+      const taskArg = args[0] || {};
+      const accts = Array.isArray(taskArg.accounts) && taskArg.accounts.length ? taskArg.accounts.slice() : [taskArg.account];
+      dispatchedBatches.push(accts);
+      const urls = {};
+      accts.forEach((a, idx) => {
+        urls[a] = 'https://weibo.com/100001/Batch' + dispatchedBatches.length + '_' + (idx + 1);
+      });
+      return { ok: true, submitted: true, postUrl: urls[accts[0]], postUrlsByAccount: urls };
+    }
+    return { ok: true };
+  };`);
+
+  const selectedTasks = [
+    { docId: 'quick_post', docName: '快捷发博', row: 1, targetCell: '-', account: '新浪热点', content: '#热点首发测试# 同文案内容', imgUrls: [], publishFirstSolo: true },
+    { docId: 'quick_post', docName: '快捷发博', row: 2, targetCell: '-', account: '民生温度计', content: '#热点首发测试# 同文案内容', imgUrls: [], publishFirstSolo: false },
+    { docId: 'quick_post', docName: '快捷发博', row: 3, targetCell: '-', account: '瑞峰财经', content: '#热点首发测试# 同文案内容', imgUrls: [], publishFirstSolo: false },
+  ];
+
+  const summary = await h.run(`startPipeline(${JSON.stringify({ docs: [], dryRun: false, silentMode: true, selectedTasks })})`);
+  assert.equal(summary.published, 3);
+  assert.equal(dispatchedBatches.length, 2);
+  assert.deepEqual(Array.from(dispatchedBatches[0]), ['新浪热点']);
+  assert.deepEqual(Array.from(dispatchedBatches[1]), ['民生温度计', '瑞峰财经']);
+  assert.equal(reloadCount, 1);
+});
+
 
 
 

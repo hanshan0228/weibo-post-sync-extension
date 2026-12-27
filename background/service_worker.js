@@ -8333,6 +8333,15 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
 
           const outerIsVideo = isStrongVideoStatusObj(data);
           let imageUrls = extractImagesFromStatusObj(data);
+          let videoShortUrl = "";
+          if (outerIsVideo) {
+            const rawShort =
+              String(data.page_info?.short_url || "").trim() ||
+              String((Array.isArray(data.url_struct) ? data.url_struct.find((u) => /t\.cn\//i.test(String(u?.short_url || "")))?.short_url : "") || "").trim();
+            if (/^https?:\/\/t\.cn\/[A-Za-z0-9]+/i.test(rawShort)) {
+              videoShortUrl = rawShort.replace(/^https:/i, "http:");
+            }
+          }
           let retweetTextRaw = "";
           if (data.retweeted_status && typeof data.retweeted_status === "object") {
             retweetTextRaw = String(data.retweeted_status.text_raw || data.retweeted_status.text || "").replace(/<[^>]+>/g, "").trim();
@@ -8340,7 +8349,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
               imageUrls = extractImagesFromStatusObj(data.retweeted_status);
             }
           }
-          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo };
+          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, videoShortUrl };
         }
       }
     } catch (_) {}
@@ -8576,6 +8585,119 @@ async function handleMatchWeiboCopyBridge(pastedText) {
   }
   const savedImages = await saveBridgeImagesToLocalAssets(fetched);
   return { ok: true, matched: true, images: savedImages };
+}
+
+async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
+  const bid = String(payload.bid || "").trim();
+  const mid = String(payload.mid || "").trim();
+  const isVideoCard = Boolean(payload.isVideoCard);
+  const domImageUrls = isVideoCard ? [] : dedupeBridgeImageUrls(payload.domImageUrls);
+  const copiedText = String(payload.copiedText || "").trim();
+  const cardText = String(payload.cardText || "").slice(0, 3000).trim();
+
+  const lookupId = bid || mid;
+  const fallbackId = bid && mid && bid !== mid ? mid : "";
+  const apiData = lookupId ? await fetchWeiboStatusForCopyBridge(lookupId, fallbackId) : null;
+
+  let finalContent = copiedText;
+  if (!finalContent) {
+    let fallbackText = String(apiData?.textRaw || "").trim();
+    if (!fallbackText && apiData?.retweetTextRaw) {
+      fallbackText = String(apiData.retweetTextRaw || "").trim();
+    }
+    if (fallbackText && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(fallbackText)) {
+      fallbackText = `${fallbackText} ${apiData.videoShortUrl}`;
+    }
+    finalContent = fallbackText || cardText;
+  }
+
+  // 决定配图：有接口权威结果时严格以 apiData.imageUrls 为准（视频帖为 []，绝不带视频封面）
+  const looksLikeVideoOnly =
+    Boolean(apiData?.isVideo) ||
+    isVideoCard ||
+    (!apiData && /(?:video\.weibo\.com|weibo\.com\/tv\/show\/|https?:\/\/t\.cn\/[A-Za-z0-9]+)/i.test(finalContent));
+  const candidateImageUrls = apiData
+    ? dedupeBridgeImageUrls(apiData.imageUrls)
+    : (looksLikeVideoOnly ? [] : domImageUrls);
+
+  if (!finalContent && !candidateImageUrls.length) {
+    return { ok: false, error: "未提取到有效微博正文或配图" };
+  }
+
+  let savedImages = [];
+  if (candidateImageUrls.length > 0) {
+    const results = new Array(candidateImageUrls.length).fill(null);
+    let cursor = 0;
+    const workerCount = Math.min(3, candidateImageUrls.length);
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= candidateImageUrls.length) return;
+        results[idx] = await fetchImageAsBase64(candidateImageUrls[idx], 15000);
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const fetched = results.filter(Boolean);
+    if (fetched.length > 0) {
+      savedImages = await saveBridgeImagesToLocalAssets(fetched);
+    }
+  }
+
+  // 读取现有快捷直发草稿，保留已选账号，直接覆盖正文与配图
+  const stored = await chrome.storage.local.get(["quickPostDraft"]).catch(() => ({}));
+  const existingAccounts = Array.isArray(stored?.quickPostDraft?.accounts)
+    ? stored.quickPostDraft.accounts.map((a) => String(a || "").trim()).filter(Boolean)
+    : [];
+
+  const nextDraft = {
+    accounts: existingAccounts,
+    content: finalContent,
+    repostUrl: "",
+    commentOriginal: false,
+    imgUrls: savedImages.map((item) => ({
+      url: item.url,
+      filename: item.filename || "weibo.jpg",
+      mime: item.mime || "image/jpeg",
+    })),
+    updatedAt: Date.now(),
+  };
+
+  await chrome.storage.local.set({
+    quickPostDraft: nextDraft,
+    lastActivePopupTab: "quickPost",
+  });
+
+  chrome.runtime.sendMessage({
+    action: "QUICK_POST_DRAFT_UPDATED",
+    payload: {
+      draft: nextDraft,
+      images: savedImages,
+      switchToQuickPost: true,
+    },
+  }).catch(() => {});
+
+  let popupOpened = false;
+  if (typeof chrome?.action?.openPopup === "function") {
+    try {
+      const winId = sender?.tab?.windowId;
+      if (Number.isInteger(winId)) {
+        await chrome.action.openPopup({ windowId: winId });
+      } else {
+        await chrome.action.openPopup();
+      }
+      popupOpened = true;
+    } catch (_) {
+      popupOpened = false;
+    }
+  }
+
+  return {
+    ok: true,
+    contentLength: finalContent.length,
+    imageCount: savedImages.length,
+    preservedAccounts: existingAccounts.length,
+    popupOpened,
+  };
 }
 
 async function resolveDriveUrlsInDocTab(tabId, docUrl, objKeys) {
@@ -9950,13 +10072,13 @@ async function startPipeline(config, reservation = null) {
         taskDryRun,
         previousReceipt,
       }];
-      if (!isPoll && !previousReceipt && accountsToPost.length === resolvedAccounts.length && resolvedAccounts.some(Boolean)) {
+      if (!isPoll && !previousReceipt && !task.publishFirstSolo && accountsToPost.length === resolvedAccounts.length && resolvedAccounts.some(Boolean)) {
         const batchAccounts = new Set(resolvedAccounts.filter(Boolean));
         for (let j = i + 1; j < total && batchItems.length < 15; j++) {
           const nextTask = { ...tasks[j] };
           const nextDryRun = config.useTaskDryRun ? nextTask.dryRun !== false : dryRun;
           const nextIsPoll = !!(nextTask.poll && Array.isArray(nextTask.poll.options) && nextTask.poll.options.length >= 2);
-          if (nextIsPoll || nextDryRun !== taskDryRun) break;
+          if (nextIsPoll || nextTask.publishFirstSolo || nextDryRun !== taskDryRun) break;
           if (typeof nextTask.content !== "string" || nextTask.content.trim() !== task.content.trim()) break;
           if (String(nextTask.repostUrl || "").trim() !== String(task.repostUrl || "").trim()) break;
           if (!!nextTask.commentOriginal !== !!task.commentOriginal) break;
@@ -12752,6 +12874,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     handleMatchWeiboCopyBridge(request.pastedText || "")
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, matched: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "SEND_WEIBO_TO_QUICK_POST") {
+    handleSendWeiboToQuickPost(request.payload || {}, sender)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 

@@ -4958,6 +4958,52 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
+    if (request.action === "QUICK_POST_DRAFT_UPDATED") {
+      const payload = request.payload || {};
+      const draft = payload.draft;
+      const incomingImages = Array.isArray(payload.images) ? payload.images : [];
+      for (const item of incomingImages) {
+        if (item?.url && item.dataUrl) {
+          setPreviewImageCache(item.url, item.dataUrl);
+        }
+        if (item?.url) {
+          localImageMetaCache.set(item.url, {
+            filename: item.filename || "weibo.jpg",
+            mime: item.mime || "image/jpeg",
+          });
+        }
+      }
+      if (draft && typeof draft === "object") {
+        quickPostLoaded = true;
+        qpImageGen += 1;
+        qpTopicStateMap = {};
+        qpComfyManualOverride = null;
+        if (Array.isArray(draft.accounts)) {
+          qpSelectedAccounts = new Set(draft.accounts.map((a) => String(a || "").trim()).filter(Boolean));
+        }
+        if (qpContentInput && typeof draft.content === "string") {
+          qpContentInput.value = draft.content;
+        }
+        if (qpRepostUrl && typeof draft.repostUrl === "string") {
+          qpRepostUrl.value = draft.repostUrl;
+        }
+        if (qpCommentOriginal) {
+          qpCommentOriginal.checked = Boolean(draft.commentOriginal);
+        }
+        qpImages = sanitizeParsedSharedImagesForStorage(draft.imgUrls);
+        renderQuickPostAccounts();
+        renderQuickPostImages();
+        syncQuickPostRepostVisibility(Boolean(String(qpRepostUrl?.value || "").trim()));
+        notifyQuickPostContentChanged({ saveDraft: false });
+        if (qpDraftHint) {
+          qpDraftHint.textContent = "已从微博页直发导入";
+        }
+      }
+      if (payload.switchToQuickPost && activeTabName !== "quickPost" && !isMainTabHidden("quickPost")) {
+        switchTab("quickPost");
+      }
+    }
+
     if (request.action === "TASK_ITEM_COMPLETED") {
       const result = request.payload || {};
       const published = !result.dryRun && !result.preparedOnly;
@@ -11068,6 +11114,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  const QUICK_POST_LEAD_ACCOUNT = "新浪热点";
+
+  function prioritizeQuickPostAccounts(accounts) {
+    const list = Array.from(accounts || []).map((a) => String(a || "").trim()).filter(Boolean);
+    const lead = [];
+    const rest = [];
+    const seen = new Set();
+    for (const acct of list) {
+      if (seen.has(acct)) continue;
+      seen.add(acct);
+      if (acct === QUICK_POST_LEAD_ACCOUNT) lead.push(acct);
+      else rest.push(acct);
+    }
+    return [...lead, ...rest];
+  }
+
   function renderQuickPostPresets() {
     if (!qpPresetsBar) return;
     if (!Array.isArray(qpAccountPresets) || qpAccountPresets.length === 0) {
@@ -11080,7 +11142,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const activeSet = new Set(getActiveOfficialAccounts());
     qpAccountPresets.forEach((preset) => {
       if (!preset || !preset.name) return;
-      const validAccts = (Array.isArray(preset.accounts) ? preset.accounts : []).filter((a) => activeSet.has(a));
+      const validAccts = prioritizeQuickPostAccounts(
+        (Array.isArray(preset.accounts) ? preset.accounts : []).filter((a) => activeSet.has(a))
+      );
       const isExactMatch = validAccts.length > 0 && validAccts.length === qpSelectedAccounts.size && validAccts.every((a) => qpSelectedAccounts.has(a));
       const chip = document.createElement("span");
       chip.className = `qp-preset-chip${isExactMatch ? " is-active" : ""}`;
@@ -11247,7 +11311,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function buildQuickPostTasks({ scatterPublish = false } = {}) {
     updateQuickPostSelectedBadge();
-    const accounts = Array.from(qpSelectedAccounts);
+    const accounts = prioritizeQuickPostAccounts(qpSelectedAccounts);
     if (accounts.length === 0) {
       appendLog("请先勾选至少 1 个发布账号！", "error");
       return null;
@@ -11281,6 +11345,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const imgUrls = sanitizeImgUrlsList(qpImages.map((it) => it.url));
     const isDryRun = Boolean(dryRunToggle?.checked);
     const nowTs = Date.now();
+    const soloLeadHotspot = accounts.length > 1 && accounts[0] === QUICK_POST_LEAD_ACCOUNT;
     return accounts.map((acct, idx) => ({
       id: `qp_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
       row: idx + 1,
@@ -11295,6 +11360,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       repostUrl,
       commentOriginal,
       scatterPublish: Boolean(scatterPublish),
+      publishFirstSolo: Boolean(soloLeadHotspot && idx === 0 && acct === QUICK_POST_LEAD_ACCOUNT),
       imgUrls,
       dryRun: isDryRun,
     }));
@@ -11380,7 +11446,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   btnQpSavePreset?.addEventListener("click", () => {
     updateQuickPostSelectedBadge();
-    const accts = Array.from(qpSelectedAccounts);
+    const accts = prioritizeQuickPostAccounts(qpSelectedAccounts);
     if (!accts.length) {
       appendLog("请先勾选至少 1 个账号再保存分组", "warn");
       return;

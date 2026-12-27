@@ -51,6 +51,7 @@ class Element {
     return child;
   }
   get firstChild() { return this.children[0] || null; }
+  removeChild(child) { this.children = this.children.filter((el) => el !== child); return child; }
   remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((el) => el !== this); }
   focus() {}
   querySelector(selector) {
@@ -173,6 +174,7 @@ async function loadPopup(stored = {}, responses = {}, overrides = {}) {
     clearTimeout() {},
     alert: (text) => alerts.push(text),
     confirm: overrides.confirm || (() => true),
+    ...(overrides.prompt ? { prompt: overrides.prompt } : {}),
     URL,
     Blob,
     ...(overrides.FileReader ? { FileReader: overrides.FileReader } : {}),
@@ -2778,6 +2780,121 @@ test('快捷直发散列发布：收到后台首条成功广播 QUICK_POST_DRAFT
     });
   }
   assert.equal(app.elements.get('qpContentInput').value, '#第二条新文案# 正在编辑中');
+});
+
+test('微博页一键直发广播 QUICK_POST_DRAFT_UPDATED：直接覆盖正文配图、保留已选账号与闭合开关并切到快捷直发', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      lastActivePopupTab: 'sync',
+      cachedPlatformAccounts: ['民生温度计', '瑞峰财经'],
+      quickPostTopicClosure: false,
+      quickPostDraft: {
+        accounts: ['民生温度计', '瑞峰财经'],
+        content: '旧内容',
+        repostUrl: '',
+        commentOriginal: false,
+        imgUrls: [],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  for (const fn of app.messages) {
+    fn({
+      action: 'QUICK_POST_DRAFT_UPDATED',
+      payload: {
+        switchToQuickPost: true,
+        draft: {
+          accounts: ['民生温度计', '瑞峰财经'],
+          content: '#微博直发# 新完整内容',
+          repostUrl: '',
+          commentOriginal: false,
+          imgUrls: [{ url: 'localimg://img_wb_99', filename: 'weibo_01.jpg', mime: 'image/jpeg' }],
+        },
+        images: [{ url: 'localimg://img_wb_99', filename: 'weibo_01.jpg', mime: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AA==' }],
+      },
+    });
+  }
+
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'flex');
+  assert.equal(app.elements.get('qpContentInput').value, '#微博直发# 新完整内容');
+  assert.equal(app.elements.get('qpSelectedCountBadge').textContent, '已选 2 个');
+  assert.equal(app.elements.get('qpTopicClosureToggle').checked, false);
+  assert.equal(app.elements.get('qpImagesHint').textContent, '已添加 1/9 张配图');
+});
+
+test('快捷直发分组与发布顺序：只要包含新浪热点即强制置顶第一位并标记独立首发', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      cachedPlatformAccounts: ['新浪热点', '民生温度计', '瑞峰财经', '美食头条'],
+      quickPostAccountPresets: [
+        { id: 'old_grp', name: '分组 2', accounts: ['民生温度计', '瑞峰财经', '新浪热点', '美食头条'] },
+        { id: 'no_hot', name: '无热点组', accounts: ['瑞峰财经', '民生温度计'] },
+      ],
+    },
+    {
+      START_PIPELINE: { ok: true, summary: { processed: 4, published: 4, writtenBack: 0, queuedWriteBacks: 0 } },
+      ADD_SCHEDULE_TASKS: { ok: true, res: { added: 4 } },
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    },
+    {
+      prompt: () => '新建测试组',
+    }
+  );
+
+  await app.elements.get('tabNavQuickPost').click();
+
+  // 1) 历史旧分组中「新浪热点」在中间，点击后悬停文案与发布任务均自动把「新浪热点」置顶并标记 publishFirstSolo
+  const oldPresetChip = app.elements.get('qpPresetsBar').children[0];
+  assert.match(oldPresetChip.title, /新浪热点、民生温度计、瑞峰财经、美食头条/);
+  await oldPresetChip.click();
+  app.elements.get('qpContentInput').value = '#热点优先测试# 立即发布正文';
+  await app.elements.get('btnQpSendNow').click();
+
+  const sendMsg = app.sent.find((m) => m.action === 'START_PIPELINE');
+  assert.ok(sendMsg);
+  assert.deepEqual(
+    Array.from(sendMsg.config.selectedTasks.map((t) => t.account)),
+    ['新浪热点', '民生温度计', '瑞峰财经', '美食头条']
+  );
+  assert.equal(sendMsg.config.selectedTasks[0].publishFirstSolo, true);
+  assert.equal(sendMsg.config.selectedTasks[1].publishFirstSolo, false);
+  assert.equal(sendMsg.config.selectedTasks[2].publishFirstSolo, false);
+
+  // 2) 定时发布同样透传新浪热点第一位 + publishFirstSolo
+  app.elements.get('qpContentInput').value = '#热点优先测试# 定时发布正文';
+  const futureDt = new Date(Date.now() + 30 * 60 * 1000);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  app.elements.get('qpScheduleDateTime').value = `${futureDt.getFullYear()}-${pad2(futureDt.getMonth() + 1)}-${pad2(futureDt.getDate())}T${pad2(futureDt.getHours())}:${pad2(futureDt.getMinutes())}`;
+  await app.elements.get('btnQpConfirmSchedule').click();
+  const schedMsg = app.sent.find((m) => m.action === 'ADD_SCHEDULE_TASKS');
+  assert.ok(schedMsg);
+  assert.equal(schedMsg.tasks[0].account, '新浪热点');
+  assert.equal(schedMsg.tasks[0].publishFirstSolo, true);
+  assert.equal(schedMsg.tasks[1].publishFirstSolo, false);
+
+  // 3) 手动先选小号、后选「新浪热点」并保存分组，保存结果自动把「新浪热点」排在第一位
+  await app.elements.get('btnQpDeselectAll').click();
+  const grid = app.elements.get('qpAccountGrid').children;
+  await grid.find((c) => c.dataset?.acct === '美食头条').click();
+  await grid.find((c) => c.dataset?.acct === '新浪热点').click();
+  await app.elements.get('btnQpSavePreset').click();
+  const savedPreset = app.storage.quickPostAccountPresets.find((p) => p.name === '新建测试组');
+  assert.deepEqual(Array.from(savedPreset.accounts), ['新浪热点', '美食头条']);
+
+  // 4) 不含「新浪热点」的分组保持原顺序且不标 publishFirstSolo
+  const noHotChip = app.elements.get('qpPresetsBar').children.find((c) => c.dataset?.presetId === 'no_hot');
+  await noHotChip.click();
+  app.elements.get('qpContentInput').value = '#普通分组# 正文';
+  await app.elements.get('btnQpSendNow').click();
+  const sendMsgs = app.sent.filter((m) => m.action === 'START_PIPELINE');
+  const lastSend = sendMsgs[sendMsgs.length - 1];
+  assert.deepEqual(Array.from(lastSend.config.selectedTasks.map((t) => t.account)), ['瑞峰财经', '民生温度计']);
+  assert.equal(lastSend.config.selectedTasks.every((t) => t.publishFirstSolo === false), true);
 });
 
 
