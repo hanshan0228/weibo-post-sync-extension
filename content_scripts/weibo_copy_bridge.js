@@ -47,15 +47,19 @@
       const u = new URL(clean, window.location.origin);
       const path = u.pathname || "";
       let m = path.match(/^\/detail\/(\d{10,22})\/?$/);
-      if (m) return { bid: "", mid: m[1] };
+      if (m) return { bid: "", mid: m[1], postUrl: `https://weibo.com/detail/${m[1]}` };
       m = path.match(/^\/status\/([A-Za-z0-9]{6,22})\/?$/);
-      if (m) return /^\d{10,22}$/.test(m[1]) ? { bid: "", mid: m[1] } : { bid: m[1], mid: "" };
+      if (m) {
+        return /^\d{10,22}$/.test(m[1])
+          ? { bid: "", mid: m[1], postUrl: `https://weibo.com/detail/${m[1]}` }
+          : { bid: m[1], mid: "", postUrl: "" };
+      }
       m = path.match(/^\/(\d{5,15})\/([A-Za-z0-9]{6,20})\/?$/);
       if (m && !NON_POST_SLUGS.has(m[2].toLowerCase())) {
-        return { bid: m[2], mid: "" };
+        return { bid: m[2], mid: "", postUrl: `https://weibo.com/${m[1]}/${m[2]}` };
       }
     } catch (_) {}
-    return { bid: "", mid: "" };
+    return { bid: "", mid: "", postUrl: "" };
   }
 
   function findOwningCard(targetEl) {
@@ -80,7 +84,9 @@
     const barEl = btnEl?.closest?.("[data-weibo-copy-bid], [data-weibo-copy-mid]") || btnEl?.parentElement || null;
     let bid = String(barEl?.dataset?.weiboCopyBid || "").trim();
     let mid = String(barEl?.dataset?.weiboCopyMid || "").trim();
+    let postUrl = "";
     let isVideoCard = false;
+    let isVoteCard = false;
     const domImageUrls = [];
     const seenImg = new Set();
 
@@ -90,14 +96,31 @@
         if (/^\d{10,22}$/.test(attrMid)) mid = attrMid;
       }
 
-      if (!bid || !mid) {
+      if (!bid || !mid || !postUrl) {
         const links = card.querySelectorAll("a[href]");
         for (const a of links) {
           const href = a.getAttribute("href") || a.href || "";
           const found = extractBidOrMidFromUrl(href);
           if (found.bid && !bid) bid = found.bid;
           if (found.mid && !mid) mid = found.mid;
-          if (bid && mid) break;
+          if (found.postUrl && !postUrl) postUrl = found.postUrl;
+          if (bid && mid && postUrl) break;
+        }
+      }
+
+      const explicitVoteEl = card.querySelector(
+        'a[href*="vote.weibo.com"], [class*="card-vote"], [class*="vote-card"], [class*="VoteCard"], [class*="wbpro-vote"], [data-type="vote"], [node-type*="vote"]'
+      );
+      if (explicitVoteEl) {
+        isVoteCard = true;
+      } else {
+        const voteContainers = card.querySelectorAll('[class*="vote"], [class*="Vote"], [class*="poll"], [class*="Poll"]');
+        for (const vc of voteContainers) {
+          const vTxt = String(vc.innerText || vc.textContent || "");
+          if (/(?:单选|多选|人参与|已投票|发起投票|微博投票|距结束|已结束)/.test(vTxt)) {
+            isVoteCard = true;
+            break;
+          }
         }
       }
 
@@ -152,10 +175,14 @@
       isVideoCard = Boolean(hasVideoSignal && !hasExplicitPhotoGallery);
     }
 
-    if (!bid && !mid) {
+    if (!bid || !mid || !postUrl) {
       const pageFound = extractBidOrMidFromUrl(window.location.href);
-      bid = pageFound.bid;
-      mid = pageFound.mid;
+      if (!bid && pageFound.bid) bid = pageFound.bid;
+      if (!mid && pageFound.mid) mid = pageFound.mid;
+      if (!postUrl && pageFound.postUrl) postUrl = pageFound.postUrl;
+    }
+    if (!postUrl && /^\d{10,22}$/.test(mid)) {
+      postUrl = `https://weibo.com/detail/${mid}`;
     }
 
     const rawCardText = card ? String(card.innerText || "").trim() : "";
@@ -167,8 +194,10 @@
     return {
       bid,
       mid,
+      postUrl,
       domImageUrls,
       isVideoCard: Boolean(isVideoCard),
+      isVoteCard: Boolean(isVoteCard),
       cardText,
       pageUrl: String(window.location.href || ""),
       capturedAt: Date.now(),
@@ -381,6 +410,15 @@
 
       if (!resp || !resp.ok) {
         showDirectToast(`直发失败：${resp?.error || "请确认扩展已启用并重试"}`, true);
+        return;
+      }
+
+      if (resp.targetTab === "parser" || resp.isVote) {
+        if (resp.popupOpened) {
+          showDirectToast("检测到投票微博，已填入「任务解析」输入框");
+        } else {
+          showDirectToast("检测到投票微博，已填入插件「任务解析」，点右上角图标即可解析");
+        }
         return;
       }
 

@@ -5004,6 +5004,39 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
 
+    if (request.action === "TASK_PARSER_INPUT_UPDATED") {
+      const payload = request.payload || {};
+      const incomingImages = Array.isArray(payload.images) ? payload.images : [];
+      for (const item of incomingImages) {
+        if (item?.url && item.dataUrl) {
+          setPreviewImageCache(item.url, item.dataUrl);
+        }
+        if (item?.url) {
+          localImageMetaCache.set(item.url, {
+            filename: item.filename || "weibo.jpg",
+            mime: item.mime || "image/jpeg",
+          });
+        }
+      }
+      parsedDraftLoaded = true;
+      parserImageGen += 1;
+      parsedTaskGroups = [];
+      parserSharedImages = sanitizeParsedSharedImagesForStorage(incomingImages);
+      if (taskParserInput) {
+        taskParserInput.value = String(payload.inputText || "");
+        taskParserInput.style.display = "block";
+      }
+      if (btnToggleParserInput) {
+        btnToggleParserInput.textContent = "收起原文";
+      }
+      renderParserSharedImages();
+      renderParsedTasksPreview();
+      if (payload.switchToParser && activeTabName !== "parser" && !isMainTabHidden("parser")) {
+        switchTab("parser");
+      }
+      taskParserInput?.focus?.();
+    }
+
     if (request.action === "TASK_ITEM_COMPLETED") {
       const result = request.payload || {};
       const published = !result.dryRun && !result.preparedOnly;

@@ -3898,6 +3898,79 @@ test('快捷发博含新浪热点独立首发标记时：先单独发布新浪�
   assert.equal(reloadCount, 1);
 });
 
+test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时自动分流至任务解析输入框并保留快捷直发原草稿', async () => {
+  const h = harness({
+    lastActivePopupTab: 'quickPost',
+    quickPostDraft: {
+      accounts: ['新浪热点', '民生温度计'],
+      content: '快捷直发原有草稿不能被投票覆盖',
+      repostUrl: '',
+      commentOriginal: false,
+      imgUrls: [],
+    },
+    cachedParsedTasks: [{ id: 'old_1', account: '新浪AI', content: '旧解析任务' }],
+  });
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ajax/statuses/show?id=VoteBid01')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: 1,
+            idstr: '5123456789012345',
+            mblogid: 'VoteBid01',
+            user: { id: 1618051664 },
+            text_raw: '#你支持哪一方# 欢迎参与投票 http://t.cn/VoteShort01',
+            page_info: {
+              object_type: 'vote',
+              object_id: '1022:23171620260101',
+              page_url: 'https://vote.weibo.com/h5/index/index?vote_id=123',
+            },
+          };
+        },
+      };
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+
+  // 场景 1：接口识别 page_info.object_type === 'vote'
+  const voteRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: 'VoteBid01',
+      copiedText: '#你支持哪一方# 欢迎参与投票 http://t.cn/VoteShort01',
+      isVoteCard: false,
+    },
+  });
+  assert.equal(voteRes.ok, true);
+  assert.equal(voteRes.targetTab, 'parser');
+  assert.equal(voteRes.isVote, true);
+  assert.equal(h.data.lastActivePopupTab, 'parser');
+  assert.equal(h.data.cachedParsedInput, 'https://weibo.com/1618051664/VoteBid01');
+  assert.equal(h.data.cachedParsedTasks.length, 0);
+  // 快捷直发原有草稿和已选账号不被污染
+  assert.equal(h.data.quickPostDraft.content, '快捷直发原有草稿不能被投票覆盖');
+  assert.deepEqual(Array.from(h.data.quickPostDraft.accounts), ['新浪热点', '民生温度计']);
+
+  // 场景 2：无接口返回，仅靠前端 DOM isVoteCard + postUrl 兜底也能准确进入任务解析
+  h.context.fetch = async () => ({ ok: false });
+  const domVoteRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: '',
+      mid: '5199999999999999',
+      postUrl: 'https://weibo.com/detail/5199999999999999',
+      copiedText: 'DOM投票卡片正文',
+      isVoteCard: true,
+    },
+  });
+  assert.equal(domVoteRes.ok, true);
+  assert.equal(domVoteRes.targetTab, 'parser');
+  assert.equal(domVoteRes.isVote, true);
+  assert.equal(h.data.cachedParsedInput, 'https://weibo.com/detail/5199999999999999');
+});
+
 
 
 

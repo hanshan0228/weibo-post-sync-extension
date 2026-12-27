@@ -2901,6 +2901,48 @@ test('快捷直发分组与发布顺序：只要包含新浪热点即强制置�
   assert.equal(lastSend.config.selectedTasks.every((t) => t.publishFirstSolo === false), true);
 });
 
+test('投票微博直发广播 TASK_PARSER_INPUT_UPDATED：切换至任务解析并填入输入框，不覆盖快捷直发草稿', async () => {
+  const app = await loadPopup(
+    {
+      dryRun: false,
+      lastActivePopupTab: 'quickPost',
+      cachedPlatformAccounts: ['新浪热点', '民生温度计'],
+      quickPostDraft: {
+        accounts: ['新浪热点'],
+        content: '快捷直发保留正文',
+        repostUrl: '',
+        commentOriginal: false,
+        imgUrls: [],
+      },
+    },
+    {
+      GET_PIPELINE_STATUS: { ok: true, state: { isRunning: false, stage: '', percentage: 0 } },
+    }
+  );
+
+  // 先模拟任务解析框被收起
+  app.elements.get('taskParserInput').style.display = 'none';
+
+  for (const fn of app.messages) {
+    fn({
+      action: 'TASK_PARSER_INPUT_UPDATED',
+      payload: {
+        inputText: 'https://weibo.com/1618051664/VoteBid01',
+        images: [],
+        switchToParser: true,
+        isVote: true,
+      },
+    });
+  }
+
+  assert.equal(app.elements.get('panelParser').style.display, 'block');
+  assert.equal(app.elements.get('panelQuickPost').style.display, 'none');
+  assert.equal(app.elements.get('taskParserInput').style.display, 'block');
+  assert.equal(app.elements.get('taskParserInput').value, 'https://weibo.com/1618051664/VoteBid01');
+  assert.equal(app.elements.get('btnToggleParserInput').textContent, '收起原文');
+  assert.equal(app.elements.get('qpContentInput').value, '快捷直发保留正文');
+});
+
 
 
 
