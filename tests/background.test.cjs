@@ -4011,6 +4011,63 @@ test('SEND_WEIBO_TO_QUICK_POST：识别为投票微博时直接解析出投票�
   assert.equal(fallbackRes.pollParsed, false);
   assert.equal(h.data.cachedParsedInput, 'https://weibo.com/detail/5188888888888888');
   assert.equal(h.data.cachedParsedTasks.length, 0);
+
+  // 场景 4：回归防脏文本：即使 copiedText 混入投票卡片重复标题、票数与选项行，优先使用接口纯正文且从 page_info 提取投票标题
+  h.context.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ajax/statuses/show?id=VoteDirty04')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: 1,
+            idstr: '5123456789099999',
+            mblogid: 'VoteDirty04',
+            user: { id: 1618051664 },
+            text_raw: '#热知识点# 亲朋无一字，________ http://t.cn/VoteDirty',
+            page_info: {
+              object_type: 'vote',
+              content1: '亲朋无一字，________',
+              card_info: {
+                vote_info: {
+                  items: [
+                    { title: '凭轩涕泗流' },
+                    { title: '老病有孤舟' },
+                    { title: '戎马关山北' },
+                    { title: '今上岳阳楼' },
+                  ],
+                },
+              },
+            },
+          };
+        },
+      };
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+  const cleanRes = await h.send({
+    action: 'SEND_WEIBO_TO_QUICK_POST',
+    payload: {
+      bid: 'VoteDirty04',
+      copiedText: '#热知识点# 亲朋无一字，________\n亲朋无一字，________\n14\n凭轩涕泗流\n56\n老病有孤舟\n12\n戎马关山北\n今上岳阳楼',
+      isVoteCard: false,
+    },
+  });
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.pollParsed, true);
+  assert.equal(cleanRes.pollTitle, '亲朋无一字，________');
+  assert.equal(h.data.cachedParsedTasks[0].content, '#热知识点# 亲朋无一字，________');
+  assert.equal(h.data.cachedParsedTasks[0].poll.title, '亲朋无一字，________');
+  assert.deepEqual(
+    Array.from(h.data.cachedParsedTasks[0].poll.options),
+    ['凭轩涕泗流', '老病有孤舟', '戎马关山北', '今上岳阳楼']
+  );
+
+  // 场景 5：纯兜底去冗余函数校验（无 API 正文时也能剥离混入 copiedText 的标题/票数/选项）
+  const stripped = h.run(`cleanVotePostBodyText(${JSON.stringify(
+    '#热知识点# 亲朋无一字，________\n亲朋无一字，________\n14\n凭轩涕泗流\n56\n老病有孤舟\n戎马关山北\n今上岳阳楼'
+  )}, ['凭轩涕泗流', '老病有孤舟', '戎马关山北', '今上岳阳楼'], '亲朋无一字，________')`);
+  assert.equal(stripped, '#热知识点# 亲朋无一字，________');
 });
 
 

@@ -8327,17 +8327,66 @@ function isVoteStatusObj(statusObj) {
   return false;
 }
 
-function cleanVotePostBodyText(rawText) {
-  return String(rawText || "")
+function cleanVotePostBodyText(rawText, pollOptions = [], pollTitle = "") {
+  let text = String(rawText || "")
     .replace(/https?:\/\/t\.cn\/\S+/gi, "")
     .replace(/\s*的?微博投票\s*$/g, "")
     .trim();
+  if (!text) return "";
+
+  const optSet = new Set(
+    (Array.isArray(pollOptions) ? pollOptions : [])
+      .map((o) => String(o || "").trim())
+      .filter((o) => o.length >= 2)
+  );
+  const cleanTitle = String(pollTitle || "").trim();
+  const isVoteStatOrUiLine = (line) => {
+    const s = String(line || "").trim();
+    if (!s) return true;
+    if (/^\d+(?:,\d+)*(?:\.\d+)?%?$/.test(s)) return true;
+    if (/^\d+(?:,\d+)*票$/.test(s)) return true;
+    if (/^(?:单选|多选|已投票|参与人数|发起投票|已结束|查看全部|查看结果|进行中|微博投票|投票|最多(?:可)?选\s*\d+\s*项)$/.test(s)) return true;
+    if (/(?:人参与|已投票|参与人数|距结束|已过期)/.test(s) && s.length <= 24) return true;
+    return false;
+  };
+
+  if (optSet.size > 0 || cleanTitle) {
+    const lines = text.split(/\r?\n/);
+    let cutIdx = -1;
+    for (let idx = 1; idx < lines.length; idx++) {
+      const cur = String(lines[idx] || "").trim();
+      if (optSet.has(cur)) {
+        cutIdx = idx;
+        break;
+      }
+    }
+    if (cutIdx > 0) {
+      // 向上回溯剥离紧贴选项前面的参与人数/票数/单选多选及重复投票标题行
+      while (cutIdx > 1) {
+        const prev = String(lines[cutIdx - 1] || "").trim();
+        const isDupTitle = Boolean(
+          prev &&
+          (
+            (cleanTitle && prev === cleanTitle) ||
+            String(lines[0] || "").includes(prev)
+          )
+        );
+        if (isVoteStatOrUiLine(prev) || isDupTitle) {
+          cutIdx--;
+        } else {
+          break;
+        }
+      }
+      text = lines.slice(0, cutIdx).join("\n").trim();
+    }
+  }
+  return text;
 }
 
 function extractPollInfoFromStatusObj(root) {
   if (!root || typeof root !== "object") return null;
   const visited = new Set();
-  const stack = [root];
+  const stack = [{ obj: root, parentKey: "" }];
   const candidates = [];
 
   const extractOptText = (o) => {
@@ -8368,7 +8417,7 @@ function extractPollInfoFromStatusObj(root) {
   };
 
   while (stack.length > 0) {
-    const cur = stack.pop();
+    const { obj: cur, parentKey } = stack.pop();
     if (!cur || typeof cur !== "object") continue;
     if (visited.has(cur)) continue;
     visited.add(cur);
@@ -8386,6 +8435,7 @@ function extractPollInfoFromStatusObj(root) {
         { arr: strongOpts, isStrong: true },
         { arr: weakOpts, isStrong: false },
       ];
+      const lowerParentKey = String(parentKey || "").toLowerCase();
       for (const { arr, isStrong } of pairs) {
         if (!Array.isArray(arr) || arr.length < 2) continue;
         const parsedOpts = [];
@@ -8396,6 +8446,8 @@ function extractPollInfoFromStatusObj(root) {
         if (parsedOpts.length >= 2) {
           const hasVoteSemantics =
             isStrong ||
+            lowerParentKey.includes("vote") ||
+            lowerParentKey.includes("poll") ||
             Boolean(
               cur.question ||
                 cur.vote_title ||
@@ -8415,11 +8467,11 @@ function extractPollInfoFromStatusObj(root) {
         }
       }
       for (const k of Object.keys(cur)) {
-        if (cur[k] && typeof cur[k] === "object") stack.push(cur[k]);
+        if (cur[k] && typeof cur[k] === "object") stack.push({ obj: cur[k], parentKey: k });
       }
     } else {
       for (const item of cur) {
-        if (item && typeof item === "object") stack.push(item);
+        if (item && typeof item === "object") stack.push({ obj: item, parentKey });
       }
     }
   }
@@ -8437,8 +8489,24 @@ function extractPollInfoFromStatusObj(root) {
     return voteUrl ? { title: "", options: [], voteUrl } : null;
   }
   candidates.sort((a, b) => b.options.length - a.options.length || b.score - a.score);
+  let resolvedTitle = String(candidates[0].title || "").trim();
+  if (!resolvedTitle || resolvedTitle === "参与投票" || /的?微博投票$/.test(resolvedTitle)) {
+    const fallbackTitles = [
+      root?.page_info?.content1,
+      root?.page_info?.card_info?.title,
+      root?.page_info?.title,
+      root?.page_info?.page_title,
+      root?.retweeted_status?.page_info?.content1,
+      root?.retweeted_status?.page_info?.page_title,
+    ]
+      .map((s) => String(s || "").trim())
+      .filter((s) => s && s !== "参与投票" && !/的?微博投票$/.test(s) && s.length <= 80);
+    if (fallbackTitles.length > 0) {
+      resolvedTitle = fallbackTitles[0];
+    }
+  }
   return {
-    title: candidates[0].title || "参与投票",
+    title: resolvedTitle || "参与投票",
     options: candidates[0].options,
     voteUrl,
   };
@@ -8862,9 +8930,12 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
 
     let resolvedPoll = null;
     const apiPoll = apiData?.pollInfo;
+    const rawApiBodyText = String(apiData?.textRaw || apiData?.retweetTextRaw || "").trim();
     if (apiPoll && Array.isArray(apiPoll.options) && apiPoll.options.length >= 2) {
+      const apiCleanBody = cleanVotePostBodyText(rawApiBodyText, apiPoll.options, apiPoll.title);
+      const fallbackCleanBody = apiCleanBody || cleanVotePostBodyText(finalContent, apiPoll.options, apiPoll.title);
       resolvedPoll = {
-        content: cleanVotePostBodyText(finalContent || apiData?.textRaw || apiData?.retweetTextRaw || ""),
+        content: fallbackCleanBody,
         pollTitle: String(apiPoll.title || "参与投票").trim() || "参与投票",
         pollOptions: apiPoll.options.slice(),
       };
@@ -8882,9 +8953,14 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
         const cloned = await extractPollFromWeiboUrl(canonicalPostUrl);
         if (cloned && Array.isArray(cloned.pollOptions) && cloned.pollOptions.length >= 2) {
           if (!resolvedPoll || cloned.pollOptions.length >= resolvedPoll.pollOptions.length) {
+            const clonedTitle = String(cloned.pollTitle || "参与投票").trim() || "参与投票";
+            const clonedBody =
+              cleanVotePostBodyText(cloned.content || "", cloned.pollOptions, clonedTitle) ||
+              cleanVotePostBodyText(rawApiBodyText, cloned.pollOptions, clonedTitle) ||
+              cleanVotePostBodyText(finalContent, cloned.pollOptions, clonedTitle);
             resolvedPoll = {
-              content: String(cloned.content || "").trim() || cleanVotePostBodyText(finalContent || apiData?.textRaw || ""),
-              pollTitle: String(cloned.pollTitle || "参与投票").trim() || "参与投票",
+              content: clonedBody,
+              pollTitle: clonedTitle,
               pollOptions: cloned.pollOptions.slice(),
             };
           }

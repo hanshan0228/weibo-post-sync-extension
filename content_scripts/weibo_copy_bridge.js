@@ -398,7 +398,9 @@
     try {
       const card = findOwningCard(barEl || directBtn);
       const payload = extractCardPayload(directBtn, card);
-      const copiedText = await captureFullCopyTextViaToolkit(barEl, payload.cardText);
+      const copiedText = payload.isVoteCard
+        ? ""
+        : await captureFullCopyTextViaToolkit(barEl, payload.cardText);
 
       const resp = await chrome.runtime?.sendMessage?.({
         action: "SEND_WEIBO_TO_QUICK_POST",
