@@ -3962,6 +3962,131 @@ test('directPostToWeiboPlatform 支持唯一英文后缀兜底（时刻→时刻
   assert.match(String(r3.res.error || ''), /未在发稿中台各分类下找到目标账号 \[新浪\]/);
 });
 
+test('directCopyPublishPageResult 忽略隐藏的 n-base-loading 节点，停留在编辑页时第6轮即早退而非卡满35秒', async () => {
+  const hiddenLoading = {
+    className: 'n-base-loading',
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  };
+  let fakeMs = 0;
+  const c = load({
+    navigator: {},
+    performance: { now: () => fakeMs },
+    setTimeout: (fn, ms) => { fakeMs += Number(ms) || 0; fn(); return 1; },
+    document: {
+      documentElement: { outerHTML: '<div>保存并发布 weibo_editor post_footer_btn</div>' },
+      body: { innerHTML: '<div>保存并发布 weibo_editor post_footer_btn</div>' },
+      querySelector: (sel) => (sel.includes('n-base-loading') ? hiddenLoading : null),
+      querySelectorAll: (sel) => (sel.includes('n-base-loading') ? [hiddenLoading] : []),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const res = await c.directCopyPublishPageResult();
+  assert.equal(res.ok, false);
+  assert.match(String(res.error || ''), /停在编辑页/);
+  assert.ok(fakeMs < 6000, `隐藏 loading 不应拖慢早退，实际 fakeMs=${fakeMs}`);
+});
+
+test('directPostToWeiboPlatform 捕获回执链接后在关闭结果弹窗前即持久化 __weiboSyncLastResult', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis };
+  let published = false;
+  let storedBeforeClose = '';
+  const storageMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); },
+  };
+  const closeBtn = {
+    classList: { contains: (cls) => cls === 'n-dialog__close' },
+    innerText: '关闭',
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    click() {
+      storedBeforeClose = storageMap.get('__weiboSyncLastResult') || '';
+    },
+  };
+  const resultModal = {
+    className: 'n-dialog publish_model',
+    innerText: '发布成功 复制链接',
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    querySelectorAll: (sel) => (sel.includes('n-dialog__close') ? [closeBtn] : []),
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    getAttribute: () => null,
+    click() { published = true; },
+  };
+  const modeRadio = {
+    innerText: '普通发博',
+    classList: { contains: () => true },
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    click() {},
+  };
+  let checked = false;
+  const acctBox = {
+    innerText: '对焦Focus',
+    classList: { contains: (cls) => cls === 'account_selector_checkbox' || (checked && cls === 'n-checkbox--checked') },
+    getAttribute: (k) => (k === 'aria-checked' ? String(checked) : null),
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    scrollIntoView() {},
+    closest: () => acctBox,
+    querySelector: (s) => (s.includes('label') ? { innerText: '对焦Focus', getBoundingClientRect: vis, getClientRects: () => [vis()] } : { checked }),
+    dispatchEvent() {},
+    click() { checked = !checked; },
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+      dispatchEvent() {},
+    },
+    sessionStorage: mockStorage,
+    localStorage: mockStorage,
+    document: {
+      title: '发博 - 微博内容运营平台',
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : (published && sel === '.publish_model' ? resultModal : null)),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox--checked') || sel.includes('aria-checked="true"')) return checked ? [acctBox] : [];
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [modeRadio];
+        if (published && sel.includes('.publish_model_item')) {
+          return [{
+            querySelector: (s) => (s.includes('nickname')
+              ? { innerText: '对焦Focus' }
+              : { href: 'https://weibo.com/7007048546/5381506060780487', getAttribute: () => 'https://weibo.com/7007048546/5381506060780487', textContent: 'https://weibo.com/7007048546/5381506060780487' }),
+          }];
+        }
+        if (published && sel.includes('.n-dialog') && !sel.includes('button') && !sel.includes('a[href]')) return [resultModal];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const res = await c.directPostToWeiboPlatform({ account: '对焦Focus', content: '持久化回执测试', __submitToken: 'tok_persist_1' }, false);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.postUrl, 'https://weibo.com/7007048546/5381506060780487');
+  assert.ok(storedBeforeClose, '关闭弹窗前应已持久化 __weiboSyncLastResult');
+  const parsed = JSON.parse(storedBeforeClose);
+  assert.equal(parsed.submitToken, 'tok_persist_1');
+  assert.equal(parsed.postUrl, 'https://weibo.com/7007048546/5381506060780487');
+});
+
 
 
 

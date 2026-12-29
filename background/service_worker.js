@@ -1968,7 +1968,9 @@ async function directCheckWeiboPlatformReady() {
 async function directPostToWeiboPlatform(task, isDryRun) {
   let submitted = false;
   const monoNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : 0);
+  const wallNow = () => Date.now();
   const scriptStart = monoNow();
+  const __t = { start: wallNow(), waitEditorMs: 0, selectAcctMs: 0, scannedTabs: 0, fillImgMs: 0, pollLinkMs: 0, pollRounds: 0, closeModalMs: 0 };
   const isJobCancelled = () => Boolean(
     (task?.__submitToken && window.__weiboSyncCancelledTokens?.[task.__submitToken]) ||
     (task?.__syncJobId && window.__weiboSyncCancelledJobs?.[task.__syncJobId])
@@ -2037,6 +2039,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     markPostStage("wait_editor");
     let textarea = null;
     const editorWaitStart = monoNow();
+    const __tWaitEditorStart = wallNow();
     for (let retry = 0; retry < 20; retry++) {
       if (isJobCancelled()) return { ok: false, submitted: false, error: "用户已停止任务，未执行提交" };
       if (retry > 0 && monoNow() - editorWaitStart >= 12000) break;
@@ -2049,6 +2052,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
       if (textarea && hasCheckboxes) break;
       await new Promise((r) => setTimeout(r, 500));
     }
+    __t.waitEditorMs = Math.max(0, wallNow() - __tWaitEditorStart);
 
     if (!textarea) {
       return {
@@ -2215,6 +2219,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
     }
 
     if (targetSpecs.length > 0) {
+      const __tSelectStart = wallNow();
       markPostStage("select_accounts", targetSpecs.map((s) => s.raw).join(","));
       // 前置等待：确保中台账号列表已完成异步挂载（防止刚刷新/重定向后误报“可见账号示例: 未加载”）
       const accWaitStart = monoNow();
@@ -2496,8 +2501,11 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           error: `检测到除目标账号外仍勾选了 [${extraChecked.slice(0, 5).join("、")}]，已阻断以防多号误发`,
         };
       }
+      __t.selectAcctMs = Math.max(0, wallNow() - __tSelectStart);
+      __t.scannedTabs = scannedTabNames.length;
     }
 
+    const __tFillStart = wallNow();
     // 3. 重新确认并填充正文内容（切换 Tab 后重新获取最新 textarea 引用）
     textarea =
       document.querySelector('textarea[placeholder*="微博内容"]') ||
@@ -3043,6 +3051,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           localStorage.setItem("__weiboSyncLastSubmit", submitPayload);
         }
       } catch (_) {}
+      __t.fillImgMs = Math.max(0, wallNow() - __tFillStart);
       publishBtn.click();
 
       // 散列发布无需提取即时博文链接：短确认是否有风控弹窗并关闭“抓取微博”遮罩后直接返回已提交
@@ -3271,9 +3280,32 @@ async function directPostToWeiboPlatform(task, isDryRun) {
 
       markPostStage("poll_result");
       const postPollStart = monoNow();
+      const __tPollStart = wallNow();
+      const persistCapturedResult = () => {
+        try {
+          if (!extractedUrl) return;
+          if (!isMultiTarget && targetSpecs.length === 1 && extractedEntries.some((entry) => entry.normNick) && !postUrlsByAccount[targetSpecs[0].raw]) {
+            return;
+          }
+          const payload = JSON.stringify({
+            submitToken: task.__submitToken || "",
+            postUrl: extractedUrl,
+            postUrlsByAccount,
+            postEntries: extractedEntries,
+            resolvedAccountMap: Object.keys(resolvedAccountMap).length ? resolvedAccountMap : undefined,
+            accountMatched,
+            imageCount: uploadedImageCount,
+            timings: { ...__t, pollLinkMs: Math.max(0, wallNow() - __tPollStart), totalMs: Math.max(0, wallNow() - __t.start) },
+            ts: Date.now(),
+          });
+          if (typeof sessionStorage !== "undefined") sessionStorage.setItem("__weiboSyncLastResult", payload);
+          if (typeof localStorage !== "undefined") localStorage.setItem("__weiboSyncLastResult", payload);
+        } catch (_) {}
+      };
       let postPollBudgetMs = 40000;
       for (let poll = 0; poll < maxPostPolls; poll++) {
         if (poll > 0 && (monoNow() - postPollStart >= postPollBudgetMs || monoNow() - scriptStart >= 110000)) break;
+        __t.pollRounds = poll + 1;
         await new Promise((r) => setTimeout(r, 500));
         try {
           const crawDlg = document.querySelector(".n-dialog.craw");
@@ -3330,6 +3362,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           } else if (!extractedUrl && (isMultiTarget || !hasAnyNamed)) {
             extractedUrl = extractedEntries[0].url;
           }
+          persistCapturedResult();
           if (!isMultiTarget) {
             if (!hasAnyNamed || firstTargetMapped) break;
           }
@@ -3392,6 +3425,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
               } else if (!extractedUrl) {
                 extractedUrl = modalUrl;
               }
+              persistCapturedResult();
               if ((!isMultiTarget && extractedUrl) || Object.keys(postUrlsByAccount).length >= targetSpecs.length) break;
             }
           }
@@ -3447,6 +3481,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         }
       }
 
+      __t.pollLinkMs = Math.max(0, wallNow() - __tPollStart);
       if (!isMultiTarget && targetSpecs.length === 1 && extractedEntries.some((entry) => entry.normNick) && !postUrlsByAccount[targetSpecs[0].raw]) {
         extractedUrl = "";
       }
@@ -3456,11 +3491,14 @@ async function directPostToWeiboPlatform(task, isDryRun) {
           ok: false,
           submitted: true,
           resolvedAccountMap: resolvedAccountMapOut,
+          timings: { ...__t, totalMs: Math.max(0, wallNow() - __t.start) },
           error: `已触发发布动作，但在 35 秒内未捕获到回执微博链接${lastPlatformNotice ? `（页面提示：${lastPlatformNotice}）` : ""}，请检查发稿中台弹窗提示（如频繁发送风控或敏感词提示）`,
         };
       }
 
-      // 关键修复：成功提取链接后，立即主动关闭“发布成功/复制链接”弹窗，避免下一条任务被弹窗遮罩阻断！
+      // 关键修复：先持久化本次已捕获的回执，再关闭结果弹窗并立即返回（不额外死等 250ms），避免中台关闭弹窗触发 #/post?t=... 刷新时吞掉刚取到的链接！
+      persistCapturedResult();
+      const __tCloseStart = wallNow();
       try {
         const rawResultModals = Array.from(document.querySelectorAll('.n-dialog, .n-modal, [role="dialog"], .n-modal-container'))
           .filter(isVisible);
@@ -3489,8 +3527,8 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         }
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
         window.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
-        await new Promise((r) => setTimeout(r, 250));
       } catch (_) {}
+      __t.closeModalMs = Math.max(0, wallNow() - __tCloseStart);
 
       markPostStage("done");
       return {
@@ -3503,6 +3541,7 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         submitted: true,
         accountMatched,
         imageCount: uploadedImageCount,
+        timings: { ...__t, totalMs: Math.max(0, wallNow() - __t.start) },
       };
     } finally {
       document.removeEventListener("copy", onCopyCapture, true);
@@ -4429,15 +4468,20 @@ async function directCopyPublishPageResult() {
   let partialSince = 0;
   let partialStableAttempts = 0;
   let lastPartialCount = 0;
+  const hasVisibleLoadingNode = () => {
+    const sel = ".publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading";
+    const list = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll(sel) || []) : [];
+    if (list.length > 0) return list.some(isNodeVisible);
+    const single = typeof document.querySelector === "function" ? document.querySelector(sel) : null;
+    return Boolean(single && isNodeVisible(single));
+  };
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0 && monoNow() - copyStart >= copyBudgetMs) break;
     const modelEntries = entriesFromPublishModel();
     const modelUrls = urlsFromPublishModel();
     const subResolvedMap = window.__weiboSyncSubmission?.resolvedAccountMap;
     const isMultiBatch = expectedBatchCount > 1;
-    const loadingElNow = Boolean(
-      document.querySelector(".publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading")
-    );
+    const loadingElNow = hasVisibleLoadingNode();
     const readyToReturnMulti = (entries, urlsCount) => {
       if (!isMultiBatch) return true;
       const gotCount = Math.max(new Set(entries.map((e) => e.url).filter(Boolean)).size, urlsCount);
@@ -4489,9 +4533,8 @@ async function directCopyPublishPageResult() {
       }
     } catch (_) {}
     const hasVisibleDlgNow = dialogsNow.some(isNodeVisible);
-    const hasLoadingNow = Boolean(
-      document.querySelector(".publish_model_loading, .post_footer_btn.n-button--loading, .n-button--loading, .n-base-loading")
-    ) || dialogsNow.some((d) => isNodeVisible(d) && /(?:正在发布|发布中|发送中)/.test(String(d.innerText || d.textContent || "")));
+    const hasLoadingNow = hasVisibleLoadingNode()
+      || dialogsNow.some((d) => isNodeVisible(d) && /(?:正在发布|发布中|发送中)/.test(String(d.innerText || d.textContent || "")));
     if (attempt >= maxAttempts - 5 && maxAttempts < 75 && (hasLoadingNow || hasVisibleDlgNow)) {
       maxAttempts = Math.min(maxAttempts + 15, 75);
       copyBudgetMs = Math.min(copyBudgetMs + 7000, 42000);
@@ -10547,8 +10590,16 @@ async function startPipeline(config, reservation = null) {
         } catch (_) {}
       }
 
+      const batchWallStart = Date.now();
+      let tImgFetchMs = 0;
+      let tVerifyMs = 0;
+      let tPagePrepMs = 0;
+      let tPostInjectMs = 0;
+      let tFallbackLinkMs = 0;
+
       // 准备配图物料数据 (同批次仅拉取 1 次)
       if (task.imgUrls && task.imgUrls.length > 0) {
+        const __tImgStart = Date.now();
         appendLog(`正在提取 [${taskDocName}] 第 ${task.row} 行的 ${task.imgUrls.length} 张配图物料...`, "info");
         if (currentDocTab && currentDocTab.id && batchItems.some((b) => (b.task.imgUrls || []).slice(0, 9).some((u) => String(u || "").startsWith("tdimg://")))) {
           await applyResolvedDriveUrlsToTasks(currentDocTab.id, taskDocUrl, batchItems.map((b) => b.task)).catch(() => {});
@@ -10594,6 +10645,7 @@ async function startPipeline(config, reservation = null) {
           throw new Error(`第 ${task.row} 行配图提取不完整 (${imagesData.length}/${expectedImages} 张)，已阻断发送以免丢图${missingPreview ? ` [${missingPreview}]` : ""}`);
         }
         appendLog(`第 ${task.row} 行配图就绪 (${imagesData.length}/${expectedImages} 张)`, "success");
+        tImgFetchMs += Math.max(0, Date.now() - __tImgStart);
       } else {
         task.imagesData = [];
       }
@@ -10609,11 +10661,13 @@ async function startPipeline(config, reservation = null) {
       });
 
       if (!taskDryRun && !previousReceipt) {
+        const __tVerifyStart = Date.now();
         try {
           const verifyRes = await verifyCurrentDocumentTasks(currentDocTab, batchItems, resolveAccountName, verifySession);
           if (verifyRes?.tabId && currentDocTab?.id !== verifyRes.tabId) {
             currentDocTab = { ...(currentDocTab || {}), id: verifyRes.tabId };
           }
+          tVerifyMs += Math.max(0, Date.now() - __tVerifyStart);
         } catch (verifyErr) {
           const vMsg = verifyErr?.message || String(verifyErr);
           for (const bItem of batchItems) {
@@ -10664,6 +10718,7 @@ async function startPipeline(config, reservation = null) {
 
       if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
       if (!previousReceipt) {
+        const __tPrepStart = Date.now();
         const justOpenedWeiboTab = await ensureInitialWeiboOpened(targetFlowUrl);
         await ensureWeiboTab(targetFlowUrl);
         if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
@@ -10708,6 +10763,7 @@ async function startPipeline(config, reservation = null) {
           if (effectiveSilent && weiboTab?.id) await syncAwakeTab(weiboTab.id, true);
           await new Promise((r) => setTimeout(r, 1200));
         }
+        tPagePrepMs += Math.max(0, Date.now() - __tPrepStart);
       }
       job.tabId = weiboTab && weiboTab.id ? weiboTab.id : null;
       if (config.__startedScheduleIds && typeof config.__startedScheduleIds.add === "function") {
@@ -10808,7 +10864,21 @@ async function startPipeline(config, reservation = null) {
                 };
                 const submitted = checkStore(typeof sessionStorage !== "undefined" ? sessionStorage : null)
                   || checkStore(typeof localStorage !== "undefined" ? localStorage : null);
-                if (submitted) return { submitted: true, stage: postStage };
+                const readCachedResult = (store) => {
+                  if (!store) return null;
+                  try {
+                    const raw = store.getItem("__weiboSyncLastResult");
+                    if (!raw) return null;
+                    const data = JSON.parse(raw);
+                    if (expectedToken && data && data.submitToken === expectedToken && (Date.now() - data.ts < 180000) && typeof data.postUrl === "string" && data.postUrl.trim()) {
+                      return data;
+                    }
+                  } catch (_) {}
+                  return null;
+                };
+                const cachedResult = readCachedResult(typeof sessionStorage !== "undefined" ? sessionStorage : null)
+                  || readCachedResult(typeof localStorage !== "undefined" ? localStorage : null);
+                if (submitted) return { submitted: true, stage: postStage, cachedResult: cachedResult || undefined };
                 if (readableStores === 0) return { submitted: null, unknown: true, reason: "no_storage", stage: postStage };
                 return { submitted: false, stage: postStage };
               } catch (_) {
@@ -10834,10 +10904,27 @@ async function startPipeline(config, reservation = null) {
         }
         return { errMsg, checkSubmitRes, lastTabDiag, loginRedirectUrl };
       };
-      const applySubmittedRecoveryResult = (errMsg) => {
+      const applySubmittedRecoveryResult = (errMsg, checkSubmitRes = null) => {
         if (taskForPost.scatterPublish) {
           appendLog("检测到发稿中台已提交散列发布（无需取链），跳过结果页与微博列表核对", "info");
           return { ok: true, postUrl: "", postUrlsByAccount: {}, postEntries: [], scatterPublish: true, skipLinkExtraction: true, dryRun: false, submitted: true, accountMatched: true };
+        }
+        const cached = checkSubmitRes?.cachedResult;
+        if (cached && typeof cached.postUrl === "string" && cached.postUrl.trim()) {
+          appendLog(`检测到发稿中台在提取链接后发生页面刷新，已直接恢复页内已捕获链接: ${cached.postUrl}`, "success");
+          return {
+            ok: true,
+            postUrl: cached.postUrl.trim(),
+            postUrlsByAccount: cached.postUrlsByAccount && typeof cached.postUrlsByAccount === "object" ? cached.postUrlsByAccount : {},
+            postEntries: Array.isArray(cached.postEntries) ? cached.postEntries : [],
+            resolvedAccountMap: cached.resolvedAccountMap,
+            dryRun: false,
+            submitted: true,
+            accountMatched: cached.accountMatched !== false,
+            imageCount: cached.imageCount || 0,
+            timings: cached.timings || null,
+            fromCachedResult: true,
+          };
         }
         appendLog(`检测到发稿中台在点击发布后发生页面跳转/刷新 (${errMsg})，留在当前页复制结果链接...`, "warn");
         return { ok: false, submitted: true, error: errMsg };
@@ -10858,6 +10945,7 @@ async function startPipeline(config, reservation = null) {
           );
         } else {
           // 注入前只读稳态预检：防呆 1~2 秒延迟 SSO 重定向或 Vue 懒加载未挂载导致正式脚本上下文被销毁
+          const __tProbeStart = Date.now();
           for (let probe = 0; probe < 6; probe++) {
             if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
             let readyRes = null;
@@ -10896,6 +10984,7 @@ async function startPipeline(config, reservation = null) {
             }
             await new Promise((r) => setTimeout(r, 800));
           }
+          tPagePrepMs += Math.max(0, Date.now() - __tProbeStart);
 
           if (!postRes) {
             if (job.aborted) throw new Error("流水线已手动取消，未提交本条发布");
@@ -10932,15 +11021,20 @@ async function startPipeline(config, reservation = null) {
               });
               contentSubmitted = true;
             }
-            postRes = await executeInTabDirect(
-              weiboTab.id,
-              directPostToWeiboPlatform,
-              [taskForPost, taskDryRun],
-              "MAIN",
-              platformUrl,
-              false,
-              () => job.aborted
-            );
+            const __tPostStart = Date.now();
+            try {
+              postRes = await executeInTabDirect(
+                weiboTab.id,
+                directPostToWeiboPlatform,
+                [taskForPost, taskDryRun],
+                "MAIN",
+                platformUrl,
+                false,
+                () => job.aborted
+              );
+            } finally {
+              tPostInjectMs += Math.max(0, Date.now() - __tPostStart);
+            }
           }
         }
       } catch (err) {
@@ -10979,7 +11073,7 @@ async function startPipeline(config, reservation = null) {
                 };
                 postErr = null;
               } else if (reopenInspect?.checkSubmitRes?.submitted) {
-                postRes = applySubmittedRecoveryResult(reopenMsg);
+                postRes = applySubmittedRecoveryResult(reopenMsg, reopenInspect.checkSubmitRes);
                 postErr = null;
               } else if (reopenInspect) {
                 const stInfo = reopenInspect.checkSubmitRes?.stage ? `, stage=${reopenInspect.checkSubmitRes.stage}` : "";
@@ -10998,7 +11092,7 @@ async function startPipeline(config, reservation = null) {
                 error: `发稿中台在注入期间已跳转至登录页（登录态可能已过期）[${loginRedirectUrl}]，请扫码登录后重试`,
               };
             } else if (checkSubmitRes && checkSubmitRes.submitted) {
-              postRes = applySubmittedRecoveryResult(errMsg);
+              postRes = applySubmittedRecoveryResult(errMsg, checkSubmitRes);
             } else if (checkSubmitRes && checkSubmitRes.submitted === false) {
               if (errMsg.includes("空结果") || errMsg.includes("Frame")) {
                 appendLog("检测到发稿中台页面刷新/跳转且未触发提交，正在等待页面就绪后重试一次...", "warn");
@@ -11069,7 +11163,7 @@ async function startPipeline(config, reservation = null) {
                 };
                 postErr = null;
               } else if (retryInspect?.checkSubmitRes?.submitted) {
-                postRes = applySubmittedRecoveryResult(retryMsg);
+                postRes = applySubmittedRecoveryResult(retryMsg, retryInspect.checkSubmitRes);
                 postErr = null;
               } else if (retryInspect) {
                 const stInfo = retryInspect.checkSubmitRes?.stage ? `, stage=${retryInspect.checkSubmitRes.stage}` : "";
@@ -11191,7 +11285,7 @@ async function startPipeline(config, reservation = null) {
                 };
                 postErr = null;
               } else if (pInspect?.checkSubmitRes?.submitted) {
-                postRes = applySubmittedRecoveryResult(pErrMsg);
+                postRes = applySubmittedRecoveryResult(pErrMsg, pInspect.checkSubmitRes);
                 postErr = null;
               } else if (pInspect) {
                 const stInfo = pInspect.checkSubmitRes?.stage ? `, stage=${pInspect.checkSubmitRes.stage}` : "";
@@ -11240,6 +11334,8 @@ async function startPipeline(config, reservation = null) {
       const isScatterMode = Boolean(task.scatterPublish || postRes?.scatterPublish || postRes?.skipLinkExtraction);
       // 关键兜底：如果未直接拿到 postUrl，且非演练模式、非首页投票模式、非散列发布（发博后弹窗未捕获或页面切到 #/wb-list）
       if (postRes?.submitted === true && (!postRes.ok || !postRes.postUrl) && !taskDryRun && !isPoll && !isScatterMode && weiboTab?.id) {
+        const __tFbStart = Date.now();
+        const prevPostTimings = postRes?.timings || null;
         appendLog("发稿中台已响应提交，留在当前发布结果页复制链接，不跳微博列表", "info");
         let copyErrDetail = "";
         let listErrDetail = "";
@@ -11345,6 +11441,7 @@ async function startPipeline(config, reservation = null) {
               fromRecovery: true,
               recoveryVerifiedAccount,
               recoverySource: recovered.source || "发布结果页",
+              timings: prevPostTimings,
             };
             appendLog(`已从【${recovered.source || "发布结果页"}】复制到链接: ${recovered.postUrl}`, "success");
           } else {
@@ -11353,11 +11450,14 @@ async function startPipeline(config, reservation = null) {
               ok: false,
               submitted: true,
               wbListFirstAcctExhausted,
+              timings: prevPostTimings,
               error: `已确认提交发布，但结果页与微博列表均未取到链接${diagParts ? `（${diagParts}）` : ""}，请手动核对补写，切勿重发`,
             };
           }
         } catch (recoverErr) {
           console.warn("找回回执链接异常:", recoverErr);
+        } finally {
+          tFallbackLinkMs += Math.max(0, Date.now() - __tFbStart);
         }
       }
 
@@ -11469,6 +11569,7 @@ async function startPipeline(config, reservation = null) {
         }
 
         if (!bItem.taskDryRun && weiboTab?.id) {
+          const __tAcctListStart = Date.now();
           const wbListUrl = "https://ai-publish-platform.weibo.com/#/wb-list";
           const curT = await chrome.tabs.get(weiboTab.id).catch(() => null);
           if (!curT) {
@@ -11519,11 +11620,13 @@ async function startPipeline(config, reservation = null) {
                   }
                 }
               }
+              tFallbackLinkMs += Math.max(0, Date.now() - __tAcctListStart);
               return String(recovered.postUrl);
             }
             if (recovered?.error) lastListErr = recovered.error;
             await new Promise((r) => setTimeout(r, 1000));
           }
+          tFallbackLinkMs += Math.max(0, Date.now() - __tAcctListStart);
           wbListNeedsReload = true;
           if (lastListErr) {
             lastBatchRecoveryDetail = lastListErr;
@@ -11860,6 +11963,29 @@ async function startPipeline(config, reservation = null) {
         }
 
         successCount++;
+      }
+
+      if (!isPoll && !previousReceipt) {
+        try {
+          const fmtSec = (ms) => `${(Math.max(0, Number(ms) || 0) / 1000).toFixed(1)}s`;
+          const pt = postRes?.timings;
+          const tParts = [];
+          if (tImgFetchMs >= 50) tParts.push(`拉图 ${fmtSec(tImgFetchMs)}`);
+          if (tVerifyMs >= 50) tParts.push(`复核 ${fmtSec(tVerifyMs)}`);
+          tParts.push(`备页/重载 ${fmtSec(tPagePrepMs)}`);
+          if (pt) {
+            if (pt.waitEditorMs >= 100) tParts.push(`等编辑框 ${fmtSec(pt.waitEditorMs)}`);
+            tParts.push(`选号 ${fmtSec(pt.selectAcctMs)}${pt.scannedTabs ? `(切${pt.scannedTabs}Tab)` : ""}`);
+            if (pt.fillImgMs >= 100) tParts.push(`填文/传图 ${fmtSec(pt.fillImgMs)}`);
+            tParts.push(`弹窗取链 ${fmtSec(pt.pollLinkMs)}${pt.pollRounds ? `(${pt.pollRounds}轮)` : ""}`);
+            if (pt.closeModalMs >= 50) tParts.push(`关弹窗 ${fmtSec(pt.closeModalMs)}`);
+          } else {
+            tParts.push(`发博脚本 ${fmtSec(tPostInjectMs)}`);
+          }
+          if (tFallbackLinkMs >= 50) tParts.push(`兜底取链 ${fmtSec(tFallbackLinkMs)}`);
+          tParts.push(`合计 ${fmtSec(Date.now() - batchWallStart)}`);
+          appendLog(`[耗时诊断] ${tParts.join(" | ")}`, "info");
+        } catch (_) {}
       }
 
       if (batchUrlFailures.length > 0) {
