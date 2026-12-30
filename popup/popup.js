@@ -4114,6 +4114,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       const isChecked = selectedSchedIds.has(t.id);
 
       const isFiring = t.status === "firing";
+      const localEditedMeta = (t.localOverrides && (t.localOverrides.account || t.localOverrides.content || t.localOverrides.imgUrls))
+        ? `<span class="sched-sub-meta" style="color:#B45309;background:#FEF3C7;border:1px solid #FDE68A;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:600;" title="已在插件中修改，发布将以插件内容为准（不改动云文档原文，仅回写链接）">已本地修改</span>`
+        : "";
       const fullFireTime = String(t.fireAtTime || "").trim();
       const shortFireTime = fullFireTime.replace(/^\d{4}[/-]/, "").replace(/:\d{2}$/, "");
       const timeParts = shortFireTime.split(/\s+/);
@@ -4129,6 +4132,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           <div class="sched-card-header">
             <div class="sched-card-left-meta">
               <span class="sched-acct-name">${escapeHtml(t.account || "默认账号")}</span>
+              ${localEditedMeta}
               ${pollMeta}
               ${imgMeta}
             </div>

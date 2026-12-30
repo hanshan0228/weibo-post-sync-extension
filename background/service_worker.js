@@ -9701,12 +9701,19 @@ async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName
         } catch (_) {}
         return s;
       };
+      const localOverrides = (item.task.localOverrides && typeof item.task.localOverrides === "object")
+        ? item.task.localOverrides
+        : null;
       const currentImages = Array.isArray(current?.imgUrls) ? current.imgUrls.slice(0, 9) : [];
-      const taskImages = Array.isArray(item.task.imgUrls) ? item.task.imgUrls.slice(0, 9) : [];
+      const taskImages = (localOverrides?.imgUrls && Array.isArray(item.task.originalImgUrls))
+        ? item.task.originalImgUrls.slice(0, 9)
+        : (Array.isArray(item.task.imgUrls) ? item.task.imgUrls.slice(0, 9) : []);
       const normDocContent = (val) => String(val || "").replace(/\r\n/g, "\n").trim();
-      const expectedRawContent = (item.task.poll && item.task.writeSnapshot?.content)
-        ? item.task.writeSnapshot.content
-        : item.task.content;
+      const expectedRawContent = localOverrides?.content
+        ? (item.task.writeSnapshot?.content ?? item.task.originalContent ?? item.task.content)
+        : ((item.task.poll && item.task.writeSnapshot?.content)
+          ? item.task.writeSnapshot.content
+          : item.task.content);
       const curContentNorm = normDocContent(current?.content);
       const expContentNorm = normDocContent(expectedRawContent);
       const pollBodyMatch = Boolean(
@@ -9715,11 +9722,15 @@ async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName
         Array.isArray(item.task.poll.options) &&
         item.task.poll.options.length >= 2 &&
         !item.task.writeSnapshot?.content &&
+        !localOverrides?.content &&
         curContentNorm.startsWith(expContentNorm)
       );
       const contentChanged = Boolean(current) && curContentNorm !== expContentNorm && !pollBodyMatch;
       const currentAcctResolved = current ? resolveAccountName(current.account) : "";
-      const accountChanged = Boolean(current) && currentAcctResolved !== item.resolvedAccount;
+      const expectedAcctResolved = localOverrides?.account
+        ? resolveAccountName(item.task.writeSnapshot?.account ?? item.task.originalAccount ?? item.task.account)
+        : item.resolvedAccount;
+      const accountChanged = Boolean(current) && currentAcctResolved !== expectedAcctResolved;
       const imagesChanged = Boolean(current) && (
         currentImages.length !== taskImages.length ||
         currentImages.some((url, index) => normImgKey(url) !== normImgKey(taskImages[index]))
@@ -9740,7 +9751,7 @@ async function verifyCurrentDocumentTasks(docTab, batchItems, resolveAccountName
           : contentChanged
             ? contentDiffDetail
             : accountChanged
-              ? `账号已变化：文档为「${currentAcctResolved || "空"}」，任务为「${item.resolvedAccount || "空"}」`
+              ? `账号已变化：文档为「${currentAcctResolved || "空"}」，任务为「${expectedAcctResolved || "空"}」`
               : "配图数量或链接已变化";
         throw new Error(`文档第 ${item.task.row} 行的正文、账号或链接状态已变化（${reason}），请重新扫描；未提交发布`);
       }
@@ -14936,12 +14947,57 @@ async function handleUpdateScheduleTask(taskId, updates) {
     if (!current) throw new Error("未找到要修改的定时任务");
     if (current.status === "firing") throw new Error("任务正在发布中，不能编辑");
     if (current.status === "done") throw new Error("任务已完成，不能重新排程发布");
+    const isDocLinked = Boolean(current.docUrl && current.targetCell && current.targetCell !== "-");
+    const normEditText = (v) => String(v || "").replace(/\r\n/g, "\n").trim();
+    const nextAccount = "account" in updates ? updates.account.trim() : current.account;
+    const nextContent = "content" in updates ? updates.content.trim() : current.content;
+    let overridePatch = {};
+    if (isDocLinked) {
+      const nextOverrides = (current.localOverrides && typeof current.localOverrides === "object")
+        ? { ...current.localOverrides }
+        : {};
+      const origAccount = current.writeSnapshot && typeof current.writeSnapshot.account === "string"
+        ? current.writeSnapshot.account.trim()
+        : String(current.originalAccount ?? current.account ?? "").trim();
+      const origContent = current.writeSnapshot && typeof current.writeSnapshot.content === "string"
+        ? normEditText(current.writeSnapshot.content)
+        : normEditText(current.originalContent ?? current.content);
+      const origImgUrls = Array.isArray(current.originalImgUrls)
+        ? current.originalImgUrls
+        : (Array.isArray(current.imgUrls) ? current.imgUrls : []);
+
+      if ("account" in updates) {
+        const curAcctTrim = String(current.account || "").trim();
+        if (nextAccount === origAccount) delete nextOverrides.account;
+        else if (nextAccount !== curAcctTrim) nextOverrides.account = true;
+      }
+      if ("content" in updates) {
+        const nextContentNorm = normEditText(nextContent);
+        const curContentNorm = normEditText(current.content);
+        if (nextContentNorm === origContent) delete nextOverrides.content;
+        else if (nextContentNorm !== curContentNorm) nextOverrides.content = true;
+      }
+      if (sanitizedImgUrls !== null) {
+        const imgsDiff = sanitizedImgUrls.length !== origImgUrls.length
+          || sanitizedImgUrls.some((u, idx) => String(u || "") !== String(origImgUrls[idx] || ""));
+        if (imgsDiff) nextOverrides.imgUrls = true;
+        else delete nextOverrides.imgUrls;
+      }
+      const hasAnyOverride = Boolean(nextOverrides.account || nextOverrides.content || nextOverrides.imgUrls);
+      overridePatch = {
+        localOverrides: hasAnyOverride ? nextOverrides : null,
+        ...(!current.writeSnapshot && nextOverrides.account && current.originalAccount == null ? { originalAccount: String(current.account || "").trim() } : {}),
+        ...(!current.writeSnapshot && nextOverrides.content && current.originalContent == null ? { originalContent: String(current.content || "") } : {}),
+        ...(nextOverrides.imgUrls && !Array.isArray(current.originalImgUrls) ? { originalImgUrls: [...origImgUrls] } : {}),
+      };
+    }
     const next = { ...current,
-      ...("account" in updates ? { account: updates.account.trim() } : {}),
-      ...("content" in updates ? { content: updates.content.trim() } : {}),
+      ...("account" in updates ? { account: nextAccount } : {}),
+      ...("content" in updates ? { content: nextContent } : {}),
       ...("dryRun" in updates ? { dryRun: updates.dryRun } : {}),
       ...(sanitizedImgUrls !== null ? { imgUrls: sanitizedImgUrls } : {}),
       ...("poll" in updates ? { poll: updates.poll } : {}),
+      ...overridePatch,
       ...(rescheduled ? { fireAtTimestamp: updates.fireAtTimestamp,
         fireAtTime: updates.fireAtTime || new Date(updates.fireAtTimestamp).toLocaleString(),
         status: "pending", queuedImmediate: false, error: "", firingAt: 0, completedAt: 0, resolvedAt: 0 } : {}) };
