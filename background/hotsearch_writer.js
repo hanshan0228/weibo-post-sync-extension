@@ -1388,16 +1388,70 @@ function isFastCropResultComplete(raw) {
   return Boolean(raw.topic && raw.host && (raw.board_type || raw.has_rising));
 }
 
+function detectSuspectTopicOcr(ocrLines, topic) {
+  const stem = cleanHotsearchStem(topic);
+  if (!stem || !Array.isArray(ocrLines) || ocrLines.length === 0) return null;
+  const compactStem = stem.replace(/\s+/g, "");
+  const matched = [];
+  for (const item of ocrLines) {
+    if (!item || typeof item !== "object") continue;
+    const rawText = String(item.text || "").replace(/\s+/g, "");
+    if (!rawText) continue;
+    const normalizedText = rawText.replace(/＃/g, "#");
+    const isHit = normalizedText.includes(`#${compactStem}#`)
+      || normalizedText.includes(compactStem)
+      || (compactStem.length >= 6 && normalizedText.includes(`#${compactStem.slice(0, 6)}`));
+    if (isHit) matched.push(item);
+  }
+  if (matched.length === 0) return null;
+
+  // 若同一话题出现多处（如顶部搜索框 + 下方清晰正文），只要存在至少一条完全清晰的高置信命中，则不误报
+  const isLineSuspect = (line) => {
+    const minChar = Number.isFinite(Number(line.minCharScore)) ? Number(line.minCharScore) : 1;
+    const minBlank = Number.isFinite(Number(line.minInnerBlankScore)) ? Number(line.minInnerBlankScore) : 1;
+    const drops = Number.isFinite(Number(line.suspectDrops)) ? Number(line.suspectDrops) : 0;
+    return minChar < 0.65 || drops > 0 || minBlank < 0.78;
+  };
+  const suspectLines = matched.filter(isLineSuspect);
+  if (suspectLines.length === 0 || suspectLines.length < matched.length) return null;
+
+  let worstChar = 1;
+  let worstBlank = 1;
+  let maxDrops = 0;
+  for (const line of suspectLines) {
+    const minChar = Number.isFinite(Number(line.minCharScore)) ? Number(line.minCharScore) : 1;
+    const minBlank = Number.isFinite(Number(line.minInnerBlankScore)) ? Number(line.minInnerBlankScore) : 1;
+    const drops = Number.isFinite(Number(line.suspectDrops)) ? Number(line.suspectDrops) : 0;
+    if (minChar < worstChar) worstChar = minChar;
+    if (minBlank < worstBlank) worstBlank = minBlank;
+    if (drops > maxDrops) maxDrops = drops;
+  }
+  const reasons = [];
+  if (maxDrops > 0 || worstBlank < 0.78) {
+    reasons.push(`疑似吞字(blank=${worstBlank.toFixed(2)})`);
+  }
+  if (worstChar < 0.65) {
+    reasons.push(`单字低置信(${worstChar.toFixed(2)})`);
+  }
+  return {
+    reason: reasons.join("、") || "话题行置信度异常",
+    minCharScore: worstChar,
+    minInnerBlankScore: worstBlank,
+    suspectDrops: maxDrops,
+  };
+}
+
 async function recognizeHotsearchImage(imageDataUrl, config) {
   const cfg = normalizeHotsearchConfig(config);
   const timeoutMs = cfg.timeoutMs || 25000;
   const ocrMode = cfg.ocrMode || "local_only";
 
   let localErrorMsg = "";
+  let localFallbackResult = null;
   if (ocrMode === "local_first" || ocrMode === "local_only") {
     let ocrLines = null;
     try {
-      // 极速通道：竖屏长截图先裁上半区 52% 识别；仅当核心字段全部完整时采纳，否则无缝回退全图
+      // 极速通道：竖屏长截图先裁上半区 52% 识别；仅当核心字段全部完整且无疑似漏字时采纳，否则无缝回退全图
       const topCropUrl = await cropTopRegionForFastOcr(imageDataUrl, 0.52);
       if (topCropUrl) {
         try {
@@ -1405,12 +1459,16 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
           const fastRaw = parseHotsearchOcrLines(fastLines);
           if (isFastCropResultComplete(fastRaw)) {
             buildHotsearchRow(fastRaw, { business: cfg.businessDefault });
-            return {
-              raw: fastRaw,
-              providerName: "本地离线 OCR(极速)",
-              model: "PP-OCRv4(本地免费)",
-              usedFallback: false,
-            };
+            const fastTopic = fastRaw.notice ? fastRaw.notice_topic : fastRaw.topic;
+            const fastSuspect = detectSuspectTopicOcr(fastLines, fastTopic);
+            if (!fastSuspect) {
+              return {
+                raw: fastRaw,
+                providerName: "本地离线 OCR(极速)",
+                model: "PP-OCRv4(本地免费)",
+                usedFallback: false,
+              };
+            }
           }
         } catch (_) {
           // 上半区未完整命中时静默回退全图 OCR，不影响识别正确性
@@ -1421,12 +1479,25 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
       const raw = parseHotsearchOcrLines(ocrLines);
       // 预校验必须能产出合法话题与榜单类型（实时/热搜），否则视作本地未识别完整
       buildHotsearchRow(raw, { business: cfg.businessDefault });
-      return {
+      const localTopic = raw.notice ? raw.notice_topic : raw.topic;
+      const suspect = detectSuspectTopicOcr(ocrLines, localTopic);
+      const localResult = {
         raw,
         providerName: "本地离线 OCR",
         model: "PP-OCRv4(本地免费)",
         usedFallback: false,
+        ...(suspect ? { suspectWarning: `本地OCR话题行${suspect.reason}，请核对` } : {}),
       };
+      if (!suspect) {
+        return localResult;
+      }
+      if (ocrMode === "local_only") {
+        hotsearchLog(`⚠️ 话题 ${localTopic || ""} ${suspect.reason}，当前为纯本地模式，建议人工核对或切「本地优先+云端兜底」`, "warn");
+        return localResult;
+      }
+      localFallbackResult = localResult;
+      localErrorMsg = `话题行${suspect.reason}`;
+      hotsearchLog(`本地 OCR 话题 ${localTopic || ""} 疑似漏字/错字 (${suspect.reason})，自动切换云端模型 [${cfg.primary.model}] 复核`, "warn");
     } catch (localErr) {
       const preview = Array.isArray(ocrLines) && ocrLines.length > 0
         ? ` [OCR片段: ${ocrLines.slice(0, 6).map((l) => (typeof l === "string" ? l : l?.text || "")).filter(Boolean).join(" / ").slice(0, 90)}]`
@@ -1448,12 +1519,16 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
       raw,
       providerName: cfg.primary.name || "主模型",
       model: cfg.primary.model,
-      usedFallback: false,
+      usedFallback: Boolean(localFallbackResult),
     };
   } catch (primaryErr) {
     const fb = cfg.fallback;
     const prefix = localErrorMsg ? `本地OCR(${localErrorMsg})；` : "";
     if (!fb || !fb.enabled || !fb.apiBase || !fb.apiKey || !fb.model) {
+      if (localFallbackResult) {
+        hotsearchLog(`云端复核失败 (${primaryErr.message})，保留本地 OCR 结果并标记疑似漏字告警`, "warn");
+        return localFallbackResult;
+      }
       throw new Error(`${prefix}${primaryErr.message}`);
     }
     hotsearchLog(`主模型 [${cfg.primary.model}] 识别失败 (${primaryErr.message})，自动切换兜底模型 [${fb.model}]`, "warn");
@@ -1467,6 +1542,10 @@ async function recognizeHotsearchImage(imageDataUrl, config) {
         primaryError: primaryErr.message,
       };
     } catch (fbErr) {
+      if (localFallbackResult) {
+        hotsearchLog(`主/兜底云端复核均失败 (${fbErr.message})，保留本地 OCR 结果并标记疑似漏字告警`, "warn");
+        return localFallbackResult;
+      }
       throw new Error(`${prefix}主模型失败: ${primaryErr.message}；兜底模型失败: ${fbErr.message}`);
     }
   }
@@ -2551,6 +2630,7 @@ async function processHotsearchImageTask(payload = {}) {
         providerName: rec.providerName,
         model: rec.model,
         usedFallback: rec.usedFallback,
+        suspectWarning: rec.suspectWarning || "",
         elapsedMs: Date.now() - startedAt,
         createdAt: Date.now(),
         error: "",
@@ -2937,6 +3017,7 @@ if (typeof module !== "undefined" && module.exports) {
     findMatchingHotsearchTopicRow,
     callVisionEndpoint,
     parseHotsearchOcrLines,
+    detectSuspectTopicOcr,
     isFastCropResultComplete,
     recognizeHotsearchImage,
     fetchHotsearchModels,

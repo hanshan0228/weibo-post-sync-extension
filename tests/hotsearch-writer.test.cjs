@@ -1069,3 +1069,122 @@ test("数据详情页不把「话题分类 社会」误判为榜单，强制回�
   assert.equal(fullParsed.board_type, "科技");
   assert.equal(fullParsed.has_hotsearch, true);
 });
+
+test("detectSuspectTopicOcr 精准捕捉 CTC 吞字与低置信单字，不误报清晰话题及非话题低置信行", () => {
+  // 1. 吞字场景（如 飙 被吞为 blank=0.514）
+  const swallowed = hw.detectSuspectTopicOcr([
+    { text: "#广东多人持长棍深夜车#", score: 0.985, minCharScore: 0.96, minInnerBlankScore: 0.514, suspectDrops: 1 },
+    { text: "主持人 新浪热点", score: 0.99, minCharScore: 0.98, minInnerBlankScore: 0.999, suspectDrops: 0 },
+  ], "#广东多人持长棍深夜车#");
+  assert.ok(swallowed, "应检出 CTC 吞字异常");
+  assert.match(swallowed.reason, /疑似吞字/);
+
+  // 2. 错字低置信场景（如 飙 错认成 钢，minCharScore=0.365）
+  const misread = hw.detectSuspectTopicOcr([
+    { text: "#广东多人持长棍深夜钢车#", score: 0.94, minCharScore: 0.365, minInnerBlankScore: 0.997, suspectDrops: 0 },
+  ], "#广东多人持长棍深夜钢车#");
+  assert.ok(misread, "应检出单字低置信异常");
+  assert.match(misread.reason, /单字低置信/);
+
+  // 3. 清晰话题行 + 无关雷达图低置信行 -> 不误报
+  const clean = hw.detectSuspectTopicOcr([
+    { text: "#如何看待美顺与长生价值观争议#", score: 0.99, minCharScore: 0.893, minInnerBlankScore: 0.999, suspectDrops: 0 },
+    { text: "领域关注度超过99%同类", score: 0.72, minCharScore: 0.31, minInnerBlankScore: 0.42, suspectDrops: 2 },
+  ], "#如何看待美顺与长生价值观争议#");
+  assert.equal(clean, null);
+
+  // 4. 顶部搜索框低置信但正文存在清晰完整话题 -> 不误报
+  const crossVerified = hw.detectSuspectTopicOcr([
+    { text: "#广东多人持长棍深夜飙车#", score: 0.88, minCharScore: 0.52, minInnerBlankScore: 0.95, suspectDrops: 0 },
+    { text: "#广东多人持长棍深夜飙车# 警方通报", score: 0.99, minCharScore: 0.95, minInnerBlankScore: 0.995, suspectDrops: 0 },
+  ], "#广东多人持长棍深夜飙车#");
+  assert.equal(crossVerified, null);
+});
+
+test("recognizeHotsearchImage 在 local_first 模式下遇疑似漏字自动调云端复核，云端失败时降级保留本地结果并告警", async () => {
+  const suspectLines = [
+    { text: "数据详情", frame: { left: 360, top: 130, width: 180, height: 40 }, minCharScore: 0.99, minInnerBlankScore: 0.999, suspectDrops: 0 },
+    { text: "#广东多人持长棍深夜车#", frame: { left: 130, top: 240, width: 490, height: 40 }, minCharScore: 0.96, minInnerBlankScore: 0.514, suspectDrops: 1 },
+    { text: "主持人 新浪热点", frame: { left: 50, top: 660, width: 320, height: 40 }, minCharScore: 0.99, minInnerBlankScore: 0.999, suspectDrops: 0 },
+    { text: "热搜记录", frame: { left: 50, top: 1010, width: 180, height: 40 }, minCharScore: 0.99, minInnerBlankScore: 0.999, suspectDrops: 0 },
+    { text: "社会榜最高位置 第19位", frame: { left: 120, top: 1120, width: 280, height: 40 }, minCharScore: 0.99, minInnerBlankScore: 0.999, suspectDrops: 0 },
+  ];
+  const prevChrome = global.chrome;
+  const prevFetch = global.fetch;
+  try {
+    global.chrome = {
+      offscreen: {
+        createDocument: async () => {},
+        hasDocument: async () => true,
+        closeDocument: async () => {},
+      },
+      runtime: {
+        getURL: (p) => `chrome-extension://mock/${p}`,
+        getContexts: async () => [{ contextType: "OFFSCREEN_DOCUMENT", documentUrl: "chrome-extension://mock/offscreen/ocr_offscreen.html" }],
+        sendMessage: async (msg) => {
+          if (msg?.action === "OFFSCREEN_RUN_LOCAL_OCR") {
+            return { ok: true, lines: suspectLines };
+          }
+          return { ok: true, ready: true };
+        },
+        lastError: null,
+      },
+    };
+    let fetchCalled = 0;
+    const cloudPayload = JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({
+        topic: "#广东多人持长棍深夜飙车#",
+        board_type: "社会",
+        host: "新浪热点",
+        has_rising: false,
+        has_hotsearch: true,
+        notice: false,
+      }) } }],
+    });
+    global.fetch = async () => {
+      fetchCalled += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => cloudPayload,
+        json: async () => JSON.parse(cloudPayload),
+      };
+    };
+
+    // 1. local_first: 自动触发云端复核，补全 飙 字
+    const resCloud = await hw.recognizeHotsearchImage("data:image/jpeg;base64,AA==", {
+      ocrMode: "local_first",
+      primary: { name: "测试视觉", apiBase: "https://mock.local/v1", apiKey: "k", model: "qwen3-vl-plus" },
+      fallback: { enabled: false },
+    });
+    assert.equal(fetchCalled, 1);
+    assert.equal(resCloud.raw.topic, "#广东多人持长棍深夜飙车#");
+    assert.equal(resCloud.usedFallback, true);
+    assert.equal(resCloud.suspectWarning, undefined);
+
+    // 2. local_first 且云端不可用: 优雅降级保留本地结果并带 suspectWarning
+    global.fetch = async () => ({ ok: false, status: 500, text: async () => "server err" });
+    const resDegraded = await hw.recognizeHotsearchImage("data:image/jpeg;base64,AA==", {
+      ocrMode: "local_first",
+      primary: { name: "测试视觉", apiBase: "https://mock.local/v1", apiKey: "k", model: "qwen3-vl-plus" },
+      fallback: { enabled: false },
+    });
+    assert.equal(resDegraded.raw.topic, "#广东多人持长棍深夜车#");
+    assert.match(String(resDegraded.suspectWarning || ""), /疑似吞字/);
+
+    // 3. local_only: 不调用云端，离线完成并标记 suspectWarning
+    fetchCalled = 0;
+    global.fetch = async () => { fetchCalled += 1; throw new Error("should not call cloud"); };
+    const resLocalOnly = await hw.recognizeHotsearchImage("data:image/jpeg;base64,AA==", {
+      ocrMode: "local_only",
+    });
+    assert.equal(fetchCalled, 0);
+    assert.equal(resLocalOnly.raw.topic, "#广东多人持长棍深夜车#");
+    assert.match(String(resLocalOnly.suspectWarning || ""), /疑似吞字/);
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFetch === undefined) delete global.fetch;
+    else global.fetch = prevFetch;
+  }
+});

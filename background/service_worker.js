@@ -3064,8 +3064,10 @@ async function directPostToWeiboPlatform(task, isDryRun) {
         const scatterAllowConfirmRe = /确认发布|是否发布|确定发布|继续发布|仍要发布|确认发送|是否发送|确定发送|继续发送|仍要发送|是否继续(?:发布|发送)?|点击[【\[“"' ]*(?:确认|确定)[】\]”"' ]*继续/;
         const scatterHardBlockRe = /禁止继续|无法继续|不可继续|不允许继续|已拦截/;
         const scatterStart = monoNow();
-        for (let sp = 0; sp < 20; sp++) {
-          if (sp > 0 && monoNow() - scatterStart >= 10000) break;
+        let scatterCalmRoundsAfterClick = 0;
+        let scatterClickedEver = false;
+        for (let sp = 0; sp < 36; sp++) {
+          if (sp > 0 && monoNow() - scatterStart >= 15000) break;
           await new Promise((r) => setTimeout(r, 350));
           const scatterCancelled = isJobCancelled();
           try {
@@ -3129,13 +3131,32 @@ async function directPostToWeiboPlatform(task, isDryRun) {
               scatterClickedSigs.add(sig);
               btn.click();
               clickedThisRound = true;
+              scatterClickedEver = true;
+              scatterCalmRoundsAfterClick = 0;
               await new Promise((r) => setTimeout(r, 300));
               break;
             }
             if (clickedThisRound) break;
           }
           if (scatterCancelled) break;
-          if (!clickedThisRound && sp >= 5 && scatterModals.length === 0) break;
+          const scatterLoadingNow = Boolean(
+            publishBtn.disabled ||
+            publishBtn.classList?.contains?.("n-button--loading") ||
+            Array.from(document.querySelectorAll(".post_footer_btn.n-button--loading, .n-button--loading, .publish_model_loading, .n-base-loading")).some(isVisible)
+          );
+          const hasSuccessToast = Array.from(document.querySelectorAll(".n-message--success, .n-alert--success"))
+            .filter(isVisible)
+            .some((el) => /发布成功|提交成功|发送成功|散列/.test(String(el.innerText || el.textContent || "")));
+          const hasPublishModel = Boolean(document.querySelector(".publish_model"));
+          if (!clickedThisRound && scatterModals.length === 0 && !scatterLoadingNow) {
+            if (hasSuccessToast || hasPublishModel) break;
+            if (scatterClickedEver) {
+              scatterCalmRoundsAfterClick += 1;
+              if (scatterCalmRoundsAfterClick >= 3) break;
+            } else if (sp >= 11) {
+              break;
+            }
+          }
         }
         return {
           ok: true,
@@ -8572,6 +8593,26 @@ function buildCanonicalWeiboUrlFromStatus(statusObj, fallbackId = "") {
   return "";
 }
 
+function extractWeiboVisibleInfo(statusObj) {
+  if (!statusObj || typeof statusObj !== "object") {
+    return { visibleType: null, visibleListId: 0 };
+  }
+  const v = statusObj.visible;
+  if (v && typeof v === "object") {
+    const t = v.type != null && v.type !== "" ? Number(v.type) : null;
+    const listId = v.list_id != null && v.list_id !== "" ? Number(v.list_id) : 0;
+    return {
+      visibleType: Number.isFinite(t) ? t : null,
+      visibleListId: Number.isFinite(listId) ? listId : 0,
+    };
+  }
+  if (v != null && v !== "") {
+    const t = Number(v);
+    return { visibleType: Number.isFinite(t) ? t : null, visibleListId: 0 };
+  }
+  return { visibleType: null, visibleListId: 0 };
+}
+
 async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
   const candidates = Array.from(new Set([String(idOrBid || "").trim(), String(fallbackId || "").trim()].filter(Boolean)));
   if (!candidates.length) return null;
@@ -8632,7 +8673,10 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
               imageUrls = extractImagesFromStatusObj(data.retweeted_status);
             }
           }
-          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, videoShortUrl, isVote, weiboUrl, pollInfo };
+          const author = String(data.user?.screen_name || "").trim();
+          const isRetweet = Boolean(data.retweeted_status && typeof data.retweeted_status === "object");
+          const { visibleType, visibleListId } = extractWeiboVisibleInfo(data);
+          return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, videoShortUrl, isVote, weiboUrl, pollInfo, author, isRetweet, visibleType, visibleListId };
         }
       }
     } catch (_) {}
@@ -8676,7 +8720,10 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
           imageUrls = dedupeBridgeImageUrls(mData.retweeted_status.pics.map((p) => p?.large?.url || p?.url || "").filter(Boolean));
         }
       }
-      return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, isVote, weiboUrl, pollInfo };
+      const author = String(mData.user?.screen_name || "").trim();
+      const isRetweet = Boolean(mData.retweeted_status && typeof mData.retweeted_status === "object");
+      const { visibleType, visibleListId } = extractWeiboVisibleInfo(mData);
+      return { textRaw, retweetTextRaw, imageUrls, isVideo: outerIsVideo, isVote, weiboUrl, pollInfo, author, isRetweet, visibleType, visibleListId };
     } catch (_) {}
   }
   return null;
@@ -9117,6 +9164,840 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
     preservedAccounts: existingAccounts.length,
     popupOpened,
   };
+}
+
+// ─────────────────────────────────────────────────────────────
+// PC 微博网页版发博自动散列直发（仅监听指定源账号如「新浪热点」，复用快捷直发分组与散列链路）
+// ─────────────────────────────────────────────────────────────
+const DEFAULT_AUTO_RELAY_CONFIG = {
+  enabled: false,
+  sourceAccount: "新浪热点",
+  presetId: "",
+  mode: "countdown", // "countdown" | "instant" | "manual"
+  delaySec: 8,
+};
+const AUTO_RELAY_SEEN_KEY = "__autoRelaySeenIds__";
+const AUTO_RELAY_MUTED_TOPICS_KEY = "__autoRelayMutedTopics__";
+const AUTO_RELAY_SENT_TOPICS_KEY = "__autoRelaySentTopics__";
+const AUTO_RELAY_MUTED_TOPIC_TTL_MS = 24 * 60 * 60 * 1000;
+const AUTO_RELAY_SENT_TOPIC_TTL_MS = 24 * 60 * 60 * 1000;
+const AUTO_RELAY_MUTED_TOPIC_LIMIT = 100;
+const AUTO_RELAY_SENT_TOPIC_LIMIT = 200;
+const pendingAutoRelays = new Map();
+let autoRelaySeenQueue = Promise.resolve();
+let autoRelayMutedTopicQueue = Promise.resolve();
+let autoRelaySentTopicQueue = Promise.resolve();
+
+function normalizeAutoRelayConfig(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const validModes = new Set(["countdown", "instant", "manual"]);
+  const mode = validModes.has(src.mode) ? src.mode : DEFAULT_AUTO_RELAY_CONFIG.mode;
+  const rawDelay = Number(src.delaySec);
+  const delaySec = Number.isFinite(rawDelay) ? Math.max(3, Math.min(30, Math.round(rawDelay))) : DEFAULT_AUTO_RELAY_CONFIG.delaySec;
+  return {
+    enabled: Boolean(src.enabled),
+    sourceAccount: String(src.sourceAccount || DEFAULT_AUTO_RELAY_CONFIG.sourceAccount).trim() || DEFAULT_AUTO_RELAY_CONFIG.sourceAccount,
+    presetId: String(src.presetId || "").trim(),
+    mode,
+    delaySec,
+  };
+}
+
+function resolveAutoRelayPresets(rawPresets, disabledAccounts, sourceAccount) {
+  const disabledSet = new Set(
+    (Array.isArray(disabledAccounts) ? disabledAccounts : [])
+      .map((a) => String(a || "").replace(/\s+/g, "").toLowerCase())
+      .filter(Boolean)
+  );
+  const sourceNorm = String(sourceAccount || "").replace(/\s+/g, "").toLowerCase();
+  const out = [];
+  for (const preset of (Array.isArray(rawPresets) ? rawPresets : [])) {
+    if (!preset || !preset.name || !Array.isArray(preset.accounts)) continue;
+    const seen = new Set();
+    const accounts = [];
+    for (const rawAcct of preset.accounts) {
+      const acct = String(rawAcct || "").trim();
+      const norm = acct.replace(/\s+/g, "").toLowerCase();
+      if (!acct || !norm || norm === sourceNorm || disabledSet.has(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+      accounts.push(acct);
+    }
+    if (accounts.length === 0) continue;
+    out.push({
+      id: String(preset.id || preset.name),
+      name: String(preset.name),
+      accounts,
+      count: accounts.length,
+    });
+  }
+  return out;
+}
+
+function prunePendingAutoRelays(now = Date.now()) {
+  for (const [k, v] of pendingAutoRelays.entries()) {
+    if (!v || now - Number(v.createdAt || 0) > 5 * 60 * 1000) {
+      pendingAutoRelays.delete(k);
+    }
+  }
+  while (pendingAutoRelays.size > 20) {
+    const oldestKey = pendingAutoRelays.keys().next().value;
+    if (!oldestKey) break;
+    pendingAutoRelays.delete(oldestKey);
+  }
+}
+
+async function claimAutoRelaySeenKey(seenKey) {
+  const key = String(seenKey || "").trim();
+  if (!key) return false;
+  let claimed = false;
+  autoRelaySeenQueue = autoRelaySeenQueue.then(async () => {
+    const stored = await chrome.storage.local.get([AUTO_RELAY_SEEN_KEY]).catch(() => ({}));
+    const list = Array.isArray(stored?.[AUTO_RELAY_SEEN_KEY]) ? stored[AUTO_RELAY_SEEN_KEY] : [];
+    if (list.includes(key)) {
+      claimed = false;
+      return;
+    }
+    const next = [key, ...list].slice(0, 100);
+    await chrome.storage.local.set({ [AUTO_RELAY_SEEN_KEY]: next }).catch(() => {});
+    claimed = true;
+  }).catch(() => {});
+  await autoRelaySeenQueue;
+  return claimed;
+}
+
+async function dispatchAutoRelayScatter({ content, imgUrls, accounts, presetName, silentMode = true }) {
+  await stateReady;
+  const nowTs = Date.now();
+  const cleanAccounts = Array.isArray(accounts) ? accounts.filter(Boolean) : [];
+  if (!cleanAccounts.length) {
+    throw new Error(`分组「${presetName || "未命名"}」剔除源账号后无可用目标账号`);
+  }
+  const tasks = cleanAccounts.map((acct, idx) => ({
+    id: `ar_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+    row: idx + 1,
+    account: acct,
+    content,
+    targetCell: "-",
+    docId: "auto_relay",
+    docName: `自动散列(${presetName || "分组"})`,
+    docUrl: "",
+    targetSheetId: "",
+    poll: null,
+    repostUrl: "",
+    commentOriginal: false,
+    scatterPublish: true,
+    publishFirstSolo: false,
+    imgUrls: Array.isArray(imgUrls) ? imgUrls : [],
+    dryRun: false,
+  }));
+
+  const runConfig = {
+    docs: [],
+    dryRun: false,
+    silentMode: silentMode !== false,
+    allowDuplicateBypass: false,
+    asyncWriteBack: true,
+    selectedTasks: tasks,
+  };
+
+  if (state.isRunning || pipelineReservation || pipelineQueue.length > 0) {
+    const entry = {
+      id: `q_autorelay_${nowTs}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: "manual",
+      config: runConfig,
+      clearParserCacheOnSuccess: false,
+      createdAt: nowTs,
+    };
+    pipelineQueue.push(entry);
+    const pos = pipelineQueue.length;
+    syncPipelineQueueProgress();
+    appendLog(`[自动散列] 当前有任务运行中，已将【${presetName}(${cleanAccounts.length}号)】排入队列第 ${pos} 位`, "info");
+    return { ok: true, queued: true, queuePosition: pos, presetName, accountCount: cleanAccounts.length };
+  }
+
+  const resv = {};
+  pipelineReservation = resv;
+  appendLog(`[自动散列] 开始静默散列发布至【${presetName}(${cleanAccounts.length}号)】...`, "info");
+  startPipeline(runConfig, resv)
+    .then((summary) => {
+      appendLog(`[自动散列] 【${presetName}】完成：已发布 ${summary?.published || 0} 条`, "success");
+    })
+    .catch((err) => {
+      appendLog(`[自动散列] 【${presetName}】执行异常: ${err?.message || err}`, "error");
+    })
+    .finally(() => {
+      if (pipelineReservation === resv) pipelineReservation = null;
+      scheduleNextPipelineDrain();
+    });
+
+  return { ok: true, queued: false, presetName, accountCount: cleanAccounts.length };
+}
+
+function normalizeAutoRelayTopicKey(topic) {
+  return String(topic || "")
+    .replace(/^#+|#+$/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function rememberAutoRelayMutedTopic(topic, now = Date.now()) {
+  const cleanTopic = String(topic || "").replace(/^#+|#+$/g, "").trim();
+  const key = normalizeAutoRelayTopicKey(cleanTopic);
+  if (!key) return Promise.resolve(null);
+  const op = autoRelayMutedTopicQueue.then(async () => {
+    const stored = await chrome.storage.local.get([AUTO_RELAY_MUTED_TOPICS_KEY]).catch(() => ({}));
+    const rawList = Array.isArray(stored?.[AUTO_RELAY_MUTED_TOPICS_KEY]) ? stored[AUTO_RELAY_MUTED_TOPICS_KEY] : [];
+    const valid = rawList.filter(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        entry.key &&
+        entry.key !== key &&
+        now - Number(entry.mutedAt || 0) < AUTO_RELAY_MUTED_TOPIC_TTL_MS
+    );
+    const next = [{ key, topic: cleanTopic, mutedAt: now }, ...valid].slice(0, AUTO_RELAY_MUTED_TOPIC_LIMIT);
+    await chrome.storage.local.set({ [AUTO_RELAY_MUTED_TOPICS_KEY]: next }).catch(() => {});
+    return cleanTopic;
+  });
+  autoRelayMutedTopicQueue = op.then(() => {}, () => {});
+  return op;
+}
+
+function rememberAutoRelaySentTopic(topic, now = Date.now()) {
+  const cleanTopic = String(topic || "").replace(/^#+|#+$/g, "").trim();
+  const key = normalizeAutoRelayTopicKey(cleanTopic);
+  if (!key) return Promise.resolve(null);
+  const op = autoRelaySentTopicQueue.then(async () => {
+    const stored = await chrome.storage.local.get([AUTO_RELAY_SENT_TOPICS_KEY]).catch(() => ({}));
+    const rawList = Array.isArray(stored?.[AUTO_RELAY_SENT_TOPICS_KEY]) ? stored[AUTO_RELAY_SENT_TOPICS_KEY] : [];
+    const valid = rawList.filter(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        entry.key &&
+        entry.key !== key &&
+        now - Number(entry.sentAt || 0) < AUTO_RELAY_SENT_TOPIC_TTL_MS
+    );
+    const next = [{ key, topic: cleanTopic, sentAt: now }, ...valid].slice(0, AUTO_RELAY_SENT_TOPIC_LIMIT);
+    await chrome.storage.local.set({ [AUTO_RELAY_SENT_TOPICS_KEY]: next }).catch(() => {});
+    return cleanTopic;
+  });
+  autoRelaySentTopicQueue = op.then(() => {}, () => {});
+  return op;
+}
+
+async function fetchAndSaveAutoRelayImages(candidateImageUrls = []) {
+  const urls = Array.isArray(candidateImageUrls) ? candidateImageUrls.filter(Boolean) : [];
+  if (!urls.length) return [];
+  const results = new Array(urls.length).fill(null);
+  let cursor = 0;
+  const workerCount = Math.min(3, urls.length);
+  const worker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= urls.length) return;
+      results[idx] = await fetchImageAsBase64(urls[idx], 15000);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const fetched = results.filter(Boolean);
+  if (!fetched.length) return [];
+  const saved = await saveBridgeImagesToLocalAssets(fetched);
+  return saved.map((it) => it.url).filter(Boolean);
+}
+
+async function findAutoRelayExcludedTopic(postTags = [], now = Date.now()) {
+  const tagPairs = (Array.isArray(postTags) ? postTags : [])
+    .map((t) => ({ raw: String(t || "").replace(/^#+|#+$/g, "").trim(), key: normalizeAutoRelayTopicKey(t) }))
+    .filter((p) => p.key);
+  if (!tagPairs.length) return null;
+
+  // 0. 正在待确认/倒计时中的同话题自动散列任务
+  prunePendingAutoRelays();
+  const pendingTopicKeys = new Set();
+  for (const pending of pendingAutoRelays.values()) {
+    if (!pending || typeof pending !== "object") continue;
+    const pTags = [
+      pending.verifiedTopic,
+      ...(Array.isArray(pending.topics) ? pending.topics : []),
+    ];
+    for (const pt of pTags) {
+      const k = normalizeAutoRelayTopicKey(pt);
+      if (k) pendingTopicKeys.add(k);
+    }
+  }
+  for (const pair of tagPairs) {
+    if (pendingTopicKeys.has(pair.key)) {
+      return { reason: "duplicate_topic", topic: pair.raw, sourceLabel: "待确认自动散列队列" };
+    }
+  }
+
+  const stored = await chrome.storage.local.get([
+    AUTO_RELAY_MUTED_TOPICS_KEY,
+    AUTO_RELAY_SENT_TOPICS_KEY,
+    "scheduledTasks",
+    "cachedScannedTasks",
+    "cachedParsedTasks",
+    "publishLedger",
+    "hotsearchHistory",
+  ]).catch(() => ({}));
+
+  // 1. 用户主动取消记住的话题（24小时有效）
+  const mutedList = Array.isArray(stored?.[AUTO_RELAY_MUTED_TOPICS_KEY]) ? stored[AUTO_RELAY_MUTED_TOPICS_KEY] : [];
+  const activeMutedKeys = new Set();
+  for (const entry of mutedList) {
+    if (!entry || typeof entry !== "object") continue;
+    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
+    if (k && now - Number(entry.mutedAt || 0) < AUTO_RELAY_MUTED_TOPIC_TTL_MS) {
+      activeMutedKeys.add(k);
+    }
+  }
+  for (const pair of tagPairs) {
+    if (activeMutedKeys.has(pair.key)) {
+      return { reason: "muted_topic", topic: pair.raw, sourceLabel: "已取消记住的话题(24h)" };
+    }
+  }
+
+  // 2. 24小时内已触发自动散列过的话题（防同话题重复散列）
+  const sentList = Array.isArray(stored?.[AUTO_RELAY_SENT_TOPICS_KEY]) ? stored[AUTO_RELAY_SENT_TOPICS_KEY] : [];
+  const activeSentKeys = new Set();
+  for (const entry of sentList) {
+    if (!entry || typeof entry !== "object") continue;
+    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
+    if (k && now - Number(entry.sentAt || 0) < AUTO_RELAY_SENT_TOPIC_TTL_MS) {
+      activeSentKeys.add(k);
+    }
+  }
+  for (const pair of tagPairs) {
+    if (activeSentKeys.has(pair.key)) {
+      return { reason: "duplicate_topic", topic: pair.raw, sourceLabel: "24h内已自动散列" };
+    }
+  }
+
+  // 3. 文档/定时/商业热搜/近期已发账本 本地真源
+  const collectKeysFromTaskList = (list) => {
+    const keys = new Set();
+    if (!Array.isArray(list)) return keys;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const texts = [
+        item.fullContent,
+        item.content,
+        item.localOverrides?.content,
+        item.originalContent,
+        item.contentSummary,
+        item.contentPreview,
+      ];
+      for (const txt of texts) {
+        if (!txt) continue;
+        for (const tag of extractAutoRelayHashtags(txt)) {
+          const k = normalizeAutoRelayTopicKey(tag);
+          if (k) keys.add(k);
+        }
+      }
+    }
+    return keys;
+  };
+
+  const realLedger = (Array.isArray(stored?.publishLedger) ? stored.publishLedger : []).filter(
+    (item) => item && !item.dryRun && item.mode !== "安全演练"
+  );
+  const isDocOrScheduleLedger = (item) =>
+    Boolean(item.docUrl || item.fromSchedule || item.trigger === "定时触发" || (item.row != null && Number(item.row) > 0));
+
+  const docSources = [
+    { reason: "doc_topic", label: "定时管理", keys: collectKeysFromTaskList(stored?.scheduledTasks) },
+    { reason: "doc_topic", label: "云文档扫描缓存", keys: collectKeysFromTaskList(stored?.cachedScannedTasks) },
+    { reason: "doc_topic", label: "任务解析缓存", keys: collectKeysFromTaskList(stored?.cachedParsedTasks) },
+    {
+      reason: "doc_topic",
+      label: "文档/定时已发记录",
+      keys: collectKeysFromTaskList(realLedger.filter(isDocOrScheduleLedger)),
+    },
+  ];
+
+  // 商业热搜写表历史
+  const bizHotKeys = new Set();
+  const hsHistory = Array.isArray(stored?.hotsearchHistory) ? stored.hotsearchHistory : [];
+  for (const item of hsHistory) {
+    if (!item || typeof item !== "object") continue;
+    if (String(item.topicType || "").trim() !== "商业" && item.business !== true) continue;
+    const directKey = normalizeAutoRelayTopicKey(item.topic);
+    if (directKey) bizHotKeys.add(directKey);
+    if (item.rawText) {
+      for (const tag of extractAutoRelayHashtags(item.rawText)) {
+        const k = normalizeAutoRelayTopicKey(tag);
+        if (k) bizHotKeys.add(k);
+      }
+    }
+  }
+  docSources.push({ reason: "doc_topic", label: "热搜商业记录", keys: bizHotKeys });
+
+  // 近期已发账本（快捷直发 / 散列发布等非失败记录，防重复话题词）
+  docSources.push({
+    reason: "duplicate_topic",
+    label: "近期已发账本",
+    keys: collectKeysFromTaskList(realLedger.filter((item) => !isDocOrScheduleLedger(item) && item.status !== "error")),
+  });
+
+  for (const src of docSources) {
+    if (!src.keys.size) continue;
+    for (const pair of tagPairs) {
+      if (src.keys.has(pair.key)) {
+        return { reason: src.reason, topic: pair.raw, sourceLabel: src.label };
+      }
+    }
+  }
+  return null;
+}
+
+function extractAutoRelayHashtags(text) {
+  if (typeof extractHashtagsFromText === "function") {
+    try {
+      const list = extractHashtagsFromText(text);
+      if (Array.isArray(list)) return list;
+    } catch (_) {}
+  }
+  const raw = String(text || "");
+  const matches = raw.match(/#([^#\r\n]{1,50}?)#/g) || [];
+  const seen = new Set();
+  const out = [];
+  for (const m of matches) {
+    const clean = String(m || "").replace(/^#+|#+$/g, "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function extractExactTopicOtherAuthorsFromMobileCards(cards, tag, hostName) {
+  const targetNorm = normalizeAutoRelayTopicKey(tag);
+  if (!targetNorm || !Array.isArray(cards)) return [];
+  const otherAuthors = [];
+  const seen = new Set();
+  const inspectBlog = (mblog) => {
+    if (!mblog || typeof mblog !== "object") return;
+    const rawHtml = String(mblog.raw_text || mblog.text || "");
+    const plain = rawHtml.replace(/<[^>]+>/g, " ");
+    const blogTags = extractAutoRelayHashtags(plain);
+    const hasExact = blogTags.some((bt) => normalizeAutoRelayTopicKey(bt) === targetNorm);
+    if (!hasExact) return;
+    const author = String(mblog.user?.screen_name || "").trim();
+    if (author && author !== hostName && !seen.has(author)) {
+      seen.add(author);
+      otherAuthors.push(author);
+    }
+  };
+  for (const card of cards) {
+    if (!card || typeof card !== "object") continue;
+    if (card.mblog) inspectBlog(card.mblog);
+    if (Array.isArray(card.card_group)) {
+      for (const g of card.card_group) {
+        if (g?.mblog) inspectBlog(g.mblog);
+      }
+    }
+  }
+  return otherAuthors;
+}
+
+async function fetchMobileTopicContainerJson(tag, typeCode = "1") {
+  if (typeof fetch !== "function") return null;
+  const cid = encodeURIComponent(`231522type=${typeCode}&q=#${tag}#`);
+  const url = `https://m.weibo.cn/api/container/getIndex?containerid=${cid}`;
+  let controller = null;
+  let timer = null;
+  try {
+    if (typeof AbortController === "function") {
+      controller = new AbortController();
+      timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, 8000);
+    }
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json, text/plain, */*" },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp || !resp.ok) return null;
+    const json = await resp.json().catch(() => null);
+    if (!json || json.ok !== 1 || !json.data || typeof json.data !== "object") return null;
+    return json.data;
+  } catch (_) {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function inspectTopicHostViaMobileJson(hashtag, hostAccountName = "新浪热点") {
+  const tag = String(hashtag || "").replace(/^#+|#+$/g, "").trim();
+  if (!tag) return null;
+  const hostName = String(hostAccountName || "新浪热点").trim() || "新浪热点";
+  const hotData = await fetchMobileTopicContainerJson(tag, "1");
+  if (!hotData) return null;
+
+  let detectedHost = "";
+  const headCards = Array.isArray(hotData.cardlistInfo?.cardlist_head_cards)
+    ? hotData.cardlistInfo.cardlist_head_cards
+    : [];
+  for (const hc of headCards) {
+    const dt = String(hc?.head_data?.downtext || "").trim();
+    const m = dt.match(/主持人[：:]\s*([^\s|｜]+)/);
+    if (m && m[1]) {
+      detectedHost = m[1].trim();
+      break;
+    }
+  }
+  if (!detectedHost && Array.isArray(hotData.cards)) {
+    for (const card of hotData.cards) {
+      const grp = Array.isArray(card?.card_group) ? card.card_group : [];
+      const hasHostHeader = grp.some((g) => String(g?.desc || "").includes("话题主持人"));
+      if (!hasHostHeader) continue;
+      const hostItem = grp.find((g) => g?.user?.screen_name);
+      if (hostItem?.user?.screen_name) {
+        detectedHost = String(hostItem.user.screen_name).trim();
+        break;
+      }
+    }
+  }
+
+  if (detectedHost && detectedHost === hostName) {
+    return { hostStatus: "self", hostName: detectedHost, otherAuthors: [], otherAuthorsChecked: false };
+  }
+  if (detectedHost && !/暂无|申请|虚位/.test(detectedHost)) {
+    return { hostStatus: "other", hasOtherHost: true, hostName: detectedHost, otherAuthors: [], otherAuthorsChecked: false };
+  }
+
+  // 暂无主持人时，同时检查话题下是否有其他账号发过带精确 #话题# 的博文（先查综合，再查实时 type=61 复核）
+  const hotOtherAuthors = extractExactTopicOtherAuthorsFromMobileCards(hotData.cards, tag, hostName);
+  if (hotOtherAuthors.length > 0) {
+    return { hostStatus: "none", hostName: "", otherAuthors: hotOtherAuthors, otherAuthorsChecked: true };
+  }
+  const rtData = await fetchMobileTopicContainerJson(tag, "61");
+  if (!rtData) {
+    return { hostStatus: "none", hostName: "", otherAuthors: [], otherAuthorsChecked: false };
+  }
+  const rtOtherAuthors = extractExactTopicOtherAuthorsFromMobileCards(rtData.cards, tag, hostName);
+  return {
+    hostStatus: "none",
+    hostName: "",
+    otherAuthors: rtOtherAuthors,
+    otherAuthorsChecked: true,
+  };
+}
+
+async function verifyAutoRelayTopicHost(content, expectedHost = "新浪热点") {
+  const tags = extractAutoRelayHashtags(content);
+  if (!tags.length) {
+    return { ok: false, reason: "no_topic", detail: "博文未包含 #话题#", checkedTags: [] };
+  }
+  const hostName = String(expectedHost || "新浪热点").trim() || "新浪热点";
+  const hasHttpInspector = typeof inspectTopicViaHttp === "function";
+  const hasMobileInspector = typeof inspectTopicHostViaMobileJson === "function";
+  if (!hasHttpInspector && !hasMobileInspector) {
+    return { ok: false, reason: "topic_host_unavailable", detail: "主持人校验模块未就绪", checkedTags: tags.slice(0, 3) };
+  }
+  const candidates = tags.slice(0, 3);
+  let lastDetail = "非目标主持人";
+  let needWarn = false;
+  for (const tag of candidates) {
+    let httpInspected = null;
+    if (hasHttpInspector) {
+      try {
+        httpInspected = await inspectTopicViaHttp(tag, hostName);
+      } catch (err) {
+        lastDetail = `查询异常(${err?.message || err})`;
+        needWarn = true;
+      }
+    }
+    if (
+      httpInspected &&
+      !httpInspected.loginRequired &&
+      (httpInspected.hostStatus === "self" || httpInspected.reason === "host_self_without_manage_href")
+    ) {
+      return { ok: true, topic: tag, checkedTags: candidates, passMode: "host_self" };
+    }
+    if (httpInspected && !httpInspected.loginRequired && (httpInspected.hostStatus === "other" || httpInspected.hasOtherHost)) {
+      lastDetail = "其他账号主持";
+      continue;
+    }
+
+    // s.weibo.com 为暂无主持人/受限/异常时，用 m.weibo.cn JSON 复核主持人 + 检查是否有其他账号发博
+    let mobileInspected = null;
+    if (hasMobileInspector) {
+      mobileInspected = await inspectTopicHostViaMobileJson(tag, hostName).catch(() => null);
+    }
+    if (mobileInspected?.hostStatus === "self") {
+      return { ok: true, topic: tag, checkedTags: candidates, passMode: "host_self" };
+    }
+    if (mobileInspected?.hostStatus === "other") {
+      lastDetail = `其他账号主持(${mobileInspected.hostName || "未知"})`;
+      continue;
+    }
+    if (mobileInspected?.hostStatus === "none") {
+      if (mobileInspected.otherAuthorsChecked && Array.isArray(mobileInspected.otherAuthors) && mobileInspected.otherAuthors.length === 0) {
+        return { ok: true, topic: tag, checkedTags: candidates, passMode: "exclusive_new_topic" };
+      }
+      if (Array.isArray(mobileInspected.otherAuthors) && mobileInspected.otherAuthors.length > 0) {
+        const sample = mobileInspected.otherAuthors.slice(0, 2).join("、");
+        lastDetail = `暂无主持人且已有其他账号发博(${sample})`;
+        needWarn = false;
+        continue;
+      }
+      lastDetail = "暂无主持人且无法确认是否独家首发";
+      needWarn = true;
+      continue;
+    }
+
+    if (httpInspected?.loginRequired) {
+      lastDetail = "s.weibo.com未登录";
+      needWarn = true;
+    } else if (httpInspected?.hostStatus === "none" || httpInspected?.canApply) {
+      lastDetail = "暂无主持人且无法确认是否独家首发";
+      needWarn = true;
+    } else if (httpInspected?.needTabFallback) {
+      lastDetail = `校验受限(${httpInspected.reason || "need_tab"})`;
+      needWarn = true;
+    }
+  }
+  return {
+    ok: false,
+    reason: "topic_host_mismatch",
+    detail: lastDetail,
+    checkedTags: candidates,
+    needWarn,
+  };
+}
+
+async function handleAutoRelayDetected(payload = {}) {
+  const stored = await chrome.storage.local.get([
+    "autoRelayConfig",
+    "quickPostAccountPresets",
+    "disabledAccounts",
+    "silentMode",
+  ]).catch(() => ({}));
+  const cfg = normalizeAutoRelayConfig(stored?.autoRelayConfig);
+  if (!cfg.enabled) {
+    return { ok: true, ignored: true, reason: "disabled" };
+  }
+  if (payload.isRetweet) {
+    return { ok: true, ignored: true, reason: "retweet" };
+  }
+  if (
+    payload.visibleType != null &&
+    (Number(payload.visibleType) !== 0 || Number(payload.visibleListId || 0) > 0)
+  ) {
+    appendLog(`[自动散列] 检测到非公开微博(visible.type=${payload.visibleType})，已跳过自动散列`, "info");
+    return { ok: true, ignored: true, reason: "non_public" };
+  }
+
+  const bid = String(payload.bid || "").trim();
+  const mid = String(payload.mid || "").trim();
+  const rawAuthor = String(payload.author || "").trim();
+  if (!bid && !mid) {
+    return { ok: true, ignored: true, reason: "missing_id" };
+  }
+  if (rawAuthor && rawAuthor !== cfg.sourceAccount) {
+    return { ok: true, ignored: true, reason: "other_author" };
+  }
+
+  const presets = resolveAutoRelayPresets(stored?.quickPostAccountPresets, stored?.disabledAccounts, cfg.sourceAccount);
+  if (!presets.length) {
+    appendLog(`[自动散列] 检测到发博，但「快捷直发」中暂无可用分组（或剔除 ${cfg.sourceAccount} 后为空），已跳过`, "warn");
+    return { ok: true, ignored: true, reason: "no_preset" };
+  }
+  const selectedPreset = presets.find((p) => p.id === cfg.presetId || p.name === cfg.presetId) || presets[0];
+
+  const seenKey = mid || bid;
+  const claimed = await claimAutoRelaySeenKey(seenKey);
+  if (!claimed) {
+    return { ok: true, ignored: true, reason: "duplicate" };
+  }
+
+  const lookupId = bid || mid;
+  const fallbackId = bid && mid && bid !== mid ? mid : "";
+  let apiData = await fetchWeiboStatusForCopyBridge(lookupId, fallbackId);
+  if (!apiData) {
+    await new Promise((r) => setTimeout(r, 600));
+    apiData = await fetchWeiboStatusForCopyBridge(lookupId, fallbackId);
+  }
+
+  const effectiveAuthor = String(apiData?.author || rawAuthor || "").trim();
+  if (effectiveAuthor !== cfg.sourceAccount) {
+    return { ok: true, ignored: true, reason: "author_mismatch" };
+  }
+  if (apiData?.isRetweet) {
+    return { ok: true, ignored: true, reason: "retweet" };
+  }
+
+  const effectiveVisibleType =
+    apiData?.visibleType != null
+      ? Number(apiData.visibleType)
+      : (payload.visibleType != null ? Number(payload.visibleType) : null);
+  const effectiveVisibleListId =
+    apiData?.visibleListId != null
+      ? Number(apiData.visibleListId)
+      : Number(payload.visibleListId || 0);
+  if (effectiveVisibleType !== 0 || effectiveVisibleListId > 0) {
+    const visDesc =
+      effectiveVisibleType === null
+        ? "可见性未知"
+        : `visible.type=${effectiveVisibleType}${effectiveVisibleListId > 0 ? `,list_id=${effectiveVisibleListId}` : ""}`;
+    appendLog(`[自动散列] 检测到「${cfg.sourceAccount}」非公开微博(${visDesc})，已跳过自动散列`, "info");
+    return { ok: true, ignored: true, reason: "non_public" };
+  }
+
+  let finalContent = String(apiData?.textRaw || payload.textRaw || "").trim();
+  if (finalContent && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(finalContent)) {
+    finalContent = `${finalContent} ${apiData.videoShortUrl}`;
+  }
+  const isVotePost = Boolean(apiData?.isVote || /https?:\/\/vote\.weibo\.com\/\S+/i.test(finalContent));
+  if (isVotePost) {
+    appendLog(`[自动散列] 检测到「${cfg.sourceAccount}」发布投票微博，已跳过自动散列（请使用投票克隆流程）`, "info");
+    return { ok: true, ignored: true, reason: "vote" };
+  }
+
+  const candidateImageUrls = apiData ? dedupeBridgeImageUrls(apiData.imageUrls) : [];
+  if (!finalContent && !candidateImageUrls.length) {
+    return { ok: true, ignored: true, reason: "empty_content" };
+  }
+
+  const postTags = extractAutoRelayHashtags(finalContent);
+  if (!postTags.length) {
+    appendLog(`[自动散列] 博文未包含 #话题#，已跳过自动散列`, "info");
+    return { ok: true, ignored: true, reason: "no_topic", detail: "博文未包含 #话题#" };
+  }
+
+  const excludedHit = await findAutoRelayExcludedTopic(postTags);
+  if (excludedHit) {
+    appendLog(
+      `[自动散列] 博文话题 #${excludedHit.topic}# 命中「${excludedHit.sourceLabel}」，已跳过自动散列`,
+      "info"
+    );
+    return {
+      ok: true,
+      ignored: true,
+      reason: excludedHit.reason,
+      topic: excludedHit.topic,
+      source: excludedHit.sourceLabel,
+    };
+  }
+
+  const topicHostCheck = await verifyAutoRelayTopicHost(finalContent, cfg.sourceAccount);
+  if (!topicHostCheck.ok) {
+    const tagHint = topicHostCheck.checkedTags?.length
+      ? `（#${topicHostCheck.checkedTags.join("#、#")}#）`
+      : "";
+    appendLog(
+      `[自动散列] 博文话题${tagHint}校验未通过（要求「${cfg.sourceAccount}」主持或无主持独家首发，结果：${topicHostCheck.detail}），已跳过自动散列`,
+      topicHostCheck.needWarn ? "warn" : "info"
+    );
+    return { ok: true, ignored: true, reason: topicHostCheck.reason, detail: topicHostCheck.detail };
+  }
+  if (topicHostCheck.passMode === "exclusive_new_topic") {
+    appendLog(
+      `[自动散列] 博文话题 #${topicHostCheck.topic}# 暂无主持人且无其他账号发博（独家首发），直接放行自动散列`,
+      "info"
+    );
+  }
+
+  const savedImgUrls = await fetchAndSaveAutoRelayImages(candidateImageUrls);
+
+  if (cfg.mode === "instant") {
+    const dispatchRes = await dispatchAutoRelayScatter({
+      content: finalContent,
+      imgUrls: savedImgUrls,
+      accounts: selectedPreset.accounts,
+      presetName: selectedPreset.name,
+      silentMode: stored?.silentMode !== false,
+    });
+    if (dispatchRes?.ok) {
+      const sentTopic = String(topicHostCheck.topic || postTags[0] || "").trim();
+      if (sentTopic) await rememberAutoRelaySentTopic(sentTopic);
+    }
+    return {
+      ok: true,
+      firedImmediately: true,
+      queued: Boolean(dispatchRes.queued),
+      presetName: selectedPreset.name,
+      accountCount: selectedPreset.count,
+    };
+  }
+
+  prunePendingAutoRelays();
+  const relayId = `relay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  pendingAutoRelays.set(relayId, {
+    relayId,
+    content: finalContent,
+    imgUrls: savedImgUrls,
+    presets,
+    defaultPresetId: selectedPreset.id,
+    silentMode: stored?.silentMode !== false,
+    topics: postTags,
+    verifiedTopic: topicHostCheck.topic || postTags[0] || "",
+    createdAt: Date.now(),
+  });
+
+  return {
+    ok: true,
+    shouldPrompt: true,
+    relayId,
+    summary: finalContent.replace(/\s+/g, " ").slice(0, 36),
+    presetId: selectedPreset.id,
+    presetName: selectedPreset.name,
+    accountCount: selectedPreset.count,
+    presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })),
+    mode: cfg.mode,
+    delaySec: cfg.delaySec,
+  };
+}
+
+async function handleAutoRelayExecute(relayId, chosenPresetId = "") {
+  const id = String(relayId || "").trim();
+  const pending = id ? pendingAutoRelays.get(id) : null;
+  if (!pending) {
+    return { ok: false, error: "该自动散列任务已过期、取消或已执行" };
+  }
+  pendingAutoRelays.delete(id);
+  const targetId = String(chosenPresetId || pending.defaultPresetId || "").trim();
+  const preset = pending.presets.find((p) => p.id === targetId || p.name === targetId) || pending.presets[0];
+  if (!preset || !preset.accounts.length) {
+    return { ok: false, error: "目标分组无可用账号" };
+  }
+  const dispatchRes = await dispatchAutoRelayScatter({
+    content: pending.content,
+    imgUrls: pending.imgUrls,
+    accounts: preset.accounts,
+    presetName: preset.name,
+    silentMode: pending.silentMode,
+  });
+  if (dispatchRes?.ok) {
+    const sentTopic = String(pending.verifiedTopic || (Array.isArray(pending.topics) ? pending.topics[0] : "") || "").trim();
+    if (sentTopic) await rememberAutoRelaySentTopic(sentTopic);
+  }
+  return dispatchRes;
+}
+
+async function handleAutoRelayCancel(relayId) {
+  const id = String(relayId || "").trim();
+  const pending = id ? pendingAutoRelays.get(id) : null;
+  if (!pending) {
+    return { ok: true, mutedTopics: [] };
+  }
+  pendingAutoRelays.delete(id);
+  const mutedTopics = [];
+  const topicToMute = String(pending.verifiedTopic || (Array.isArray(pending.topics) ? pending.topics[0] : "") || "").trim();
+  if (topicToMute) {
+    const savedTopic = await rememberAutoRelayMutedTopic(topicToMute);
+    if (savedTopic) mutedTopics.push(savedTopic);
+  }
+  if (mutedTopics.length > 0) {
+    appendLog(`[自动散列] 用户已取消本次自动散列，并记住跳过话题 #${mutedTopics[0]}#（24小时内同话题不再自动散列）`, "info");
+  } else {
+    appendLog("[自动散列] 用户已取消本次自动散列发布", "info");
+  }
+  return { ok: true, mutedTopics };
 }
 
 async function resolveDriveUrlsInDocTab(tabId, docUrl, objKeys) {
@@ -13392,6 +14273,42 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "SEND_WEIBO_TO_QUICK_POST") {
     handleSendWeiboToQuickPost(request.payload || {}, sender)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "GET_AUTO_RELAY_CONFIG") {
+    chrome.storage.local.get(["autoRelayConfig"]).then((stored) => {
+      sendResponse({ ok: true, config: normalizeAutoRelayConfig(stored?.autoRelayConfig) });
+    }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "SAVE_AUTO_RELAY_CONFIG") {
+    const nextCfg = normalizeAutoRelayConfig(request.config || {});
+    chrome.storage.local.set({ autoRelayConfig: nextCfg }).then(() => {
+      sendResponse({ ok: true, config: nextCfg });
+    }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "AUTO_RELAY_DETECTED") {
+    handleAutoRelayDetected(request.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "AUTO_RELAY_EXECUTE") {
+    handleAutoRelayExecute(request.relayId, request.presetId)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "AUTO_RELAY_CANCEL") {
+    handleAutoRelayCancel(request.relayId)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

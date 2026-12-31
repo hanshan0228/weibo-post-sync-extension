@@ -1522,6 +1522,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const qpAccountSearch = document.getElementById("qpAccountSearch");
   const btnQpSavePreset = document.getElementById("btnQpSavePreset");
   const qpPresetsBar = document.getElementById("qpPresetsBar");
+  const qpAutoRelayEnabled = document.getElementById("qpAutoRelayEnabled");
+  const qpAutoRelayPreset = document.getElementById("qpAutoRelayPreset");
+  const qpAutoRelayMode = document.getElementById("qpAutoRelayMode");
   const qpAccountGrid = document.getElementById("qpAccountGrid");
   const qpCharCount = document.getElementById("qpCharCount");
   const btnQpPasteClipboard = document.getElementById("btnQpPasteClipboard");
@@ -1561,6 +1564,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   let quickPostLoadPromise = null;
   let qpSelectedAccounts = new Set();
   let qpAccountPresets = [];
+  let qpAutoRelayConfig = { enabled: false, sourceAccount: "新浪热点", presetId: "", mode: "countdown", delaySec: 8 };
   let qpImages = [];
   let qpImageGen = 0;
   let qpTopicStateMap = {};
@@ -8969,6 +8973,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (item.model) {
         metaParts.push(`<span>🤖 ${escapeHtml(item.model)}${item.usedFallback ? "(兜底)" : ""}</span>`);
       }
+      if (item.suspectWarning) {
+        metaParts.push(`<span class="hs-tag-pill" style="color:#92400E;background:#FEF3C7;border:1px solid #FDE68A;" title="${escapeHtml(item.suspectWarning)}">⚠️ 疑似漏字/请核对</span>`);
+      }
       if (item.elapsedMs) metaParts.push(`<span>${(item.elapsedMs / 1000).toFixed(1)}s</span>`);
 
       const canRetry = item.status === "error" && (item.kind === "text" ? item.sourceText : hotsearchRetryPayloads.has(item.id));
@@ -11172,11 +11179,77 @@ document.addEventListener("DOMContentLoaded", async () => {
     return [...lead, ...rest];
   }
 
+  function renderAutoRelayControls() {
+    if (!qpAutoRelayPreset && !qpAutoRelayEnabled && !qpAutoRelayMode) return;
+    const activeSet = new Set(getActiveOfficialAccounts());
+    const validPresets = (Array.isArray(qpAccountPresets) ? qpAccountPresets : [])
+      .filter((p) => p && p.name && Array.isArray(p.accounts))
+      .map((p) => {
+        const accts = p.accounts.filter((a) => a && a !== QUICK_POST_LEAD_ACCOUNT && activeSet.has(a));
+        return { id: String(p.id || p.name), name: String(p.name), count: accts.length };
+      })
+      .filter((p) => p.count > 0);
+
+    if (qpAutoRelayPreset) {
+      qpAutoRelayPreset.innerHTML = "";
+      if (validPresets.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "请先点「＋分组」建组";
+        qpAutoRelayPreset.appendChild(opt);
+        qpAutoRelayPreset.disabled = true;
+      } else {
+        qpAutoRelayPreset.disabled = false;
+        validPresets.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = `${p.name} (${p.count}号)`;
+          qpAutoRelayPreset.appendChild(opt);
+        });
+        const matched = validPresets.find((p) => p.id === qpAutoRelayConfig.presetId || p.name === qpAutoRelayConfig.presetId);
+        qpAutoRelayConfig.presetId = matched ? matched.id : validPresets[0].id;
+        qpAutoRelayPreset.value = qpAutoRelayConfig.presetId;
+      }
+    }
+    if (qpAutoRelayEnabled) {
+      qpAutoRelayEnabled.checked = Boolean(qpAutoRelayConfig.enabled && validPresets.length > 0);
+      qpAutoRelayEnabled.disabled = validPresets.length === 0;
+    }
+    if (qpAutoRelayMode) {
+      qpAutoRelayMode.value = ["countdown", "instant", "manual"].includes(qpAutoRelayConfig.mode) ? qpAutoRelayConfig.mode : "countdown";
+    }
+  }
+
+  function saveAutoRelayConfigNow() {
+    qpAutoRelayConfig = {
+      enabled: Boolean(qpAutoRelayEnabled?.checked),
+      sourceAccount: QUICK_POST_LEAD_ACCOUNT,
+      presetId: String(qpAutoRelayPreset?.value || qpAutoRelayConfig.presetId || "").trim(),
+      mode: String(qpAutoRelayMode?.value || "countdown"),
+      delaySec: 8,
+    };
+    chrome.storage.local.set({ autoRelayConfig: qpAutoRelayConfig }).catch?.(() => {});
+    appendLog(
+      qpAutoRelayConfig.enabled
+        ? `已开启「新浪热点发博自动散列」（模式: ${qpAutoRelayConfig.mode === "instant" ? "立即散列" : qpAutoRelayConfig.mode === "manual" ? "手动确认" : "8秒倒计时"}）`
+        : "已关闭「新浪热点发博自动散列」",
+      "info"
+    );
+  }
+
+  qpAutoRelayEnabled?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayPreset?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayMode?.addEventListener("change", saveAutoRelayConfigNow);
+
   function renderQuickPostPresets() {
-    if (!qpPresetsBar) return;
+    if (!qpPresetsBar) {
+      renderAutoRelayControls();
+      return;
+    }
     if (!Array.isArray(qpAccountPresets) || qpAccountPresets.length === 0) {
       qpPresetsBar.style.display = "none";
       qpPresetsBar.innerHTML = "";
+      renderAutoRelayControls();
       return;
     }
     qpPresetsBar.style.display = "flex";
@@ -11223,6 +11296,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
       qpPresetsBar.appendChild(chip);
     });
+    renderAutoRelayControls();
   }
 
   function renderQuickPostImages() {
@@ -11304,6 +11378,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (Array.isArray(stored.quickPostAccountPresets)) {
       qpAccountPresets = stored.quickPostAccountPresets.filter((p) => p && p.name && Array.isArray(p.accounts));
     }
+    if (stored.autoRelayConfig && typeof stored.autoRelayConfig === "object") {
+      qpAutoRelayConfig = { ...qpAutoRelayConfig, ...stored.autoRelayConfig };
+    }
     const draft = stored.quickPostDraft;
     if (draft && typeof draft === "object") {
       qpSelectedAccounts = new Set(Array.isArray(draft.accounts) ? draft.accounts.map((a) => String(a || "").trim()).filter(Boolean) : []);
@@ -11324,7 +11401,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (quickPostLoaded) return Promise.resolve();
     if (!quickPostLoadPromise) {
       quickPostLoadPromise = new Promise((resolve) => {
-        chrome.storage.local.get(["quickPostDraft", "quickPostAccountPresets", "quickPostTopicClosure"], (res) => {
+        chrome.storage.local.get(["quickPostDraft", "quickPostAccountPresets", "quickPostTopicClosure", "autoRelayConfig"], (res) => {
           applyQuickPostData(res || {});
           resolve();
         });

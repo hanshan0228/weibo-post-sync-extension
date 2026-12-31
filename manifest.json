@@ -35,6 +35,17 @@
     {
       "matches": [
         "https://weibo.com/*",
+        "https://www.weibo.com/*"
+      ],
+      "js": [
+        "content_scripts/weibo_post_observer.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://weibo.com/*",
         "https://*.weibo.com/*",
         "https://m.weibo.cn/*"
       ],

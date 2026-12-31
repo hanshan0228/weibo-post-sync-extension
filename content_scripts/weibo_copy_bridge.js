@@ -532,11 +532,350 @@
   }
   scanAndInjectDirectButtons();
 
+  let autoRelayBannerEl = null;
+  let autoRelayTimer = null;
+  let autoRelayKeydownHandler = null;
+
+  function dismissAutoRelayBanner() {
+    if (autoRelayTimer) {
+      clearInterval(autoRelayTimer);
+      autoRelayTimer = null;
+    }
+    if (autoRelayKeydownHandler) {
+      try { window.removeEventListener("keydown", autoRelayKeydownHandler, true); } catch (_) {}
+      autoRelayKeydownHandler = null;
+    }
+    if (autoRelayBannerEl) {
+      try { autoRelayBannerEl.remove(); } catch (_) {}
+      autoRelayBannerEl = null;
+    }
+  }
+
+  function showAutoRelayBanner(info) {
+    dismissAutoRelayBanner();
+    if (!document.body || !info || !info.relayId) return;
+
+    const relayId = String(info.relayId);
+    let activePresetId = String(info.presetId || "");
+    let activePresetName = String(info.presetName || "默认分组");
+    let activeCount = Number(info.accountCount || 0);
+    const presets = Array.isArray(info.presets) ? info.presets : [];
+    const mode = String(info.mode || "countdown");
+    const totalDelaySec = Math.max(1, Number(info.delaySec || 8));
+    let remainSec = totalDelaySec;
+    let executing = false;
+    let pausedForSwitch = false;
+    let pausedByHover = false;
+
+    const box = document.createElement("div");
+    box.id = "wb-sync-auto-relay-banner";
+    box.style.cssText = [
+      "position:fixed",
+      "top:62px",
+      "left:50%",
+      "transform:translate(-50%,-6px)",
+      "opacity:0",
+      "z-index:2147483647",
+      "width:max-content",
+      "max-width:min(420px, calc(100vw - 24px))",
+      "overflow:hidden",
+      "background:linear-gradient(180deg, rgba(255,255,255,0.97) 0%, rgba(246,248,255,0.93) 100%)",
+      "backdrop-filter:blur(20px) saturate(170%)",
+      "-webkit-backdrop-filter:blur(20px) saturate(170%)",
+      "color:#18181B",
+      "border:1px solid rgba(15,23,42,0.11)",
+      "border-radius:12px",
+      "padding:6px 8px 8px 10px",
+      "box-shadow:0 10px 26px -8px rgba(15,23,42,0.16), 0 2px 8px -2px rgba(15,23,42,0.07), inset 0 1px 0 rgba(255,255,255,0.94)",
+      "font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI','PingFang SC','Microsoft YaHei',sans-serif",
+      "font-size:12px",
+      "line-height:1.3",
+      "box-sizing:border-box",
+      "transition:transform 0.2s cubic-bezier(0.22,1,0.36,1), opacity 0.16s ease",
+    ].join(";");
+
+    const mainRow = document.createElement("div");
+    mainRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:9px;";
+
+    const leftWrap = document.createElement("div");
+    leftWrap.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;flex:1;";
+
+    const dotEl = document.createElement("span");
+    dotEl.style.cssText = "width:6px;height:6px;border-radius:999px;background:#4338CA;box-shadow:0 0 0 2.5px rgba(67,56,202,0.13);flex-shrink:0;";
+
+    const badgeEl = document.createElement("span");
+    badgeEl.style.cssText = [
+      "flex-shrink:0",
+      "padding:1px 6px",
+      "border-radius:999px",
+      "font-size:11px",
+      "font-weight:700",
+      "font-variant-numeric:tabular-nums",
+      "background:rgba(67,56,202,0.09)",
+      "color:#4338CA",
+      "border:1px solid rgba(67,56,202,0.20)",
+      "white-space:nowrap",
+    ].join(";");
+
+    const titleEl = document.createElement("span");
+    titleEl.style.cssText = "font-weight:600;color:#18181B;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px;";
+    if (info.summary) titleEl.title = info.summary;
+
+    leftWrap.appendChild(dotEl);
+    leftWrap.appendChild(badgeEl);
+    leftWrap.appendChild(titleEl);
+
+    const btnRow = document.createElement("div");
+    btnRow.style.cssText = "display:flex;align-items:center;gap:5px;flex-shrink:0;";
+
+    const mkBtn = (text, variant) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      const base = "display:inline-flex;align-items:center;justify-content:center;gap:3px;height:26px;border-radius:7px;padding:0 9px;font-size:11.5px;font-weight:600;cursor:pointer;line-height:1;white-space:nowrap;transition:background .15s ease,border-color .15s ease,color .15s ease;font-family:inherit;box-sizing:border-box;";
+      if (variant === "primary") {
+        b.style.cssText = `${base}border:1px solid #18181B;background:#18181B;color:#FFFFFF;`;
+        b.addEventListener("mouseenter", () => { if (!b.disabled) b.style.background = "#27272A"; });
+        b.addEventListener("mouseleave", () => { if (!b.disabled) b.style.background = "#18181B"; });
+      } else if (variant === "secondary") {
+        b.style.cssText = `${base}border:1px solid rgba(15,23,42,0.11);background:rgba(15,23,42,0.05);color:#18181B;font-weight:500;padding:0 8px;`;
+        b.addEventListener("mouseenter", () => { if (!b.disabled) { b.style.background = "rgba(15,23,42,0.09)"; b.style.borderColor = "rgba(15,23,42,0.20)"; } });
+        b.addEventListener("mouseleave", () => { if (!b.disabled) { b.style.background = "rgba(15,23,42,0.05)"; b.style.borderColor = "rgba(15,23,42,0.11)"; } });
+      } else if (variant === "danger") {
+        b.style.cssText = `${base}min-width:62px;padding:0 11px;border:1px solid rgba(220,38,38,0.32);background:rgba(220,38,38,0.08);color:#B91C1C;`;
+        b.addEventListener("mouseenter", () => {
+          if (!b.disabled) {
+            b.style.background = "rgba(220,38,38,0.16)";
+            b.style.borderColor = "rgba(220,38,38,0.52)";
+            b.style.color = "#991B1B";
+          }
+        });
+        b.addEventListener("mouseleave", () => {
+          if (!b.disabled) {
+            b.style.background = "rgba(220,38,38,0.08)";
+            b.style.borderColor = "rgba(220,38,38,0.32)";
+            b.style.color = "#B91C1C";
+          }
+        });
+      } else {
+        b.style.cssText = `${base}height:24px;border:1px solid rgba(15,23,42,0.10);background:#FFFFFF;color:#18181B;padding:0 8px;font-size:11px;font-weight:500;`;
+        b.addEventListener("mouseenter", () => { if (!b.disabled) { b.style.background = "rgba(67,56,202,0.08)"; b.style.borderColor = "rgba(67,56,202,0.28)"; b.style.color = "#4338CA"; } });
+        b.addEventListener("mouseleave", () => { if (!b.disabled) { b.style.background = "#FFFFFF"; b.style.borderColor = "rgba(15,23,42,0.10)"; b.style.color = "#18181B"; } });
+      }
+      return b;
+    };
+
+    const btnSend = mkBtn(mode === "manual" ? "散列" : "立即发", "primary");
+    const btnSwitch = presets.length > 1 ? mkBtn("换组", "secondary") : null;
+    const btnCancel = mkBtn("取消", "danger");
+    btnCancel.title = "取消本次自动散列并记住该话题24小时（快捷键 Esc）";
+
+    const pickerRow = document.createElement("div");
+    pickerRow.style.cssText = "display:none;margin-top:7px;padding-top:7px;border-top:1px solid rgba(15,23,42,0.08);gap:5px;flex-wrap:wrap;";
+
+    const progressTrack = document.createElement("div");
+    progressTrack.style.cssText = "position:absolute;left:0;right:0;bottom:0;height:2.5px;background:rgba(15,23,42,0.06);overflow:hidden;";
+    const progressFill = document.createElement("div");
+    progressFill.style.cssText = "height:100%;width:100%;background:linear-gradient(90deg,#4338CA,#6366F1);transition:width 0.95s linear;";
+    progressTrack.appendChild(progressFill);
+
+    const renderTitle = () => {
+      titleEl.textContent = `${activePresetName}(${activeCount}号)`;
+      if (executing) {
+        badgeEl.textContent = "发送中";
+        progressFill.style.width = "100%";
+      } else if (mode === "countdown" && pausedForSwitch) {
+        badgeEl.textContent = "选组";
+      } else if (mode === "countdown" && pausedByHover) {
+        badgeEl.textContent = `${remainSec}s 停`;
+      } else if (mode === "countdown") {
+        badgeEl.textContent = `${remainSec}s`;
+        const pct = Math.max(0, Math.min(100, Math.round((remainSec / totalDelaySec) * 100)));
+        progressFill.style.width = `${pct}%`;
+      } else {
+        badgeEl.textContent = "待确认";
+        progressFill.style.width = "0%";
+      }
+    };
+
+    const runExecute = async () => {
+      if (executing) return;
+      executing = true;
+      if (autoRelayTimer) {
+        clearInterval(autoRelayTimer);
+        autoRelayTimer = null;
+      }
+      if (autoRelayKeydownHandler) {
+        try { window.removeEventListener("keydown", autoRelayKeydownHandler, true); } catch (_) {}
+        autoRelayKeydownHandler = null;
+      }
+      btnSend.disabled = true;
+      if (btnSwitch) btnSwitch.disabled = true;
+      btnCancel.disabled = true;
+      renderTitle();
+      try {
+        const resp = await chrome.runtime?.sendMessage?.({
+          action: "AUTO_RELAY_EXECUTE",
+          relayId,
+          presetId: activePresetId,
+        });
+        dismissAutoRelayBanner();
+        if (resp && resp.ok) {
+          if (resp.queued) {
+            showDirectToast(`已加入排队：散列至【${resp.presetName || activePresetName}(${resp.accountCount || activeCount}号)】`);
+          } else {
+            showDirectToast(`已触发自动散列至【${resp.presetName || activePresetName}(${resp.accountCount || activeCount}号)】`);
+          }
+        } else {
+          showDirectToast(`自动散列失败：${resp?.error || "请检查插件日志"}`, true);
+        }
+      } catch (err) {
+        dismissAutoRelayBanner();
+        showDirectToast(`自动散列异常：${err?.message || "请重试"}`, true);
+      }
+    };
+
+    const runCancel = async () => {
+      if (executing) return;
+      dismissAutoRelayBanner();
+      let mutedTopic = "";
+      try {
+        const resp = await chrome.runtime?.sendMessage?.({ action: "AUTO_RELAY_CANCEL", relayId });
+        if (resp && Array.isArray(resp.mutedTopics) && resp.mutedTopics[0]) {
+          mutedTopic = String(resp.mutedTopics[0]).trim();
+        }
+      } catch (_) {}
+      showDirectToast(
+        mutedTopic
+          ? `已取消，24h内跳过 #${mutedTopic}#`
+          : "已取消本次自动散列"
+      );
+    };
+
+    box.addEventListener("mouseenter", () => {
+      if (mode === "countdown" && !executing) {
+        pausedByHover = true;
+        renderTitle();
+      }
+    });
+    box.addEventListener("mouseleave", () => {
+      if (mode === "countdown" && !executing) {
+        pausedByHover = false;
+        renderTitle();
+      }
+    });
+
+    autoRelayKeydownHandler = (e) => {
+      if (e && e.key === "Escape" && !executing) {
+        e.preventDefault();
+        void runCancel();
+      }
+    };
+    window.addEventListener("keydown", autoRelayKeydownHandler, true);
+
+    btnSend.addEventListener("click", () => { void runExecute(); });
+    btnCancel.addEventListener("click", () => { void runCancel(); });
+
+    if (btnSwitch) {
+      for (const p of presets) {
+        const chip = mkBtn(`${p.name} (${p.count})`, "chip");
+        chip.addEventListener("click", () => {
+          activePresetId = String(p.id || p.name);
+          activePresetName = String(p.name);
+          activeCount = Number(p.count || 0);
+          void runExecute();
+        });
+        pickerRow.appendChild(chip);
+      }
+      btnSwitch.addEventListener("click", () => {
+        pausedForSwitch = true;
+        if (autoRelayTimer) {
+          clearInterval(autoRelayTimer);
+          autoRelayTimer = null;
+        }
+        pickerRow.style.display = pickerRow.style.display === "none" ? "flex" : "none";
+        renderTitle();
+      });
+    }
+
+    btnRow.appendChild(btnSend);
+    if (btnSwitch) btnRow.appendChild(btnSwitch);
+    btnRow.appendChild(btnCancel);
+    mainRow.appendChild(leftWrap);
+    mainRow.appendChild(btnRow);
+    box.appendChild(mainRow);
+    if (btnSwitch) box.appendChild(pickerRow);
+    if (mode === "countdown") box.appendChild(progressTrack);
+    document.body.appendChild(box);
+    autoRelayBannerEl = box;
+    renderTitle();
+
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (autoRelayBannerEl === box) {
+          box.style.transform = "translate(-50%,0)";
+          box.style.opacity = "1";
+        }
+      });
+    } else {
+      box.style.transform = "translate(-50%,0)";
+      box.style.opacity = "1";
+    }
+
+    if (mode === "countdown") {
+      autoRelayTimer = setInterval(() => {
+        if (executing || pausedForSwitch || pausedByHover) return;
+        remainSec -= 1;
+        if (remainSec <= 0) {
+          void runExecute();
+        } else {
+          renderTitle();
+        }
+      }, 1000);
+    } else {
+      let idleSec = 0;
+      autoRelayTimer = setInterval(() => {
+        if (pausedByHover || pausedForSwitch) return;
+        idleSec += 1;
+        if (idleSec >= 45) {
+          void runCancel();
+        }
+      }, 1000);
+    }
+  }
+
+  async function handleAutoRelayWindowMessage(event) {
+    try {
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      const msg = event.data;
+      if (!msg || msg.source !== "wb-sync-post-observer" || msg.type !== "WEIBO_POST_CREATED") return;
+      const resp = await chrome.runtime?.sendMessage?.({
+        action: "AUTO_RELAY_DETECTED",
+        payload: msg.payload || {},
+      });
+      if (!resp || !resp.ok || resp.ignored) return;
+      if (resp.firedImmediately) {
+        showDirectToast(
+          resp.queued
+            ? `已自动排队散列至【${resp.presetName}(${resp.accountCount}号)】`
+            : `已自动散列发布至【${resp.presetName}(${resp.accountCount}号)】`
+        );
+        return;
+      }
+      if (resp.shouldPrompt) {
+        showAutoRelayBanner(resp);
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener("message", handleAutoRelayWindowMessage);
   window.addEventListener("pointerdown", handleToolkitFullCopyTrigger, { capture: true, passive: true });
   window.addEventListener("click", handleToolkitFullCopyTrigger, { capture: true, passive: true });
   window.__weiboSyncCopyBridgeCleanup = () => {
+    window.removeEventListener("message", handleAutoRelayWindowMessage);
     window.removeEventListener("pointerdown", handleToolkitFullCopyTrigger, { capture: true });
     window.removeEventListener("click", handleToolkitFullCopyTrigger, { capture: true });
+    dismissAutoRelayBanner();
     try { barObserver.disconnect(); } catch (_) {}
     if (injectDebounceTimer) {
       clearTimeout(injectDebounceTimer);

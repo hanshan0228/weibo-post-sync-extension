@@ -4087,6 +4087,104 @@ test('directPostToWeiboPlatform 捕获回执链接后在关闭结果弹窗前即
   assert.equal(parsed.postUrl, 'https://weibo.com/7007048546/5381506060780487');
 });
 
+test('散列发布遇到延迟弹出的 AI 敏感词风险确认弹窗（按钮 loading 超过 2.1s 后弹出）时，继续等待并自动点确认', async () => {
+  const vis = () => ({ width: 100, height: 24 });
+  const textarea = { value: '', focus() {}, dispatchEvent() {}, getBoundingClientRect: vis, getClientRects: () => [vis()] };
+  let published = false;
+  let pollTicks = 0;
+  let confirmed = false;
+  let loadingActive = false;
+  const confirmBtn = {
+    innerText: '确认',
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    click() {
+      confirmed = true;
+      loadingActive = false;
+    },
+  };
+  const aiRiskDialog = {
+    className: 'n-dialog',
+    innerText: '提示 风险等级：高；敏感词：抑郁/小习；AI判定：一号首长相关/负面情感；微博文案含有敏感词【小习】 点击【确认】继续发送，点击【取消】返回修改 取消 确认',
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    querySelectorAll: (sel) => (sel.includes('button') ? [confirmBtn] : []),
+  };
+  const publishBtn = {
+    innerText: '保存并发布',
+    disabled: false,
+    classList: { contains: (cls) => loadingActive && cls === 'n-button--loading' },
+    getAttribute: () => null,
+    scrollIntoView() {},
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    click() {
+      published = true;
+      loadingActive = true;
+    },
+  };
+  const scatterRadio = {
+    innerText: '散列发布',
+    classList: { contains: () => true },
+    getAttribute: () => 'true',
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    click() {},
+  };
+  let checked = false;
+  const acctBox = {
+    innerText: '微资讯',
+    classList: { contains: (cls) => cls === 'account_selector_checkbox' || (checked && cls === 'n-checkbox--checked') },
+    getAttribute: (k) => (k === 'aria-checked' ? String(checked) : null),
+    getBoundingClientRect: vis,
+    getClientRects: () => [vis()],
+    scrollIntoView() {},
+    closest: () => acctBox,
+    querySelector: (s) => (s.includes('label') ? { innerText: '微资讯', getBoundingClientRect: vis, getClientRects: () => [vis()] } : { checked }),
+    dispatchEvent() {},
+    click() { checked = !checked; },
+  };
+  const c = load({
+    window: {
+      location: { href: 'https://ai-publish-platform.weibo.com/#/post', hostname: 'ai-publish-platform.weibo.com' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      HTMLTextAreaElement: { prototype: {} },
+      HTMLInputElement: { prototype: {} },
+      dispatchEvent() {},
+    },
+    document: {
+      title: '发博 - 微博内容运营平台',
+      body: { innerText: '', innerHTML: '', appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ style: {}, remove() {} }),
+      querySelector: (sel) => (sel.includes('textarea') ? textarea : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.n-checkbox--checked') || sel.includes('aria-checked="true"')) return checked ? [acctBox] : [];
+        if (sel.includes('.n-checkbox__label') || sel.includes('.account_selector_checkbox')) return [acctBox];
+        if (sel.includes('.n-radio')) return [scatterRadio];
+        if (published && sel.includes('.n-dialog') && !sel.includes('button')) {
+          pollTicks += 1;
+          // 模拟前 8 轮还在跑 AI 风险检测接口（>2.1s），第 9 轮才弹出敏感词确认框
+          if (pollTicks >= 9 && !confirmed) return [aiRiskDialog];
+          return [];
+        }
+        if (sel.includes('n-button--loading')) return loadingActive ? [publishBtn] : [];
+        if (sel.includes('button')) return [publishBtn];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const res = await c.directPostToWeiboPlatform({ account: '微资讯', content: '延迟AI风险弹窗散列测试', scatterPublish: true }, false);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.scatterPublish, true);
+  assert.equal(confirmed, true, '延迟弹出的 AI 敏感词确认弹窗应被自动点击确认');
+});
+
 
 
 
