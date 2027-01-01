@@ -485,7 +485,7 @@
               </div>
             </div>
             <div class="topic-bento-grid">
-              <label class="topic-bento-tile" for="topicAutoPublishToggle">
+              <label class="topic-bento-tile" for="topicAutoPublishToggle" title="本机通过插件发稿/定时，或在 weibo.com / 发稿中台手动点发布后，立即自动申请话题主持人并置顶（无需等巡检）">
                 <div class="topic-bento-top">
                   <span class="topic-bento-icon" aria-hidden="true">
                     <svg viewBox="0 0 18 18" fill="none"><path d="M11.2 3.2 14.8 6.8l-1.5 1.5-1.1-.4-2.5 2.5.4 1.6-1.2 1.2-2.2-2.2-2.8 2.8-.7-.7 2.8-2.8-2.2-2.2 1.2-1.2 1.6.4 2.5-2.5-.4-1.1 1.5-1.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
@@ -495,11 +495,11 @@
                     <span class="slider"></span>
                   </span>
                 </div>
-                <div class="topic-bento-title">发博自动置顶</div>
-                <div class="topic-bento-desc">匹配监控 UID 时自动申请并置顶</div>
+                <div class="topic-bento-title">发博秒级申请</div>
+                <div class="topic-bento-desc">本机插件 / 网页 / 中台发博立即置顶</div>
               </label>
 
-              <label class="topic-bento-tile" for="topicAutoMonitorToggle">
+              <label class="topic-bento-tile" for="topicAutoMonitorToggle" title="按下方间隔（±15% 抖动）定期扫描目标主页，兜底手机端或其他电脑发出的新微博">
                 <div class="topic-bento-top">
                   <span class="topic-bento-icon" aria-hidden="true">
                     <svg viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="2.1" stroke="currentColor" stroke-width="1.5"/><path d="M5.4 12.6a5.1 5.1 0 0 1 0-7.2m7.2 0a5.1 5.1 0 0 1 0 7.2M3.2 14.8a8.2 8.2 0 0 1 0-11.6m11.6 0a8.2 8.2 0 0 1 0 11.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
@@ -509,8 +509,8 @@
                     <span class="slider"></span>
                   </span>
                 </div>
-                <div class="topic-bento-title">定时巡检新博</div>
-                <div class="topic-bento-desc">按间隔（±15% 抖动）检查最新微博</div>
+                <div class="topic-bento-title">定时巡检兜底</div>
+                <div class="topic-bento-desc">定期扫主页，兼顾手机 / 他机发博</div>
               </label>
             </div>
             <div class="topic-monitor-bar">
@@ -752,6 +752,17 @@
           </div>
         </div>
         <div class="hs-doc-hint" id="hsDocSummaryText" style="max-width: 100%;">目标表：默认热搜表</div>
+        <div id="hsAutoBoardWatchBar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0 8px;padding:6px 9px;border-radius:9px;background:var(--surface-recessed, #F9F8F6);border:1px solid var(--border, rgba(24,24,27,0.085));font-size:11px;">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--text-main, #18181B);white-space:nowrap;" title="开启后：每4分钟静默扫微博主榜与实时上升，命中本机新浪热点近期发过且由新浪热点主持的话题时自动入列表或写表（更新时自动保护已标「商业」列、不降级主榜）">
+            <input type="checkbox" id="hsAutoBoardWatchEnabled">
+            <span>自动抓榜</span>
+          </label>
+          <select id="hsAutoBoardWatchMode" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;" title="选择自动抓榜命中后的处理方式">
+            <option value="review">待确认(手动选热点/商业)</option>
+            <option value="auto">自动直写(护商业列)</option>
+          </select>
+          <button type="button" id="btnHsRunBoardWatchNow" class="btn-xs btn-outline" title="立即抓一次当前主榜与实时上升榜">立即抓榜</button>
+        </div>
 
         <!-- 可折叠自定义模型与文档配置面板 -->
         <div id="hsConfigDrawer" class="hs-config-drawer" style="display: none;">

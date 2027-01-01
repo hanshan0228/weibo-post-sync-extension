@@ -1720,6 +1720,73 @@ async function resolvePostInfoSmart(canonicalUrl) {
   });
 }
 
+async function inspectTopicHostViaMobileJsonInPinner(hashtag, hostAccountName = "新浪热点") {
+  if (typeof fetch !== "function") return null;
+  const tag = normalizeWeiboTopic(hashtag);
+  if (!tag) return null;
+  const hostName = String(hostAccountName || "新浪热点").trim() || "新浪热点";
+  const cid = encodeURIComponent(`231522type=1&q=#${tag}#`);
+  const url = `https://m.weibo.cn/api/container/getIndex?containerid=${cid}`;
+  let controller = null;
+  let timer = null;
+  try {
+    if (typeof AbortController === "function") {
+      controller = new AbortController();
+      timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, 8000);
+    }
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json, text/plain, */*" },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp || !resp.ok) return null;
+    const rawText = typeof resp.text === "function" ? await resp.text() : "";
+    if (!rawText || rawText[0] !== "{") return null;
+    let json = null;
+    try { json = JSON.parse(rawText); } catch (_) { return null; }
+    if (!json || json.ok !== 1 || !json.data || typeof json.data !== "object") return null;
+
+    let detectedHost = "";
+    const headCards = Array.isArray(json.data.cardlistInfo?.cardlist_head_cards)
+      ? json.data.cardlistInfo.cardlist_head_cards
+      : [];
+    for (const hc of headCards) {
+      const dt = String(hc?.head_data?.downtext || "").trim();
+      const m = dt.match(/主持人[：:]\s*([^\s|｜]+)/);
+      if (m && m[1]) {
+        detectedHost = m[1].trim();
+        break;
+      }
+    }
+    if (!detectedHost && Array.isArray(json.data.cards)) {
+      for (const card of json.data.cards) {
+        const grp = Array.isArray(card?.card_group) ? card.card_group : [];
+        if (!grp.some((g) => String(g?.desc || "").includes("话题主持人"))) continue;
+        const hostItem = grp.find((g) => g?.user?.screen_name);
+        if (hostItem?.user?.screen_name) {
+          detectedHost = String(hostItem.user.screen_name).trim();
+          break;
+        }
+      }
+    }
+
+    if (detectedHost) {
+      if (detectedHost === hostName) {
+        return { hostStatus: "self", hostName: detectedHost };
+      }
+      if (/暂无|申请|虚位/.test(detectedHost)) {
+        return { hostStatus: "none", hostName: "" };
+      }
+      return { hostStatus: "other", hasOtherHost: true, hostName: detectedHost };
+    }
+    return { hostStatus: "none", hostName: "" };
+  } catch (_) {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function inspectTopicSmart(resolveTabId, hashtag, hostAccountName = "新浪热点") {
   if (typeof fetch === "function") {
     const httpRes = await inspectTopicViaHttp(hashtag, hostAccountName);
@@ -3001,6 +3068,30 @@ async function processSingleTopicPinTask(task, cfg, tabOrGetter) {
       }
     }
 
+    // 等待审核复核阶段（已申请状态）：先用 m.weibo.cn JSON 免风控快检，未通过前不碰 s.weibo.com 也不拉起后台标签页
+    if (!cachedInspected && topicItem.status === "applied") {
+      const mobileReview = await inspectTopicHostViaMobileJsonInPinner(hashtag, cfg.hostAccountName).catch(() => null);
+      if (mobileReview?.hostStatus === "none") {
+        topicPinLog(`#${hashtag}# 审核中（移动端复核暂无主持人），下轮继续等待`, "info");
+        updatedTopics.push({
+          ...topicItem,
+          note: topicItem.submissionUnknown
+            ? "此前申请结果未知，复核暂无主持人，继续等待"
+            : "审核中，等待权限生效",
+        });
+        continue;
+      }
+      if (mobileReview?.hostStatus === "other") {
+        const otherName = mobileReview.hostName ? `（${mobileReview.hostName}）` : "";
+        topicPinLog(`#${hashtag}# 已被其他主持人认领${otherName}，跳过`, "info");
+        updatedTopics.push({ ...topicItem, status: "skipped_other_host", note: `已有其他主持人${otherName}` });
+        continue;
+      }
+      if (mobileReview?.hostStatus === "self") {
+        topicPinLog(`#${hashtag}# 移动端复核已通过审核，正在获取管理入口执行置顶...`, "info");
+      }
+    }
+
     topicPinLog(`检测话题 #${hashtag}# 权限...`);
     const inspected = cachedInspected || await inspectTopicSmart(resolveTabId, hashtag, cfg.hostAccountName);
     if (inspected?.loginRequired) {
@@ -3920,7 +4011,7 @@ async function handleManualQuitHost({ topics = [], keyword = "" } = {}) {
   });
 }
 
-async function checkWeiboMonitorOnce({ manual = false } = {}) {
+async function checkWeiboMonitorOnce({ manual = false, allowAutoPinOnPublish = false } = {}) {
   if (topicMonitorRunningPromise) {
     if (!manual) topicMonitorNeedRearm = true;
     return topicMonitorRunningPromise;
@@ -3936,7 +4027,8 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
     let stoppedBySchedule = false;
     if (!manual) {
       const gate = shouldMonitorRunNow(cfg, Date.now());
-      if (!gate.allowed) {
+      const allowedByPublishHook = Boolean(allowAutoPinOnPublish && cfg.autoPinOnPublish);
+      if (!gate.allowed && !allowedByPublishHook) {
         if (gate.expired && cfg.autoMonitorEnabled) {
           topicPinLog(`[计划] ${gate.reason}，自动停止主页巡检`, "info");
           stoppedBySchedule = true;
@@ -3956,13 +4048,13 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
         await saveTopicMonitorStatus({ lastRunAt: Date.now(), ok: true, skippedBySchedule: true, reason: gate.reason }).catch(() => {});
         return { ok: true, skippedBySchedule: true, reason: gate.reason };
       }
-      if (!cfg.autoMonitorEnabled && !(cfg.schedule?.enabled && cfg.schedule?.mode === "window")) {
+      if (!allowedByPublishHook && !cfg.autoMonitorEnabled && !(cfg.schedule?.enabled && cfg.schedule?.mode === "window")) {
         return { ok: true, skippedBySchedule: true, reason: "巡检未开启" };
       }
-      if (!cfg.autoMonitorEnabled && cfg.schedule?.enabled && cfg.schedule?.mode === "window") {
+      if (!allowedByPublishHook && !cfg.autoMonitorEnabled && cfg.schedule?.enabled && cfg.schedule?.mode === "window") {
         topicPinLog(`[计划] 进入运行窗口 ${cfg.schedule.start}–${cfg.schedule.end}，自动开启主页巡检`, "info");
         await saveTopicPinConfig({ ...cfg, autoMonitorEnabled: true, monitorStartedAt: Date.now() });
-      } else {
+      } else if (!allowedByPublishHook) {
         await syncTopicMonitorAlarm(cfg);
       }
     }
@@ -4153,4 +4245,158 @@ async function checkWeiboMonitorOnce({ manual = false } = {}) {
       topicMonitorRunningPromise = null;
     }
   }
+}
+
+let lastPlatformPublishHintAt = 0;
+let platformPublishHintTimer = null;
+let platformPublishRetryTimer = null;
+
+function isTopicPinInstantTriggerAllowed(cfg) {
+  return Boolean(cfg && typeof cfg === "object" && cfg.autoPinOnPublish);
+}
+
+async function handleTopicPinInstantWeiboPost(payload = {}) {
+  const cfg = await getTopicPinConfig();
+  if (!isTopicPinInstantTriggerAllowed(cfg, Date.now())) {
+    return { ok: true, ignored: true, reason: "disabled" };
+  }
+  if (payload.isRetweet) {
+    return { ok: true, ignored: true, reason: "retweet" };
+  }
+  if (
+    payload.visibleType != null &&
+    (Number(payload.visibleType) !== 0 || Number(payload.visibleListId || 0) > 0)
+  ) {
+    return { ok: true, ignored: true, reason: "non_public" };
+  }
+
+  const bid = String(payload.bid || "").trim();
+  const mid = String(payload.mid || "").trim();
+  if (!bid && !mid) {
+    return { ok: true, ignored: true, reason: "missing_id" };
+  }
+
+  let author = String(payload.author || "").trim();
+  let uid = String(payload.uid || "").trim();
+  let text = String(payload.textRaw || "").trim();
+  let isVote = Boolean(payload.isVote);
+  let visibleType = payload.visibleType != null ? Number(payload.visibleType) : null;
+  let visibleListId = Number(payload.visibleListId || 0);
+  let isRetweet = Boolean(payload.isRetweet);
+
+  let hashtags = extractHashtagsFromText(text);
+  // 缺少作者/可见性/话题时，补拉一次完整正文（防长微博截断或字段缺失）
+  if (
+    typeof fetchWeiboStatusForCopyBridge === "function" &&
+    (!author || visibleType === null || hashtags.length === 0)
+  ) {
+    const apiData = await fetchWeiboStatusForCopyBridge(bid || mid, bid && mid && bid !== mid ? mid : "").catch(() => null);
+    if (apiData) {
+      if (apiData.author) author = String(apiData.author).trim();
+      if (apiData.textRaw && apiData.textRaw.length >= text.length) text = String(apiData.textRaw).trim();
+      if (apiData.isVote) isVote = true;
+      if (apiData.isRetweet) isRetweet = true;
+      if (apiData.visibleType != null) visibleType = Number(apiData.visibleType);
+      if (apiData.visibleListId != null) visibleListId = Number(apiData.visibleListId);
+      hashtags = extractHashtagsFromText(text);
+    }
+  }
+
+  if (isRetweet) {
+    return { ok: true, ignored: true, reason: "retweet" };
+  }
+  if (visibleType !== null && (visibleType !== 0 || visibleListId > 0)) {
+    return { ok: true, ignored: true, reason: "non_public" };
+  }
+
+  const effectiveUid = uid || (author && normalizeTopicAccountName(author) === normalizeTopicAccountName(cfg.hostAccountName) ? String(cfg.monitorUid || "").trim() : "");
+  const postUrl = bid
+    ? (effectiveUid ? `https://weibo.com/${effectiveUid}/${bid}` : `https://weibo.com/detail/${mid || bid}`)
+    : `https://weibo.com/detail/${mid}`;
+
+  const accountMatch = matchesAutoPinTargetAccount({ account: author, postUrl }, cfg);
+  if (!accountMatch.matched) {
+    return { ok: true, ignored: true, reason: "account_mismatch" };
+  }
+
+  const monitorPostId = mid || bid;
+  const { topicPinLastPostId } = await chrome.storage.local.get(["topicPinLastPostId"]).catch(() => ({}));
+  if (topicPinLastPostId && topicPinLastPostId === monitorPostId) {
+    return { ok: true, ignored: true, reason: "duplicate" };
+  }
+
+  topicPinLog(
+    `PC发博秒级捕获新微博 (${postUrl})，话题: ${hashtags.length ? hashtags.map((h) => `#${h}#`).join(" ") : "无"}`,
+    "info"
+  );
+  await saveTopicMonitorStatus({
+    lastRunAt: Date.now(),
+    ok: true,
+    newPost: true,
+    postId: monitorPostId,
+    postUrl,
+    reason: "",
+  }).catch(() => {});
+
+  const task = await enqueueTopicPinTask({
+    mode: "auto_monitor",
+    postUrl,
+    text,
+    hashtags,
+    isVote,
+    autoPin: true,
+    monitorPostId,
+  });
+  return { ok: true, enqueued: true, taskId: task?.id || "", postUrl };
+}
+
+async function handleTopicPinPlatformPublishHint(payload = {}, options = {}) {
+  const cfg = await getTopicPinConfig();
+  if (!cfg.monitorUid || !isTopicPinInstantTriggerAllowed(cfg, Date.now())) {
+    return { ok: true, ignored: true, reason: "disabled" };
+  }
+  const now = Date.now();
+  const cooldownMs = Number.isFinite(Number(options.cooldownMs)) ? Number(options.cooldownMs) : 5000;
+  if (now - lastPlatformPublishHintAt < cooldownMs) {
+    return { ok: true, ignored: true, reason: "cooldown" };
+  }
+  lastPlatformPublishHintAt = now;
+
+  const firstDelayMs = Number.isFinite(Number(options.firstDelayMs)) ? Number(options.firstDelayMs) : 2200;
+  const retryDelayMs = Number.isFinite(Number(options.retryDelayMs)) ? Number(options.retryDelayMs) : 4000;
+
+  if (platformPublishHintTimer) {
+    clearTimeout(platformPublishHintTimer);
+    platformPublishHintTimer = null;
+  }
+  if (platformPublishRetryTimer) {
+    clearTimeout(platformPublishRetryTimer);
+    platformPublishRetryTimer = null;
+  }
+
+  topicPinLog(
+    `检测到发稿中台手动发布成功 (${payload?.signal || "platform"})，${(firstDelayMs / 1000).toFixed(1)}秒后立即核对最新微博...`,
+    "info"
+  );
+
+  const runCheck = async () => {
+    const res = await checkWeiboMonitorOnce({ manual: false, allowAutoPinOnPublish: true }).catch(() => null);
+    if (res && res.ok && !res.newPost && !res.skippedBySchedule && retryDelayMs > 0) {
+      platformPublishRetryTimer = setTimeout(() => {
+        platformPublishRetryTimer = null;
+        checkWeiboMonitorOnce({ manual: false, allowAutoPinOnPublish: true }).catch(() => {});
+      }, retryDelayMs);
+    }
+    return res;
+  };
+
+  if (firstDelayMs <= 0) {
+    const res = await runCheck();
+    return { ok: true, scheduled: false, result: res };
+  }
+  platformPublishHintTimer = setTimeout(() => {
+    platformPublishHintTimer = null;
+    void runCheck();
+  }, firstDelayMs);
+  return { ok: true, scheduled: true, delayMs: firstDelayMs };
 }

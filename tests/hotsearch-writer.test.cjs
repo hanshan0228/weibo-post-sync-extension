@@ -1188,3 +1188,181 @@ test("recognizeHotsearchImage 在 local_first 模式下遇疑似漏字自动调�
     else global.fetch = prevFetch;
   }
 });
+
+test("directWriteHotsearchRowToDoc 在 preserveExistingCommercial 与 preventBoardDowngrade 开启时保护人工「商业」列且不降级主榜", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  try {
+    const grid = new Map([
+      ["0:0", { text: "日期" }],
+      ["0:1", { text: "话题" }],
+      ["1:0", { text: "1月1日" }],
+      ["1:1", { text: "#商业热搜测试#" }],
+      ["1:2", { text: "新浪热点" }],
+      ["1:3", { text: "" }],
+      ["1:7", { text: "商业" }],
+      ["1:8", { text: "实时" }],
+      ["2:0", { text: "1月1日" }],
+      ["2:1", { text: "#主榜防降级#" }],
+      ["2:2", { text: "新浪热点" }],
+      ["2:3", { text: "主榜" }],
+      ["2:7", { text: "热点" }],
+      ["2:8", { text: "热搜" }],
+    ]);
+    const writtenCols = [];
+    const sheet = {
+      getSheetId: () => "lqs80s",
+      getSheetName: () => "热搜表",
+      getIsInitialized: () => true,
+      getRowCount: () => 20,
+      getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+    };
+    global.document = { hidden: true, visibilityState: "hidden" };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: {
+          isReadOnly: () => false,
+          worksheetManager: { sheetList: [sheet] },
+        },
+        e2eTools: {
+          getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+        },
+        behaviorApi: {
+          cellApi: {
+            setSingleValue: async (payload) => {
+              writtenCols.push({ r: payload.rowIndex, c: payload.colIndex, v: payload.userEnterValue });
+              const key = `${payload.rowIndex}:${payload.colIndex}`;
+              const cur = grid.get(key) || {};
+              cur.text = payload.userEnterValue;
+              grid.set(key, cur);
+            },
+          },
+        },
+      },
+    };
+
+    // 1. 商业行从 实时 升级到 主榜，必须保留 H 列「商业」不被覆盖成「热点」
+    const res1 = await hw.directWriteHotsearchRowToDoc(
+      "lqs80s",
+      ["1月1日", "#商业热搜测试#", "新浪热点", "主榜", "", "", "", "热点", "热搜"],
+      { preserveExistingCommercial: true, preventBoardDowngrade: true }
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(res1.isUpdate, true);
+    assert.equal(grid.get("1:3").text, "主榜");
+    assert.equal(grid.get("1:7").text, "商业");
+    assert.equal(grid.get("1:8").text, "热搜");
+    assert.equal(writtenCols.some((w) => w.r === 1 && w.c === 7), false);
+
+    // 2. 已是主榜的行收到 实时上升 数据时，直接跳过不降级
+    const beforeWrites = writtenCols.length;
+    const res2 = await hw.directWriteHotsearchRowToDoc(
+      "lqs80s",
+      ["1月1日", "#主榜防降级#", "新浪热点", "", "", "", "", "热点", "实时"],
+      { preserveExistingCommercial: true, preventBoardDowngrade: true }
+    );
+    assert.equal(res2.ok, true);
+    assert.equal(res2.skippedDowngrade, true);
+    assert.equal(writtenCols.length, beforeWrites);
+    assert.equal(grid.get("2:3").text, "主榜");
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配本地话题并校验新浪热点主持，支持待确认入队与实时升级主榜", async () => {
+  const prevChrome = global.chrome;
+  const prevFetch = global.fetch;
+  const prevHostFn = global.inspectTopicHostViaMobileJsonInPinner;
+  try {
+    const store = {
+      hotsearchConfig: hw.normalizeHotsearchConfig({
+        autoBoardWatch: { enabled: true, mode: "review", intervalMin: 4, hostAccountName: "新浪热点" },
+      }),
+      topicPinTasks: [
+        { createdAt: Date.now(), topics: [{ hashtag: "一年办7000场的篮球赛，靠摊派维持" }] },
+        { createdAt: Date.now(), topics: [{ hashtag: "其他账号主持的热搜" }] },
+      ],
+      hotsearchHistory: [],
+    };
+    global.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of arr) out[k] = store[k];
+            return out;
+          },
+          set: async (patch) => { Object.assign(store, patch); },
+        },
+      },
+      runtime: { sendMessage: async () => {} },
+    };
+    let boardRound = 1;
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: 1,
+        data: {
+          cards: boardRound === 1
+            ? [
+                {
+                  title: "实时上升热点",
+                  card_group: [
+                    { desc: "一年办7000场的篮球赛靠摊派维持" },
+                    { desc: "其他账号主持的热搜" },
+                    { desc: "未发过的无关热搜" },
+                  ],
+                },
+              ]
+            : [
+                {
+                  title: "实时热点，每分钟更新一次",
+                  card_group: [
+                    { desc: "一年办7000场的篮球赛靠摊派维持" },
+                  ],
+                },
+              ],
+        },
+      }),
+    });
+    global.inspectTopicHostViaMobileJsonInPinner = async (word) => (
+      word.includes("篮球赛") ? { hostStatus: "self", hostName: "新浪热点" } : { hostStatus: "other", hostName: "某媒体" }
+    );
+
+    // 1. 第1轮：实时上升命中（忽略标点差异），只录入新浪热点主持项进入待确认 review
+    const r1 = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.matched, 1);
+    assert.equal(r1.reviewed, 1);
+    assert.equal(store.hotsearchHistory.length, 1);
+    assert.equal(store.hotsearchHistory[0].status, "review");
+    assert.equal(store.hotsearchHistory[0].listType, "实时");
+
+    // 2. 同级别再扫一次：不重复生成待确认卡片
+    const rDup = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
+    assert.equal(rDup.matched, 0);
+    assert.equal(store.hotsearchHistory.length, 1);
+
+    // 3. 第2轮冲上主榜：允许从 实时 升级到 主榜
+    boardRound = 2;
+    const rUp = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
+    assert.equal(rUp.ok, true);
+    assert.equal(rUp.matched, 1);
+    assert.equal(rUp.reviewed, 1);
+    assert.equal(store.hotsearchHistory[0].boardType, "主榜");
+    assert.equal(store.hotsearchHistory[0].listType, "热搜");
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFetch === undefined) delete global.fetch;
+    else global.fetch = prevFetch;
+    if (prevHostFn === undefined) delete global.inspectTopicHostViaMobileJsonInPinner;
+    else global.inspectTopicHostViaMobileJsonInPinner = prevHostFn;
+  }
+});

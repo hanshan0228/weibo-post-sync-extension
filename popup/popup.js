@@ -8845,6 +8845,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const fbToggle = document.getElementById("hsFallbackEnabled");
     if (fbToggle) fbToggle.checked = Boolean(cfg.fallback?.enabled);
+    const bwToggle = document.getElementById("hsAutoBoardWatchEnabled");
+    if (bwToggle) bwToggle.checked = Boolean(cfg.autoBoardWatch?.enabled);
+    const bwMode = document.getElementById("hsAutoBoardWatchMode");
+    if (bwMode) bwMode.value = cfg.autoBoardWatch?.mode === "auto" ? "auto" : "review";
     const bizToggle = document.getElementById("hsBusinessToggle");
     if (bizToggle) bizToggle.checked = Boolean(cfg.businessDefault);
     syncHotsearchBusinessPill();
@@ -8859,6 +8863,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       sheetId: getVal("hsSheetId"),
       ocrMode: getVal("hsOcrMode") || "local_only",
       businessDefault: Boolean(document.getElementById("hsBusinessToggle")?.checked),
+      autoBoardWatch: {
+        ...(cachedHotsearchConfig?.autoBoardWatch || {}),
+        enabled: Boolean(document.getElementById("hsAutoBoardWatchEnabled")?.checked),
+        mode: document.getElementById("hsAutoBoardWatchMode")?.value === "auto" ? "auto" : "review",
+      },
       primary: {
         name: getVal("hsPrimaryName"),
         apiBase: getVal("hsPrimaryBase"),
@@ -9781,6 +9790,51 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     } catch (err) {
       appendLog(`[热搜写入] 保存配置异常: ${err?.message || err}`, "error");
+    }
+  });
+
+  const saveHotsearchBoardWatchQuick = async () => {
+    const enabled = Boolean(document.getElementById("hsAutoBoardWatchEnabled")?.checked);
+    const mode = document.getElementById("hsAutoBoardWatchMode")?.value === "auto" ? "auto" : "review";
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "SAVE_HOTSEARCH_CONFIG",
+        config: { autoBoardWatch: { enabled, mode } },
+      });
+      if (resp?.ok) {
+        cachedHotsearchConfig = resp.config;
+        appendLog(
+          enabled
+            ? `[热搜写入] 自动抓榜已开启（${mode === "auto" ? "自动直写·护商业列" : "待确认模式"}）`
+            : "[热搜写入] 自动抓榜已关闭",
+          "info"
+        );
+      }
+    } catch (err) {
+      appendLog(`[热搜写入] 保存自动抓榜配置失败: ${err?.message || err}`, "error");
+    }
+  };
+  document.getElementById("hsAutoBoardWatchEnabled")?.addEventListener("change", saveHotsearchBoardWatchQuick);
+  document.getElementById("hsAutoBoardWatchMode")?.addEventListener("change", saveHotsearchBoardWatchQuick);
+
+  document.getElementById("btnHsRunBoardWatchNow")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnHsRunBoardWatchNow");
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "RUN_HOTSEARCH_BOARD_WATCH_NOW" });
+      if (resp?.ok) {
+        appendLog(
+          `[热搜写入] 立即抓榜完成：扫描 ${resp.scanned || 0} 条，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}）`,
+          resp.matched > 0 ? "success" : "info"
+        );
+        await loadHotsearchState();
+      } else {
+        appendLog(`[热搜写入] 立即抓榜失败: ${resp?.error || "未知错误"}`, "warn");
+      }
+    } catch (err) {
+      appendLog(`[热搜写入] 立即抓榜异常: ${err?.message || err}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 

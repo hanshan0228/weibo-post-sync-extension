@@ -454,6 +454,63 @@ function persistErrorLogEntry(entry) {
   }).catch((error) => console.warn("保存异常日志失败:", error?.message || error));
 }
 
+const DESKTOP_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
+const desktopNotifyCooldownMap = new Map();
+
+function classifyCriticalErrorForDesktopNotify(detail) {
+  const text = String(detail || "").trim();
+  if (!text) return null;
+  if (/登录态失效|登录已失效|请先登录|CAS\s*登录|未登录.*发稿中台/i.test(text)) {
+    return { key: "login_expired", title: "微博助手 · 登录态失效" };
+  }
+  if (/定时.*(?:失败|异常|中断)|调度.*失败|排程.*失败/i.test(text)) {
+    return { key: "schedule_error", title: "微博助手 · 定时发布异常" };
+  }
+  if (/未获取到真实博文链接|未拿到回执|核对失败|未确认提交/i.test(text)) {
+    return { key: "receipt_missing", title: "微博助手 · 发博回执异常" };
+  }
+  if (/写回失败|回写失败|补写失败/i.test(text)) {
+    return { key: "writeback_error", title: "微博助手 · 云文档写回异常" };
+  }
+  if (/发博失败|发布失败|阻断发送|流水线异常|自动散列.*异常/i.test(text)) {
+    return { key: "publish_error", title: "微博助手 · 发布异常" };
+  }
+  return null;
+}
+
+function notifyCriticalDesktopAlert(detail, now = Date.now()) {
+  try {
+    if (typeof chrome === "undefined" || typeof chrome.notifications?.create !== "function") return false;
+    const matched = classifyCriticalErrorForDesktopNotify(detail);
+    if (!matched) return false;
+    for (const [k, ts] of desktopNotifyCooldownMap.entries()) {
+      if (now - ts >= DESKTOP_NOTIFY_COOLDOWN_MS) desktopNotifyCooldownMap.delete(k);
+    }
+    const lastAt = desktopNotifyCooldownMap.get(matched.key) || 0;
+    if (now - lastAt < DESKTOP_NOTIFY_COOLDOWN_MS) return false;
+    desktopNotifyCooldownMap.set(matched.key, now);
+    if (desktopNotifyCooldownMap.size > 100) {
+      const oldestKey = desktopNotifyCooldownMap.keys().next().value;
+      if (oldestKey) desktopNotifyCooldownMap.delete(oldestKey);
+    }
+    const cleanMsg = String(detail || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const notifId = `wb_err_${matched.key}_${now}`;
+    const iconUrl = typeof chrome.runtime?.getURL === "function" ? chrome.runtime.getURL("icons/icon128.png") : "icons/icon128.png";
+    Promise.resolve(
+      chrome.notifications.create(notifId, {
+        type: "basic",
+        iconUrl,
+        title: matched.title,
+        message: cleanMsg,
+        priority: 2,
+      })
+    ).catch(() => {});
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function appendLog(detail, level = "info") {
   const now = Date.now();
   const time = formatLogTime(now);
@@ -463,6 +520,7 @@ function appendLog(detail, level = "info") {
   syncState();
   if (level === "error") {
     persistErrorLogEntry(entry);
+    notifyCriticalDesktopAlert(detail, now);
   }
 
   chrome.runtime.sendMessage({
@@ -9979,6 +10037,101 @@ async function handleAutoRelayExecute(relayId, chosenPresetId = "") {
   return dispatchRes;
 }
 
+function resolveManualScatterPresets(rawPresets = [], disabledAccounts = []) {
+  const disabledSet = new Set((Array.isArray(disabledAccounts) ? disabledAccounts : []).map((a) => String(a || "").trim()));
+  const out = [];
+  for (const p of Array.isArray(rawPresets) ? rawPresets : []) {
+    if (!p || typeof p !== "object") continue;
+    const name = String(p.name || "").trim();
+    const id = String(p.id || name).trim();
+    if (!name || !id) continue;
+    const accounts = Array.from(
+      new Set(
+        (Array.isArray(p.accounts) ? p.accounts : [])
+          .map((a) => String(a || "").trim())
+          .filter((a) => a && !disabledSet.has(a))
+      )
+    );
+    if (!accounts.length) continue;
+    out.push({ id, name, accounts, count: accounts.length });
+  }
+  return out;
+}
+
+async function handlePrepareCardScatterRelay(payload = {}) {
+  const stored = await chrome.storage.local.get([
+    "quickPostAccountPresets",
+    "disabledAccounts",
+    "silentMode",
+  ]).catch(() => ({}));
+  const presets = resolveManualScatterPresets(stored?.quickPostAccountPresets, stored?.disabledAccounts);
+  if (!presets.length) {
+    return { ok: false, error: "「快捷直发」中暂无可用账号分组，请先在插件中保存分组" };
+  }
+  const chosenId = String(payload.presetId || "").trim();
+  const selectedPreset = presets.find((p) => p.id === chosenId || p.name === chosenId) || presets[0];
+
+  const bid = String(payload.bid || "").trim();
+  const mid = String(payload.mid || "").trim();
+  const isVideoCard = Boolean(payload.isVideoCard);
+  const isVoteCard = Boolean(payload.isVoteCard);
+  const domImageUrls = isVideoCard ? [] : dedupeBridgeImageUrls(payload.domImageUrls);
+
+  let apiData = null;
+  if (bid || mid) {
+    apiData = await fetchWeiboStatusForCopyBridge(bid || mid, bid && mid && bid !== mid ? mid : "").catch(() => null);
+  }
+  const copiedText = String(payload.copiedText || "").trim();
+  const cardText = String(payload.cardText || "").trim();
+  let finalContent = String(apiData?.textRaw || copiedText || cardText || "").trim();
+  if (copiedText.length > finalContent.length) finalContent = copiedText;
+  if (finalContent && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(finalContent)) {
+    finalContent = `${finalContent} ${apiData.videoShortUrl}`;
+  }
+
+  const isVote = Boolean(isVoteCard || apiData?.isVote || /https?:\/\/vote\.weibo\.com\/\S+/i.test(finalContent));
+  if (isVote) {
+    return { ok: false, error: "投票微博请点击「直发」走投票克隆流程" };
+  }
+
+  const candidateImageUrls = apiData
+    ? dedupeBridgeImageUrls(apiData.imageUrls)
+    : (isVideoCard ? [] : domImageUrls);
+  if (!finalContent && !candidateImageUrls.length) {
+    return { ok: false, error: "未能提取到正文或图片" };
+  }
+
+  const savedImgUrls = await fetchAndSaveAutoRelayImages(candidateImageUrls);
+  const postTags = extractAutoRelayHashtags(finalContent);
+  prunePendingAutoRelays();
+  const relayId = `relay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  pendingAutoRelays.set(relayId, {
+    relayId,
+    content: finalContent,
+    imgUrls: savedImgUrls,
+    presets,
+    defaultPresetId: selectedPreset.id,
+    silentMode: stored?.silentMode !== false,
+    topics: postTags,
+    verifiedTopic: postTags[0] || "",
+    skipMuteOnCancel: true,
+    createdAt: Date.now(),
+  });
+
+  return {
+    ok: true,
+    shouldPrompt: true,
+    relayId,
+    summary: finalContent.replace(/\s+/g, " ").slice(0, 36),
+    presetId: selectedPreset.id,
+    presetName: selectedPreset.name,
+    accountCount: selectedPreset.count,
+    presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })),
+    mode: "countdown",
+    delaySec: 8,
+  };
+}
+
 async function handleAutoRelayCancel(relayId) {
   const id = String(relayId || "").trim();
   const pending = id ? pendingAutoRelays.get(id) : null;
@@ -9987,7 +10140,9 @@ async function handleAutoRelayCancel(relayId) {
   }
   pendingAutoRelays.delete(id);
   const mutedTopics = [];
-  const topicToMute = String(pending.verifiedTopic || (Array.isArray(pending.topics) ? pending.topics[0] : "") || "").trim();
+  const topicToMute = pending.skipMuteOnCancel
+    ? ""
+    : String(pending.verifiedTopic || (Array.isArray(pending.topics) ? pending.topics[0] : "") || "").trim();
   if (topicToMute) {
     const savedTopic = await rememberAutoRelayMutedTopic(topicToMute);
     if (savedTopic) mutedTopics.push(savedTopic);
@@ -9995,7 +10150,7 @@ async function handleAutoRelayCancel(relayId) {
   if (mutedTopics.length > 0) {
     appendLog(`[自动散列] 用户已取消本次自动散列，并记住跳过话题 #${mutedTopics[0]}#（24小时内同话题不再自动散列）`, "info");
   } else {
-    appendLog("[自动散列] 用户已取消本次自动散列发布", "info");
+    appendLog("[自动散列] 用户已取消本次散列发布", "info");
   }
   return { ok: true, mutedTopics };
 }
@@ -13431,6 +13586,10 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await closeIdleLocalOcrOffscreen().catch(() => {});
     return;
   }
+  if (alarm?.name === "hotsearchBoardWatchTick" && typeof runHotsearchAutoBoardWatchOnce === "function") {
+    await runHotsearchAutoBoardWatchOnce().catch((err) => appendLog(`[热搜写入] 自动抓榜异常: ${err?.message || err}`, "warn"));
+    return;
+  }
   if (alarm?.name === BG_TENCENT_TAB_CLEANUP_ALARM && typeof cleanupExpiredBackgroundTencentTabs === "function") {
     await cleanupExpiredBackgroundTencentTabs().catch(() => {});
     return;
@@ -13448,6 +13607,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm?.name === HEARTBEAT_ALARM_NAME) {
     if (typeof ensureTopicPinAlarms === "function") {
       await ensureTopicPinAlarms({ recoverRunningTasks: true }).catch(() => {});
+    }
+    if (typeof syncHotsearchBoardWatchAlarm === "function") {
+      syncHotsearchBoardWatchAlarm().catch(() => {});
     }
   }
   await cleanupExpiredDoneSchedules().catch(() => {});
@@ -14294,10 +14456,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "AUTO_RELAY_DETECTED") {
-    handleAutoRelayDetected(request.payload || {})
+    const detectedPayload = request.payload || {};
+    if (typeof handleTopicPinInstantWeiboPost === "function") {
+      handleTopicPinInstantWeiboPost(detectedPayload).catch((err) =>
+        appendLog(`[话题置顶] PC发博秒级触发异常: ${err?.message || err}`, "warn")
+      );
+    }
+    handleAutoRelayDetected(detectedPayload)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
+  }
+
+  if (request.action === "TOPIC_PIN_PLATFORM_PUBLISH_HINT") {
+    if (state.isRunning) {
+      sendResponse({ ok: true, ignored: true, reason: "pipeline_running" });
+      return false;
+    }
+    if (typeof handleTopicPinPlatformPublishHint === "function") {
+      handleTopicPinPlatformPublishHint(request.payload || {})
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+    sendResponse({ ok: true, ignored: true, reason: "handler_unavailable" });
+    return false;
   }
 
   if (request.action === "AUTO_RELAY_EXECUTE") {
@@ -14309,6 +14492,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "AUTO_RELAY_CANCEL") {
     handleAutoRelayCancel(request.relayId)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "GET_QUICK_SCATTER_PRESETS") {
+    chrome.storage.local.get(["quickPostAccountPresets", "disabledAccounts"]).then((stored) => {
+      const presets = resolveManualScatterPresets(stored?.quickPostAccountPresets, stored?.disabledAccounts);
+      sendResponse({ ok: true, presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })) });
+    }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "PREPARE_CARD_SCATTER_RELAY") {
+    handlePrepareCardScatterRelay(request.payload || {})
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
@@ -14724,6 +14922,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     saveHotsearchConfig(request.config || {})
       .then((config) => sendResponse({ ok: true, config }))
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "RUN_HOTSEARCH_BOARD_WATCH_NOW") {
+    if (typeof runHotsearchAutoBoardWatchOnce !== "function") {
+      sendResponse({ ok: false, error: "自动抓榜模块未加载" });
+      return false;
+    }
+    runHotsearchAutoBoardWatchOnce({ manual: true })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
@@ -15671,7 +15880,7 @@ async function handleAddScheduleTasks(newTasks) {
       if (!task || typeof task.content !== "string" || !task.content.trim()) throw new Error("定时任务正文不能为空");
       if (!Number.isFinite(task.fireAtTimestamp) || task.fireAtTimestamp <= 0) throw new Error("定时任务时间无效");
       const id = task.id || `sched_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 8)}`;
-      const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose"]);
+      const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose", "hotsearchBoardWatchTick"]);
       if (typeof id !== "string" || ids.has(id) || reservedAlarmNames.has(id)) throw new Error("定时任务ID重复或无效");
       ids.add(id);
       return {
@@ -15741,7 +15950,7 @@ async function handleBatchCancelSchedule(taskIds) {
     if (scheduledTasks.some((task) => taskIds.includes(task.id) && task.status === "firing")) {
       throw new Error("发布中的任务不能删除，请先停止并等待当前处理结束");
     }
-    const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose"]);
+    const reservedAlarmNames = new Set([HEARTBEAT_ALARM_NAME, MAINTENANCE_ALARM_NAME, "topicPinTick", "topicMonitorTick", "hotsearchOcrIdleClose", "hotsearchBoardWatchTick"]);
     const removedIds = scheduledTasks
       .filter((task) => task && taskIds.includes(task.id) && !reservedAlarmNames.has(task.id))
       .map((task) => task.id);

@@ -61,8 +61,20 @@
     const mid = String(rawData.idstr || rawData.mid || (rawData.id ? String(rawData.id) : "")).trim();
     if (!bid && !mid) return null;
     const author = String(rawData.user?.screen_name || rawData.screen_name || "").trim();
+    const uid = String(rawData.user?.idstr || rawData.user?.id || "").trim();
     const isRetweet = Boolean(rawData.retweeted_status && typeof rawData.retweeted_status === "object");
     const textRaw = String(rawData.text_raw || rawData.text || "").replace(/<[^>]+>/g, "").trim().slice(0, 2000);
+    const piType = String(rawData.page_info?.object_type || rawData.page_info?.type || "").toLowerCase();
+    const piUrl = String(rawData.page_info?.page_url || rawData.page_info?.short_url || "");
+    const isVote = Boolean(
+      rawData.is_vote ||
+      rawData.vote ||
+      rawData.vote_id ||
+      piType.includes("vote") ||
+      piType.includes("poll") ||
+      /vote\.weibo\.com/i.test(piUrl) ||
+      /https?:\/\/vote\.weibo\.com\/\S+/i.test(textRaw)
+    );
     let visibleType = null;
     let visibleListId = 0;
     const rawVisible = rawData.visible;
@@ -82,7 +94,7 @@
     if (visibleType === null && reqVisibleType != null && Number.isFinite(Number(reqVisibleType))) {
       visibleType = Number(reqVisibleType);
     }
-    return { bid, mid, author, isRetweet, visibleType, visibleListId, textRaw, ts: Date.now() };
+    return { bid, mid, uid, author, isRetweet, isVote, visibleType, visibleListId, textRaw, ts: Date.now() };
   }
 
   function emitPostCreated(json, reqVisibleType = null) {

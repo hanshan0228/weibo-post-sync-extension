@@ -555,3 +555,71 @@ test('暂无主持人且无其他账号发博（独家首发）直接放行，�
   assert.equal(rUnchecked.ignored, true);
   assert.equal(rUnchecked.reason, 'topic_host_mismatch');
 });
+
+test('notifyCriticalDesktopAlert 仅对核心异常发桌面通知并遵守5分钟同类冷却', () => {
+  const { c } = setupSw();
+  const created = [];
+  c.chrome.notifications = {
+    create: async (id, opts) => { created.push({ id, opts }); },
+  };
+  c.chrome.runtime.getURL = (p) => `chrome-extension://mock/${p}`;
+
+  const t0 = 1_700_000_000_000;
+  // 普通错误不弹窗
+  assert.equal(c.notifyCriticalDesktopAlert('某次轻微解析警告', t0), false);
+  // 登录态失效立即弹窗
+  assert.equal(c.notifyCriticalDesktopAlert('发稿中台登录态失效，请重新登录', t0), true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].opts.title, '微博助手 · 登录态失效');
+  // 5分钟内同类重复错误被冷却抑制
+  assert.equal(c.notifyCriticalDesktopAlert('发稿中台登录态失效，请重新登录', t0 + 60_000), false);
+  assert.equal(created.length, 1);
+  // 不同类别（定时失败）可独立提醒
+  assert.equal(c.notifyCriticalDesktopAlert('定时任务执行失败: 网络超时', t0 + 60_000), true);
+  assert.equal(created.length, 2);
+  assert.equal(created[1].opts.title, '微博助手 · 定时发布异常');
+  // 超过5分钟冷却后允许再次提醒
+  assert.equal(c.notifyCriticalDesktopAlert('发稿中台登录态失效，请重新登录', t0 + 6 * 60_000), true);
+  assert.equal(created.length, 3);
+});
+
+test('handlePrepareCardScatterRelay 为微博卡片原地散列准备8秒可取消任务，拒绝投票博且取消时不误屏蔽话题', async () => {
+  const { c, store } = setupSw({
+    quickPostAccountPresets: [
+      { id: 'p1', name: '热点矩阵组', accounts: ['新浪热点', '微资讯', '新浪民生'] },
+    ],
+    disabledAccounts: ['新浪民生'],
+    silentMode: true,
+  });
+
+  // 投票博拦截
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#投票测试# https://vote.weibo.com/h5/index/index?vote_id=1',
+    imageUrls: [],
+    isVideo: false,
+    isVote: true,
+  });
+  const rVote = await c.handlePrepareCardScatterRelay({ bid: 'BV1', presetId: 'p1' });
+  assert.equal(rVote.ok, false);
+  assert.match(rVote.error, /投票/);
+
+  // 正常卡片 -> 准备 8s 可取消倒计时任务（保留手动选组内所有未停用账号）
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#原地散列测试# 完整正文内容',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+  });
+  const rOk = await c.handlePrepareCardScatterRelay({ bid: 'BC1', presetId: 'p1' });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.shouldPrompt, true);
+  assert.equal(rOk.mode, 'countdown');
+  assert.equal(rOk.delaySec, 8);
+  assert.equal(rOk.accountCount, 2);
+
+  // 手动卡片散列点击取消时，不把话题写入24h静音列表
+  const cancelRes = await c.handleAutoRelayCancel(rOk.relayId);
+  assert.equal(cancelRes.ok, true);
+  assert.deepEqual([...cancelRes.mutedTopics], []);
+  assert.equal(store.__autoRelayMutedTopics__, undefined);
+});

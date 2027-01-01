@@ -1301,3 +1301,131 @@ test('quitHostForTopicViaHttp 正确调用 s.weibo.com/ajax/claim/admin 并识�
   assert.ok(req.body.includes('object_id=1022%3A231522abc'));
 });
 
+test('handleTopicPinInstantWeiboPost 受 autoPinOnPublish 控制，秒级捕获新浪热点公开原创博入队并过滤转发/非公开/他号/重复', async () => {
+  const h = createTopicHarness({
+    topicPinConfig: {
+      autoMonitorEnabled: true,
+      autoPinOnPublish: false,
+      hostAccountName: '新浪热点',
+      monitorUid: '2318910945',
+    },
+  });
+  h.context.processTopicPinQueue = async () => {};
+
+  // 1. 发博秒级申请开关关闭时，即使开了定时巡检也不触发秒级监听
+  const rOff = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'B1', mid: '9001', uid: '2318910945', author: '新浪热点', visibleType: 0, textRaw: '#测试话题#' })`);
+  assert.equal(rOff.ignored, true);
+  assert.equal(rOff.reason, 'disabled');
+
+  // 单独开启发博秒级申请（关闭定时巡检，验证零轮询也能秒级触发）
+  await h.run(`saveTopicPinConfig({ autoMonitorEnabled: false, autoPinOnPublish: true, hostAccountName: '新浪热点', monitorUid: '2318910945' })`);
+
+  // 2. 转发 / 非公开 / 其他账号均忽略
+  const rRetweet = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'B2', mid: '9002', uid: '2318910945', author: '新浪热点', isRetweet: true, visibleType: 0, textRaw: '#测试#' })`);
+  assert.equal(rRetweet.reason, 'retweet');
+
+  const rPrivate = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'B3', mid: '9003', uid: '2318910945', author: '新浪热点', visibleType: 1, textRaw: '#私密#' })`);
+  assert.equal(rPrivate.reason, 'non_public');
+
+  const rOther = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'B4', mid: '9004', uid: '999999', author: '其他账号', visibleType: 0, textRaw: '#其他#' })`);
+  assert.equal(rOther.reason, 'account_mismatch');
+
+  // 3. 合法「新浪热点」公开原创博 -> 立即入队并更新 topicPinLastPostId 防巡检重复
+  const rOk = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'RyFast1', mid: '9005', uid: '2318910945', author: '新浪热点', visibleType: 0, visibleListId: 0, textRaw: '#秒级申请话题# 正文详情' })`);
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.enqueued, true);
+  assert.equal(rOk.postUrl, 'https://weibo.com/2318910945/RyFast1');
+  assert.equal(h.data.topicPinLastPostId, '9005');
+  assert.equal(h.data.topicPinTasks.length, 1);
+  assert.equal(h.data.topicPinTasks[0].topics[0].hashtag, '秒级申请话题');
+
+  // 4. 同 mid 重复触发被拦截
+  const rDup = await h.run(`handleTopicPinInstantWeiboPost({ bid: 'RyFast1', mid: '9005', uid: '2318910945', author: '新浪热点', visibleType: 0, textRaw: '#秒级申请话题# 正文详情' })`);
+  assert.equal(rDup.ignored, true);
+  assert.equal(rDup.reason, 'duplicate');
+});
+
+test('handleTopicPinPlatformPublishHint 仅在开启 autoPinOnPublish 时生效，感知发稿中台手动发布后立刻核对最新微博并入队（遵守防抖冷却）', async () => {
+  const h = createTopicHarness({
+    topicPinConfig: {
+      autoMonitorEnabled: false,
+      autoPinOnPublish: true,
+      hostAccountName: '新浪热点',
+      monitorUid: '2318910945',
+    },
+  });
+  h.context.fetch = async () => ({ ok: true, status: 200, url: 'https://weibo.com/', async text() { return '{}'; } });
+  h.context.processTopicPinQueue = async () => {};
+  h.run(`
+    fetchLatestWeiboPostViaHttp = async (uid) => ({
+      ok: true,
+      source: 'http_mymblog',
+      post: {
+        id: '9101',
+        mblogid: 'RyPlat1',
+        url: 'https://weibo.com/' + uid + '/RyPlat1',
+        text: '#中台手动发博秒级申请# 正文',
+        isVote: false,
+      },
+      postRaw: { text_raw: '#中台手动发博秒级申请# 正文' },
+    });
+  `);
+
+  const res = await h.run(`handleTopicPinPlatformPublishHint({ signal: 'publish_model' }, { firstDelayMs: 0, retryDelayMs: 0 })`);
+  assert.equal(res.ok, true);
+  assert.equal(res.result.newPost, true);
+  assert.equal(h.data.topicPinLastPostId, '9101');
+  assert.equal(h.data.topicPinTasks.length, 1);
+  assert.equal(h.data.topicPinTasks[0].topics[0].hashtag, '中台手动发博秒级申请');
+
+  // 冷却期内二次触发被防抖忽略
+  const resCooldown = await h.run(`handleTopicPinPlatformPublishHint({ signal: 'success_toast' }, { firstDelayMs: 0, retryDelayMs: 0, cooldownMs: 5000 })`);
+  assert.equal(resCooldown.ignored, true);
+  assert.equal(resCooldown.reason, 'cooldown');
+});
+
+test('waiting_review 阶段优先用 m.weibo.cn JSON 免风控快检，未通过或他人认领时不触碰 s.weibo.com，过审后再走置顶', async () => {
+  const h = createTopicHarness({
+    topicPinConfig: { hostAccountName: '新浪热点', minWaitSec: 60, pollIntervalSec: 60 },
+  });
+  let smartInspectCalls = 0;
+  let pinCalls = 0;
+  h.context.inspectTopicSmart = async () => {
+    smartInspectCalls += 1;
+    return { manageHref: 'https://m.s.weibo.com/claim/manage?object_id=1022:231522ok&q=%23复核加速%23', alreadyPinned: false };
+  };
+  h.context.pinPostToTopicSmart = async () => {
+    pinCalls += 1;
+    return { ok: true, alreadyPinned: false };
+  };
+
+  // 1. 移动端返回暂无主持人 -> 直接留在 waiting_review，不调用 inspectTopicSmart
+  h.context.inspectTopicHostViaMobileJsonInPinner = async () => ({ hostStatus: 'none', hostName: '' });
+  const t1 = {
+    id: 't_rev_1',
+    mode: 'auto_monitor',
+    status: 'waiting_review',
+    postUrl: 'https://weibo.com/2318910945/RyRev1',
+    autoPin: true,
+    nextCheckAt: 0,
+    topics: [{ hashtag: '复核加速', status: 'applied', note: '等待审核' }],
+    createdAt: Date.now() - 120000,
+    deadlineAt: Date.now() + 300000,
+  };
+  h.data.topicPinTasks = [t1];
+  await h.run('processTopicPinQueue()');
+  assert.equal(smartInspectCalls, 0);
+  assert.equal(h.data.topicPinTasks[0].status, 'waiting_review');
+
+  // 2. 移动端返回已通过（hostStatus=self）-> 进入 inspectTopicSmart 拿 manageHref 并成功置顶
+  h.context.inspectTopicHostViaMobileJsonInPinner = async () => ({ hostStatus: 'self', hostName: '新浪热点' });
+  await h.run(`updateTopicPinTask('t_rev_1', { nextCheckAt: 0 })`);
+  await h.run('processTopicPinQueue()');
+  assert.equal(smartInspectCalls, 1);
+  assert.equal(pinCalls, 1);
+  assert.equal(h.data.topicPinTasks[0].status, 'done');
+  assert.equal(h.data.topicPinTasks[0].topics[0].status, 'pinned');
+});
+
+
+
