@@ -29,7 +29,7 @@ test("默认配置默认启用仅本地离线 OCR，并预填模型与目标腾�
   assert.equal(cfg.fallback.enabled, true);
   assert.equal(cfg.fallback.model, "qwen3-vl-plus");
   assert.equal(cfg.docUrl, "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y");
-  assert.equal(cfg.sheetId, "lqs80s");
+  assert.equal(cfg.sheetId, "bvt6zy");
 });
 
 test("支持自定义模型与表格配置覆盖默认值", () => {
@@ -1288,6 +1288,7 @@ test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配�
       ],
       hotsearchHistory: [],
     };
+    const boardNotifs = [];
     global.chrome = {
       storage: {
         local: {
@@ -1300,7 +1301,10 @@ test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配�
           set: async (patch) => { Object.assign(store, patch); },
         },
       },
-      runtime: { sendMessage: async () => {} },
+      notifications: {
+        create: async (id, opts) => { boardNotifs.push({ id, opts }); },
+      },
+      runtime: { sendMessage: async () => {}, getURL: (p) => `chrome-extension://mock/${p}` },
     };
     let boardRound = 1;
     global.fetch = async (url) => {
@@ -1373,11 +1377,14 @@ test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配�
       word.includes("篮球赛") ? { hostStatus: "self", hostName: "新浪热点" } : { hostStatus: "other", hostName: "某媒体" }
     );
 
-    // 1. 第1轮：实时上升命中（篮球赛）+ 官方热搜记录命中已下榜社会榜（蔡磊）
+    // 1. 第1轮：实时上升命中（篮球赛）+ 官方热搜记录命中已下榜社会榜（蔡磊），后台模式聚合弹 1 条桌面通知
     const r1 = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
     assert.equal(r1.ok, true);
     assert.equal(r1.matched, 2);
     assert.equal(r1.reviewed, 2);
+    assert.equal(boardNotifs.length, 1);
+    assert.match(boardNotifs[0].opts.title, /热搜上榜/);
+    assert.match(boardNotifs[0].opts.message, /共新增 2 条上榜/);
     assert.equal(store.hotsearchHistory.length, 2);
     const caiLeiItem = store.hotsearchHistory.find((h) => h.topic.includes("蔡磊"));
     assert.ok(caiLeiItem);

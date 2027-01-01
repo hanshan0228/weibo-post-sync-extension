@@ -6,7 +6,7 @@
 
 const DEFAULT_HOTSEARCH_CONFIG = {
   docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
-  sheetId: "lqs80s",
+  sheetId: "bvt6zy",
   businessDefault: false,
   ocrMode: "local_only",
   timeoutMs: 25000,
@@ -3914,6 +3914,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
     let skippedExisting = 0;
     let failed = 0;
     const errors = [];
+    const notifiedHits = [];
     const batchDocSession = watch.mode === "auto" ? { tabId: null, isTemp: false, baseUrl: "" } : null;
     const maxHitsToProcess = manual ? 30 : 12;
 
@@ -3974,6 +3975,12 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
               `自动抓榜${writeRes?.isUpdate ? "更新" : "新增"}第 ${writeRes?.row || "?"} 行: ${record.topic} (${record.boardType || "实时"}/${record.topicType})`,
               "success"
             );
+            notifiedHits.push({
+              topic: record.topic,
+              boardType: record.boardType || "实时上升",
+              rowNum: record.rowNum,
+              isUpdate: record.isUpdate,
+            });
             written += 1;
           } catch (writeErr) {
             const errMsg = writeErr?.message || String(writeErr);
@@ -4034,6 +4041,12 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
           if (tierRank(item.tier) > tierRank(todaySeen[item.stem])) {
             todaySeen[item.stem] = item.tier;
           }
+          notifiedHits.push({
+            topic,
+            boardType: item.boardType || "实时上升",
+            rowNum: null,
+            isUpdate: false,
+          });
           reviewed += 1;
         }
       }
@@ -4063,6 +4076,26 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
           await chrome?.tabs?.remove?.(rmId)?.catch?.(() => {});
         }
       }
+    }
+
+    if (!manual && notifiedHits.length > 0 && typeof chrome !== "undefined" && typeof chrome.notifications?.create === "function") {
+      try {
+        const first = notifiedHits[0];
+        const title = watch.mode === "auto" ? "🔥 热搜上榜 · 已自动写表" : "🔥 热搜上榜 · 待确认写入";
+        const message = notifiedHits.length === 1
+          ? `${first.topic}（${first.boardType}）${first.rowNum ? `已${first.isUpdate ? "更新" : "写入"}第 ${first.rowNum} 行` : "已加入待确认列表"}，如需标商业可在插件卡片一键切换`
+          : `共新增 ${notifiedHits.length} 条上榜：${first.topic}（${first.boardType}）等，${watch.mode === "auto" ? "已自动写表" : "已加入待确认列表"}`;
+        const iconUrl = typeof chrome.runtime?.getURL === "function" ? chrome.runtime.getURL("icons/icon128.png") : "icons/icon128.png";
+        Promise.resolve(
+          chrome.notifications.create(`wb_hs_hit_${now}`, {
+            type: "basic",
+            iconUrl,
+            title,
+            message,
+            priority: 1,
+          })
+        ).catch(() => {});
+      } catch (_) {}
     }
 
     if (matched > 0 && written === 0 && reviewed === 0 && skippedExisting === 0 && failed > 0) {
