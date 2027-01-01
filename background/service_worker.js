@@ -10105,6 +10105,9 @@ async function handlePrepareCardScatterRelay(payload = {}) {
 
   const savedImgUrls = await fetchAndSaveAutoRelayImages(candidateImageUrls);
   const postTags = extractAutoRelayHashtags(finalContent);
+  if (payload.rememberDefault !== false && selectedPreset?.id) {
+    await chrome.storage.local.set({ __cardScatterDefaultPresetId__: selectedPreset.id }).catch(() => {});
+  }
 
   if (cfg.mode === "instant") {
     const dispatchRes = await dispatchAutoRelayScatter({
@@ -14734,10 +14737,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "GET_QUICK_SCATTER_PRESETS") {
-    chrome.storage.local.get(["quickPostAccountPresets", "disabledAccounts"]).then((stored) => {
+    chrome.storage.local.get(["quickPostAccountPresets", "disabledAccounts", "autoRelayConfig", "__cardScatterDefaultPresetId__"]).then((stored) => {
       const presets = resolveManualScatterPresets(stored?.quickPostAccountPresets, stored?.disabledAccounts);
-      sendResponse({ ok: true, presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })) });
+      const cfg = normalizeAutoRelayConfig(stored?.autoRelayConfig);
+      const savedDef = String(stored?.__cardScatterDefaultPresetId__ || "").trim();
+      const matchedDef = presets.find((p) => p.id === savedDef || p.name === savedDef);
+      sendResponse({
+        ok: true,
+        presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })),
+        defaultPresetId: matchedDef ? matchedDef.id : "",
+        defaultPresetName: matchedDef ? matchedDef.name : "",
+        mode: cfg.mode,
+        delaySec: cfg.delaySec,
+      });
     }).catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "SET_CARD_SCATTER_DEFAULT_PRESET") {
+    const presetId = String(request.presetId || "").trim();
+    chrome.storage.local.set({ __cardScatterDefaultPresetId__: presetId })
+      .then(() => sendResponse({ ok: true, defaultPresetId: presetId }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 

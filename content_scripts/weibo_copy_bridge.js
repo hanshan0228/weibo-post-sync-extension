@@ -503,41 +503,89 @@
     } catch (err) {
       showDirectToast(`散列异常：${err?.message || "请刷新页面后重试"}`, true);
     } finally {
-      scatterBtn.textContent = origText || "散列▾";
+      scatterBtn.textContent = origText || "散列";
       scatterBtn.style.opacity = "1";
       directSendBusy = false;
     }
   }
 
-  async function handleScatterMenuClick(scatterBtn, barEl) {
-    if (scatterMenuEl && scatterMenuEl.dataset.ownerBtn === scatterBtn.dataset.wbScatterUid) {
+  let cachedScatterMeta = { presets: [], defaultPresetId: "", defaultPresetName: "", mode: "countdown", delaySec: 8 };
+
+  async function fetchQuickScatterMeta() {
+    try {
+      const resp = await chrome.runtime?.sendMessage?.({ action: "GET_QUICK_SCATTER_PRESETS" });
+      if (resp && resp.ok && Array.isArray(resp.presets)) {
+        cachedScatterMeta = {
+          presets: resp.presets,
+          defaultPresetId: String(resp.defaultPresetId || ""),
+          defaultPresetName: String(resp.defaultPresetName || ""),
+          mode: resp.mode === "instant" ? "instant" : "countdown",
+          delaySec: Number(resp.delaySec) || 8,
+        };
+        refreshAllScatterButtonTitles();
+        return cachedScatterMeta;
+      }
+    } catch (_) {}
+    return cachedScatterMeta;
+  }
+
+  function refreshAllScatterButtonTitles() {
+    try {
+      const defName = cachedScatterMeta.defaultPresetName;
+      const modeTip = cachedScatterMeta.mode === "instant" ? "0秒立即散列" : `${cachedScatterMeta.delaySec}秒可取消`;
+      const mainTitle = defName
+        ? `一键散列至默认分组【${defName}】（${modeTip}；点右侧 ▾ 可切换默认分组）`
+        : `点击选择分组并设为默认（${modeTip}）`;
+      document.querySelectorAll(`[${SCATTER_BTN_ATTR}="1"][data-scatter-role="main"]`).forEach((b) => {
+        b.title = mainTitle;
+      });
+    } catch (_) {}
+  }
+
+  async function handleScatterPrimaryClick(scatterBtn, anchorBtn, barEl) {
+    dismissScatterMenu();
+    const meta = await fetchQuickScatterMeta();
+    if (!meta.presets.length) {
+      showDirectToast("插件「快捷直发」中暂无已保存分组，请先添加分组", true);
+      return;
+    }
+    const defPreset = meta.defaultPresetId
+      ? meta.presets.find((p) => p.id === meta.defaultPresetId || p.name === meta.defaultPresetId)
+      : null;
+    if (defPreset) {
+      await runCardScatterWithPreset(scatterBtn, barEl, defPreset.id);
+      return;
+    }
+    await handleScatterMenuClick(scatterBtn, anchorBtn || scatterBtn, barEl);
+  }
+
+  async function handleScatterMenuClick(scatterBtn, anchorBtn, barEl) {
+    const triggerEl = anchorBtn || scatterBtn;
+    if (scatterMenuEl && scatterMenuEl.dataset.ownerBtn === triggerEl.dataset.wbScatterUid) {
       dismissScatterMenu();
       return;
     }
     dismissScatterMenu();
     if (!document.body) return;
 
-    let presets = [];
-    try {
-      const resp = await chrome.runtime?.sendMessage?.({ action: "GET_QUICK_SCATTER_PRESETS" });
-      if (resp && resp.ok && Array.isArray(resp.presets)) presets = resp.presets;
-    } catch (_) {}
+    const meta = await fetchQuickScatterMeta();
+    const presets = meta.presets;
     if (!presets.length) {
       showDirectToast("插件「快捷直发」中暂无已保存分组，请先添加分组", true);
       return;
     }
 
-    const rect = scatterBtn.getBoundingClientRect();
+    const rect = triggerEl.getBoundingClientRect();
     const menu = document.createElement("div");
     menu.id = "wb-sync-card-scatter-menu";
-    const ownerUid = scatterBtn.dataset.wbScatterUid || `sb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    scatterBtn.dataset.wbScatterUid = ownerUid;
+    const ownerUid = triggerEl.dataset.wbScatterUid || `sb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    triggerEl.dataset.wbScatterUid = ownerUid;
     menu.dataset.ownerBtn = ownerUid;
     menu.style.cssText = [
       "position:fixed",
       "z-index:2147483646",
-      "min-width:152px",
-      "max-width:230px",
+      "min-width:170px",
+      "max-width:250px",
       "padding:6px",
       "border-radius:11px",
       "background:linear-gradient(180deg, rgba(255,255,255,0.98) 0%, rgba(246,248,255,0.95) 100%)",
@@ -553,13 +601,18 @@
     ].join(";");
 
     const header = document.createElement("div");
-    header.textContent = "选分组散列（8秒可取消）";
+    header.textContent = meta.mode === "instant"
+      ? "选分组并设为默认（0秒直发）"
+      : `选分组并设为默认（${meta.delaySec}秒可取消）`;
     header.style.cssText = "font-size:10.5px;color:#64748B;padding:2px 6px 4px;border-bottom:1px solid rgba(15,23,42,0.07);margin-bottom:2px;";
     menu.appendChild(header);
 
     for (const p of presets) {
+      const isDef = Boolean(meta.defaultPresetId && (p.id === meta.defaultPresetId || p.name === meta.defaultPresetId));
       const item = document.createElement("button");
       item.type = "button";
+      const baseBg = isDef ? "rgba(67,56,202,0.08)" : "transparent";
+      const baseColor = isDef ? "#4338CA" : "#18181B";
       item.style.cssText = [
         "display:flex",
         "align-items:center",
@@ -567,34 +620,75 @@
         "gap:8px",
         "width:100%",
         "border:0",
-        "background:transparent",
-        "color:#18181B",
+        `background:${baseBg}`,
+        `color:${baseColor}`,
         "padding:6px 8px",
         "border-radius:7px",
         "font-size:12px",
-        "font-weight:500",
+        `font-weight:${isDef ? "600" : "500"}`,
         "cursor:pointer",
         "text-align:left",
         "transition:background .12s ease,color .12s ease",
         "font-family:inherit",
       ].join(";");
       const nameSpan = document.createElement("span");
-      nameSpan.textContent = p.name;
+      nameSpan.textContent = isDef ? `✓ ${p.name}` : p.name;
       nameSpan.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
       const cntSpan = document.createElement("span");
-      cntSpan.textContent = `${p.count}号`;
-      cntSpan.style.cssText = "font-size:11px;color:#4338CA;background:rgba(67,56,202,0.08);padding:1px 6px;border-radius:999px;flex-shrink:0;";
+      cntSpan.textContent = isDef ? `默认·${p.count}号` : `${p.count}号`;
+      cntSpan.style.cssText = "font-size:10.5px;color:#4338CA;background:rgba(67,56,202,0.09);padding:1px 6px;border-radius:999px;flex-shrink:0;";
       item.appendChild(nameSpan);
       item.appendChild(cntSpan);
-      item.addEventListener("mouseenter", () => { item.style.background = "rgba(67,56,202,0.09)"; item.style.color = "#4338CA"; });
-      item.addEventListener("mouseleave", () => { item.style.background = "transparent"; item.style.color = "#18181B"; });
+      item.addEventListener("mouseenter", () => { item.style.background = "rgba(67,56,202,0.13)"; item.style.color = "#4338CA"; });
+      item.addEventListener("mouseleave", () => { item.style.background = baseBg; item.style.color = baseColor; });
       item.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
         dismissScatterMenu();
+        cachedScatterMeta.defaultPresetId = p.id;
+        cachedScatterMeta.defaultPresetName = p.name;
+        refreshAllScatterButtonTitles();
         void runCardScatterWithPreset(scatterBtn, barEl, p.id);
       });
       menu.appendChild(item);
+    }
+
+    if (presets.length >= 2) {
+      const curIdx = presets.findIndex((p) => p.id === meta.defaultPresetId || p.name === meta.defaultPresetId);
+      const nextPreset = presets[(curIdx >= 0 ? curIdx + 1 : 0) % presets.length];
+      const switchBtn = document.createElement("button");
+      switchBtn.type = "button";
+      switchBtn.textContent = `↻ 仅切换默认 → ${nextPreset.name}`;
+      switchBtn.title = "仅切换默认分组到下一个，不发送当前微博";
+      switchBtn.style.cssText = [
+        "margin-top:2px",
+        "padding:5px 8px",
+        "border:0",
+        "border-top:1px solid rgba(15,23,42,0.07)",
+        "background:transparent",
+        "color:#475569",
+        "font-size:11px",
+        "font-weight:500",
+        "cursor:pointer",
+        "text-align:center",
+        "border-radius:0 0 7px 7px",
+        "font-family:inherit",
+      ].join(";");
+      switchBtn.addEventListener("mouseenter", () => { switchBtn.style.background = "rgba(15,23,42,0.05)"; switchBtn.style.color = "#18181B"; });
+      switchBtn.addEventListener("mouseleave", () => { switchBtn.style.background = "transparent"; switchBtn.style.color = "#475569"; });
+      switchBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissScatterMenu();
+        try {
+          await chrome.runtime?.sendMessage?.({ action: "SET_CARD_SCATTER_DEFAULT_PRESET", presetId: nextPreset.id });
+        } catch (_) {}
+        cachedScatterMeta.defaultPresetId = nextPreset.id;
+        cachedScatterMeta.defaultPresetName = nextPreset.name;
+        refreshAllScatterButtonTitles();
+        showDirectToast(`已切换默认散列分组 → ${nextPreset.name} (${nextPreset.count}号)`);
+      });
+      menu.appendChild(switchBtn);
     }
 
     document.body.appendChild(menu);
@@ -606,7 +700,7 @@
     scatterMenuEl = menu;
 
     scatterMenuOutsideHandler = (ev) => {
-      if (scatterMenuEl && !scatterMenuEl.contains(ev.target) && ev.target !== scatterBtn) {
+      if (scatterMenuEl && !scatterMenuEl.contains(ev.target) && ev.target !== triggerEl && ev.target !== scatterBtn) {
         dismissScatterMenu();
       }
     };
@@ -657,15 +751,53 @@
     const scatterBtn = document.createElement("button");
     scatterBtn.type = "button";
     scatterBtn.setAttribute(SCATTER_BTN_ATTR, "1");
-    scatterBtn.textContent = "散列▾";
-    scatterBtn.title = "原地选择常用分组散列发布（弹出顶部8秒可取消确认条，防误触）";
-    scatterBtn.style.cssText = btn.style.cssText;
+    scatterBtn.dataset.scatterRole = "main";
+    scatterBtn.textContent = "散列";
+    scatterBtn.title = cachedScatterMeta.defaultPresetName
+      ? `一键散列至默认分组【${cachedScatterMeta.defaultPresetName}】（点右侧 ▾ 可切换默认分组）`
+      : "一键散列至默认分组（首次点击选择分组并记住，点右侧 ▾ 可切换默认）";
+    scatterBtn.style.cssText = [
+      "border:0",
+      "background:transparent",
+      "color:#8c8c8c",
+      "padding:0 1px 0 4px",
+      "cursor:pointer",
+      "font-size:12px",
+      "line-height:16px",
+      "white-space:nowrap",
+      "transition:color .15s ease",
+    ].join(";");
     scatterBtn.addEventListener("mouseenter", () => { scatterBtn.style.color = "#4338CA"; });
     scatterBtn.addEventListener("mouseleave", () => { scatterBtn.style.color = "#8c8c8c"; });
     scatterBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      void handleScatterMenuClick(scatterBtn, barEl);
+      void handleScatterPrimaryClick(scatterBtn, scatterCaretBtn, barEl);
+    });
+
+    const scatterCaretBtn = document.createElement("button");
+    scatterCaretBtn.type = "button";
+    scatterCaretBtn.setAttribute(SCATTER_BTN_ATTR, "1");
+    scatterCaretBtn.dataset.scatterRole = "caret";
+    scatterCaretBtn.textContent = "▾";
+    scatterCaretBtn.title = "选择或切换默认散列分组";
+    scatterCaretBtn.style.cssText = [
+      "border:0",
+      "background:transparent",
+      "color:#8c8c8c",
+      "padding:0 4px 0 1px",
+      "cursor:pointer",
+      "font-size:11px",
+      "line-height:16px",
+      "white-space:nowrap",
+      "transition:color .15s ease",
+    ].join(";");
+    scatterCaretBtn.addEventListener("mouseenter", () => { scatterCaretBtn.style.color = "#4338CA"; });
+    scatterCaretBtn.addEventListener("mouseleave", () => { scatterCaretBtn.style.color = "#8c8c8c"; });
+    scatterCaretBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleScatterMenuClick(scatterBtn, scatterCaretBtn, barEl);
     });
 
     const downloadBtn = Array.from(barEl.children || []).find(
@@ -677,11 +809,13 @@
       barEl.insertBefore(btn, afterDownload);
       barEl.insertBefore(sep2, afterDownload);
       barEl.insertBefore(scatterBtn, afterDownload);
+      barEl.insertBefore(scatterCaretBtn, afterDownload);
     } else {
       barEl.appendChild(sep);
       barEl.appendChild(btn);
       barEl.appendChild(sep2);
       barEl.appendChild(scatterBtn);
+      barEl.appendChild(scatterCaretBtn);
     }
   }
 

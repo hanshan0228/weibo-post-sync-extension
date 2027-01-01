@@ -637,6 +637,8 @@ test('handlePrepareCardScatterRelay 为微博卡片原地散列准备8秒可取�
   assert.equal(rInstant.mode, 'instant');
   assert.equal(dispatched.length, 1);
   assert.deepEqual([...dispatched[0].accounts], ['新浪热点', '微资讯']);
+  // 选中分组散列后自动持久化为卡片默认散列分组
+  assert.equal(store.__cardScatterDefaultPresetId__, 'p1');
 });
 
 test('runPreSchedulePlatformLoginCheck 仅在20分钟内有待发定时时预检登录态，401触发桌面预警，网络异常不误报，新Token自动解除预警', async () => {
