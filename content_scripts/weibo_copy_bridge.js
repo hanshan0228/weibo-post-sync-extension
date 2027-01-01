@@ -512,8 +512,11 @@
   let cachedScatterMeta = { presets: [], defaultPresetId: "", defaultPresetName: "", mode: "countdown", delaySec: 8 };
 
   async function fetchQuickScatterMeta() {
+    if (!chrome?.runtime?.id || typeof chrome?.runtime?.sendMessage !== "function") {
+      return { ...cachedScatterMeta, error: "插件已重载，请按 F5 刷新当前微博页面后再点散列" };
+    }
     try {
-      const resp = await chrome.runtime?.sendMessage?.({ action: "GET_QUICK_SCATTER_PRESETS" });
+      const resp = await chrome.runtime.sendMessage({ action: "GET_QUICK_SCATTER_PRESETS" });
       if (resp && resp.ok && Array.isArray(resp.presets)) {
         cachedScatterMeta = {
           presets: resp.presets,
@@ -523,10 +526,19 @@
           delaySec: Number(resp.delaySec) || 8,
         };
         refreshAllScatterButtonTitles();
-        return cachedScatterMeta;
+        return { ...cachedScatterMeta, error: "" };
       }
-    } catch (_) {}
-    return cachedScatterMeta;
+      return { ...cachedScatterMeta, error: resp?.error || "获取分组失败，请刷新当前微博页面后重试" };
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      const isInvalidated = /Extension context invalidated|Receiving end does not exist|message port closed/i.test(msg);
+      return {
+        ...cachedScatterMeta,
+        error: isInvalidated
+          ? "插件已重载，请按 F5 刷新当前微博页面后再点散列"
+          : `连接插件失败：${msg || "请刷新页面后重试"}`,
+      };
+    }
   }
 
   function refreshAllScatterButtonTitles() {
@@ -545,6 +557,10 @@
   async function handleScatterPrimaryClick(scatterBtn, anchorBtn, barEl) {
     dismissScatterMenu();
     const meta = await fetchQuickScatterMeta();
+    if (meta.error) {
+      showDirectToast(meta.error, true);
+      return;
+    }
     if (!meta.presets.length) {
       showDirectToast("插件「快捷直发」中暂无已保存分组，请先添加分组", true);
       return;
@@ -569,6 +585,10 @@
     if (!document.body) return;
 
     const meta = await fetchQuickScatterMeta();
+    if (meta.error) {
+      showDirectToast(meta.error, true);
+      return;
+    }
     const presets = meta.presets;
     if (!presets.length) {
       showDirectToast("插件「快捷直发」中暂无已保存分组，请先添加分组", true);
