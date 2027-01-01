@@ -1530,6 +1530,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const qpAutoRelayTimeWindowEnabled = document.getElementById("qpAutoRelayTimeWindowEnabled");
   const qpAutoRelayStartTime = document.getElementById("qpAutoRelayStartTime");
   const qpAutoRelayEndTime = document.getElementById("qpAutoRelayEndTime");
+  const qpAutoRelaySummary = document.getElementById("qpAutoRelaySummary");
+  const qpAutoRelayDrawer = document.getElementById("qpAutoRelayDrawer");
+  const btnToggleQpAutoRelayDrawer = document.getElementById("btnToggleQpAutoRelayDrawer");
   const qpAccountGrid = document.getElementById("qpAccountGrid");
   const qpCharCount = document.getElementById("qpCharCount");
   const btnQpPasteClipboard = document.getElementById("btnQpPasteClipboard");
@@ -11604,7 +11607,44 @@ document.addEventListener("DOMContentLoaded", async () => {
       qpAutoRelayEndTime.value = qpAutoRelayConfig.endTime || "23:00";
       qpAutoRelayEndTime.style.opacity = twEnabled ? "1" : "0.55";
     }
+    updateAutoRelaySummaryText(validPresets);
   }
+
+  function updateAutoRelaySummaryText(validPresetsList = null) {
+    if (!qpAutoRelaySummary) return;
+    const presetOpt = qpAutoRelayPreset?.selectedOptions?.[0]?.textContent?.trim() || "";
+    const presetLabel = presetOpt || (
+      Array.isArray(validPresetsList) && validPresetsList.length > 0
+        ? `${validPresetsList[0].name} (${validPresetsList[0].count}号)`
+        : "未建分组"
+    );
+    const delaySec = Number.isFinite(Number(qpAutoRelayConfig.delaySec))
+      ? Math.max(3, Math.min(60, Math.round(Number(qpAutoRelayConfig.delaySec))))
+      : 8;
+    const modeLabel = qpAutoRelayConfig.mode === "instant"
+      ? "0秒直发"
+      : qpAutoRelayConfig.mode === "manual"
+        ? "手动确认"
+        : `${delaySec}秒倒计时`;
+    const parts = [presetLabel, modeLabel];
+    if (qpAutoRelayConfig.timeWindowEnabled) {
+      parts.push(`${qpAutoRelayConfig.startTime || "08:00"}~${qpAutoRelayConfig.endTime || "23:00"}`);
+    }
+    qpAutoRelaySummary.textContent = parts.join(" · ");
+  }
+
+  let qpAutoRelayDrawerOpen = false;
+  function toggleQpAutoRelayDrawer() {
+    qpAutoRelayDrawerOpen = !qpAutoRelayDrawerOpen;
+    if (qpAutoRelayDrawer) {
+      qpAutoRelayDrawer.style.display = qpAutoRelayDrawerOpen ? "flex" : "none";
+    }
+    if (btnToggleQpAutoRelayDrawer) {
+      btnToggleQpAutoRelayDrawer.textContent = qpAutoRelayDrawerOpen ? "收起 ▴" : "设置 ▾";
+    }
+  }
+  btnToggleQpAutoRelayDrawer?.addEventListener("click", toggleQpAutoRelayDrawer);
+  qpAutoRelaySummary?.addEventListener("click", toggleQpAutoRelayDrawer);
 
   function saveAutoRelayConfigNow() {
     const rawDelay = Number(qpAutoRelayDelaySec?.value);
@@ -11629,6 +11669,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     if (qpAutoRelayStartTime) qpAutoRelayStartTime.style.opacity = timeWindowEnabled ? "1" : "0.55";
     if (qpAutoRelayEndTime) qpAutoRelayEndTime.style.opacity = timeWindowEnabled ? "1" : "0.55";
+    updateAutoRelaySummaryText();
     chrome.storage.local.set({ autoRelayConfig: qpAutoRelayConfig }).catch?.(() => {});
     const modeDesc = mode === "instant" ? "0秒立即散列" : mode === "manual" ? "手动确认" : `${delaySec}秒倒计时`;
     const twDesc = timeWindowEnabled ? `，生效时段 ${startTime}~${endTime}` : "";

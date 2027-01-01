@@ -257,29 +257,37 @@
         </div>
 
         <div class="qp-presets-bar" id="qpPresetsBar" style="display: none;"></div>
-        <div class="qp-auto-relay-bar" id="qpAutoRelayBar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0 8px;padding:6px 9px;border-radius:9px;background:var(--surface-recessed, #F9F8F6);border:1px solid var(--border, rgba(24,24,27,0.085));font-size:11px;">
-          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--text-main, #18181B);white-space:nowrap;" title="开启后：PC 微博网页版使用「新浪热点」发布公开原创微博，且 #话题# 由「新浪热点」主持或暂无主持且无其他人发博（独家首发）时自动散列（自动排除转发/投票/非公开/文档与定时话题/商业热搜/重复已发话题及24h内取消过的话题，并剔除新浪热点自身）">
-            <input type="checkbox" id="qpAutoRelayEnabled">
-            <span>新浪热点自动散列</span>
-          </label>
-          <select id="qpAutoRelayPreset" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;min-width:106px;max-width:155px;" title="选择自动散列的目标快捷分组"></select>
-          <select id="qpAutoRelayMode" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;" title="选择触发后的执行方式">
-            <option value="countdown">倒计时(可取消)</option>
-            <option value="instant">0秒立即散列</option>
-            <option value="manual">仅弹提示手动点</option>
-          </select>
-          <span id="qpAutoRelayDelayWrap" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-muted, #52525B);white-space:nowrap;">
-            <input type="number" id="qpAutoRelayDelaySec" class="ui-input" min="3" max="60" value="8" style="width:44px;height:24px;padding:0 4px;font-size:11px;text-align:center;" title="倒计时自动散列秒数（3~60秒）">
-            <span>秒</span>
-          </span>
-          <div style="display:flex;align-items:center;gap:5px;flex-basis:100%;padding-top:2px;color:var(--text-muted, #52525B);">
-            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;" title="开启后仅在设定时段内自动散列（支持跨午夜如 22:00~02:00）；不影响手动点微博卡片「散列」">
-              <input type="checkbox" id="qpAutoRelayTimeWindowEnabled">
-              <span>生效时段</span>
+        <div class="qp-auto-relay-bar" id="qpAutoRelayBar" style="margin:6px 0 8px;padding:6px 9px;border-radius:9px;background:var(--surface-recessed, #F9F8F6);border:1px solid var(--border, rgba(24,24,27,0.085));font-size:11px;">
+          <div style="display:flex;align-items:center;gap:6px;min-height:22px;">
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--text-main, #18181B);white-space:nowrap;flex-shrink:0;" title="开启后：PC 微博网页版使用「新浪热点」发布公开原创微博，且 #话题# 由「新浪热点」主持或暂无主持且无其他人发博（独家首发）时自动散列（自动排除转发/投票/非公开/文档与定时话题/商业热搜/重复已发话题及24h内取消过的话题，并剔除新浪热点自身）">
+              <input type="checkbox" id="qpAutoRelayEnabled">
+              <span>新浪热点自动散列</span>
             </label>
-            <input type="time" id="qpAutoRelayStartTime" class="ui-input" value="08:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
-            <span>至</span>
-            <input type="time" id="qpAutoRelayEndTime" class="ui-input" value="23:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
+            <span id="qpAutoRelaySummary" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted, #71717A);font-size:11px;cursor:pointer;" title="点击展开或收起自动散列设置"></span>
+            <button type="button" id="btnToggleQpAutoRelayDrawer" class="btn-xs btn-outline" style="height:22px;padding:0 7px;font-size:11px;flex-shrink:0;">设置 ▾</button>
+          </div>
+          <div id="qpAutoRelayDrawer" style="display:none;margin-top:6px;padding-top:6px;border-top:1px dashed var(--border, rgba(24,24,27,0.085));flex-direction:column;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <select id="qpAutoRelayPreset" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;min-width:106px;max-width:155px;" title="选择自动散列的目标快捷分组"></select>
+              <select id="qpAutoRelayMode" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;" title="选择触发后的执行方式">
+                <option value="countdown">倒计时(可取消)</option>
+                <option value="instant">0秒立即散列</option>
+                <option value="manual">仅弹提示手动点</option>
+              </select>
+              <span id="qpAutoRelayDelayWrap" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-muted, #52525B);white-space:nowrap;">
+                <input type="number" id="qpAutoRelayDelaySec" class="ui-input" min="3" max="60" value="8" style="width:44px;height:24px;padding:0 4px;font-size:11px;text-align:center;" title="倒计时自动散列秒数（3~60秒）">
+                <span>秒</span>
+              </span>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;color:var(--text-muted, #52525B);">
+              <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;" title="开启后仅在设定时段内自动散列（支持跨午夜如 22:00~02:00）；不影响手动点微博卡片「散列」">
+                <input type="checkbox" id="qpAutoRelayTimeWindowEnabled">
+                <span>生效时段</span>
+              </label>
+              <input type="time" id="qpAutoRelayStartTime" class="ui-input" value="08:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
+              <span>至</span>
+              <input type="time" id="qpAutoRelayEndTime" class="ui-input" value="23:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
+            </div>
           </div>
         </div>
         <div class="qp-acct-grid" id="qpAccountGrid"></div>
