@@ -1736,3 +1736,68 @@ test("runHotsearchAutoBoardWatchOnce 自动直写模式单条写入失败不中�
     else global.releaseBackgroundTab = prevReleaseAwake;
   }
 });
+
+test("collectLocalHotsearchCandidateTopics 按时间倒序优先最新话题，且手动模式支持主榜历史与翻页避免挤掉当天上榜话题", async () => {
+  const prevChrome = global.chrome;
+  const prevFetch = global.fetch;
+  try {
+    const now = Date.now();
+    // 制造 20 条 24 小时前的旧 publishLedger 记录，验证不会挤掉当天更新的话题
+    const oldLedger = Array.from({ length: 20 }, (_, i) => ({
+      timestamp: now - (30 + i) * 60 * 60 * 1000,
+      fullContent: `#昨天旧话题${i + 1}# 正文`,
+    }));
+    const store = {
+      publishLedger: oldLedger,
+      hotsearchHistory: [
+        { createdAt: now - 30 * 60 * 1000, topic: "#蔡磊已经近两年没有尝过饭菜的味道#", boardType: "社会", listType: "热搜" },
+        { createdAt: now - 20 * 60 * 1000, topic: "#已删主榜补录测试#", boardType: "主榜", listType: "热搜" },
+      ],
+      topicPinConfig: { monitorUid: "2318910945" },
+    };
+    global.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of arr) out[k] = store[k];
+            return out;
+          },
+        },
+      },
+    };
+    let maxPageFetched = 0;
+    global.fetch = async (url) => {
+      const m = String(url).match(/page=(\d+)/);
+      const pg = m ? Number(m[1]) : 1;
+      if (pg > maxPageFetched) maxPageFetched = pg;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          data: {
+            list: Array.from({ length: 16 }, (_, idx) => ({
+              created_at: new Date(now - (pg * 100 + idx) * 60 * 1000).toUTCString(),
+              text_raw: pg === 2 && idx === 0 ? "#第二页新博话题# 正文" : `#主页博${pg}_${idx}# 正文`,
+            })),
+          },
+        }),
+      };
+    };
+
+    const manualMap = await hw.collectLocalHotsearchCandidateTopics(now, { manual: true });
+    const keys = Array.from(manualMap.values());
+    assert.equal(maxPageFetched, 2);
+    // 当天最新的两条（主榜历史 + 蔡磊社会榜）必须排在最前 2 位，不被 20 条旧账本挤到 15 名之后
+    assert.equal(keys[0], "已删主榜补录测试");
+    assert.equal(keys[1], "蔡磊已经近两年没有尝过饭菜的味道");
+    assert.ok(keys.includes("第二页新博话题"));
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFetch === undefined) delete global.fetch;
+    else global.fetch = prevFetch;
+  }
+});

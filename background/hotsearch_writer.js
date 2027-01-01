@@ -3388,7 +3388,7 @@ async function fetchWeiboMobileHotBoards() {
   }
 }
 
-async function collectLocalHotsearchCandidateTopics(now = Date.now()) {
+async function collectLocalHotsearchCandidateTopics(now = Date.now(), { manual = false } = {}) {
   const cutoff = now - 48 * 60 * 60 * 1000;
   const stored = await chrome.storage.local.get([
     "topicPinTasks",
@@ -3399,75 +3399,102 @@ async function collectLocalHotsearchCandidateTopics(now = Date.now()) {
   ]).catch(() => ({}));
 
   const byStem = new Map();
-  const addTopic = (rawTopic) => {
+  const addTopic = (rawTopic, ts = 0) => {
     const clean = String(rawTopic || "").replace(/^[#＃\s]+|[#＃\s]+$/g, "").trim();
     const stem = normalizeHotsearchFuzzyStem(clean);
     if (!clean || !stem) return;
-    if (!byStem.has(stem)) byStem.set(stem, clean);
+    const safeTs = Number.isFinite(Number(ts)) ? Number(ts) : 0;
+    const prev = byStem.get(stem);
+    if (!prev) {
+      byStem.set(stem, { word: clean, ts: safeTs });
+    } else if (safeTs > prev.ts) {
+      prev.ts = safeTs;
+    }
   };
-  const addTextTags = (txt) => {
+  const addTextTags = (txt, ts = 0) => {
     const raw = String(txt || "");
     const matches = raw.match(/[#＃]([^#＃\r\n]{1,60}?)[#＃]/g) || [];
-    for (const m of matches) addTopic(m);
+    for (const m of matches) addTopic(m, ts);
   };
 
   for (const t of Array.isArray(stored?.topicPinTasks) ? stored.topicPinTasks : []) {
     if (!t || typeof t !== "object") continue;
-    if (Number(t.createdAt || 0) > 0 && Number(t.createdAt) < cutoff) continue;
+    const ts = Number(t.createdAt || 0);
+    if (ts > 0 && ts < cutoff) continue;
     for (const tp of Array.isArray(t.topics) ? t.topics : []) {
-      addTopic(tp?.hashtag);
+      addTopic(tp?.hashtag, ts);
     }
-    addTextTags(t.text);
+    addTextTags(t.text, ts);
   }
 
   for (const item of Array.isArray(stored?.publishLedger) ? stored.publishLedger : []) {
     if (!item || typeof item !== "object" || item.dryRun || item.mode === "安全演练") continue;
-    if (Number(item.timestamp || item.createdAt || 0) > 0 && Number(item.timestamp || item.createdAt) < cutoff) continue;
-    addTextTags(item.fullContent || item.content || item.contentSummary || "");
+    const ts = Number(item.timestamp || item.createdAt || 0);
+    if (ts > 0 && ts < cutoff) continue;
+    addTextTags(item.fullContent || item.content || item.contentSummary || "", ts);
   }
 
   for (const entry of Array.isArray(stored?.__autoRelaySentTopics__) ? stored.__autoRelaySentTopics__ : []) {
-    if (entry && typeof entry === "object") addTopic(entry.topic || entry.key);
+    if (entry && typeof entry === "object") {
+      const ts = Number(entry.ts || entry.createdAt || 0);
+      addTopic(entry.topic || entry.key, ts);
+    }
   }
 
   for (const h of Array.isArray(stored?.hotsearchHistory) ? stored.hotsearchHistory : []) {
     if (!h || typeof h !== "object") continue;
-    if (Number(h.createdAt || 0) > 0 && Number(h.createdAt) < cutoff) continue;
-    if (h.listType === "实时" || (h.boardType && h.boardType !== "主榜")) addTopic(h.topic);
+    const ts = Number(h.createdAt || 0);
+    if (ts > 0 && ts < cutoff) continue;
+    if (manual || h.listType === "实时" || (h.boardType && h.boardType !== "主榜")) {
+      addTopic(h.topic, ts);
+    }
   }
 
-  // 补充拉取「新浪热点」主页最近 36 小时内最新 1 页微博的话题，覆盖手机端/他机/插件启用前发的微博
+  // 补充拉取「新浪热点」主页最近 36 小时内微博的话题（手动抓榜最多翻 2 页覆盖全天，覆盖手机端/他机/插件启用前发的微博）
   const monitorUid = String(stored?.topicPinConfig?.monitorUid || "2318910945").trim();
   if (monitorUid && typeof fetch === "function") {
     try {
       const profileCutoff = now - 36 * 60 * 60 * 1000;
       const xsrfToken = typeof getWeiboXsrfTokenSafe === "function" ? await getWeiboXsrfTokenSafe().catch(() => "") : "";
-      const resp = await fetch(
-        `https://weibo.com/ajax/statuses/mymblog?uid=${encodeURIComponent(monitorUid)}&page=1&feature=0`,
-        {
-          method: "GET",
-          credentials: "include",
-          headers: {
-            Accept: "application/json, text/plain, */*",
-            "X-Requested-With": "XMLHttpRequest",
-            ...(xsrfToken ? { "X-XSRF-TOKEN": xsrfToken } : {}),
-          },
-        }
-      );
-      if (resp && resp.ok) {
+      const maxPages = manual ? 2 : 1;
+      for (let page = 1; page <= maxPages; page++) {
+        const resp = await fetch(
+          `https://weibo.com/ajax/statuses/mymblog?uid=${encodeURIComponent(monitorUid)}&page=${page}&feature=0`,
+          {
+            method: "GET",
+            credentials: "include",
+            headers: {
+              Accept: "application/json, text/plain, */*",
+              "X-Requested-With": "XMLHttpRequest",
+              ...(xsrfToken ? { "X-XSRF-TOKEN": xsrfToken } : {}),
+            },
+          }
+        );
+        if (!resp || !resp.ok) break;
         const json = await resp.json().catch(() => null);
         const list = Array.isArray(json?.data?.list) ? json.data.list : [];
+        if (!list.length) break;
+        let hitCutoff = false;
         for (const post of list.slice(0, 20)) {
           if (!post || typeof post !== "object" || post.retweeted_status) continue;
           const createdTs = Date.parse(String(post.created_at || ""));
-          if (Number.isFinite(createdTs) && createdTs < profileCutoff) continue;
-          addTextTags(post.text_raw || post.text || "");
+          if (Number.isFinite(createdTs) && createdTs < profileCutoff) {
+            hitCutoff = true;
+            continue;
+          }
+          addTextTags(post.text_raw || post.text || "", Number.isFinite(createdTs) ? createdTs : 0);
         }
+        if (hitCutoff || list.length < 15) break;
       }
     } catch (_) {}
   }
 
-  return byStem;
+  // 按时间倒序排列，确保当天最新发博/最近写入话题始终排在最前面，不被 48 小时前的旧记录挤掉
+  const sorted = new Map();
+  Array.from(byStem.entries())
+    .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0))
+    .forEach(([stem, info]) => sorted.set(stem, info.word));
+  return sorted;
 }
 
 async function collectLocalHotsearchCandidateStems(now = Date.now()) {
@@ -3590,7 +3617,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
 
     const [boardRes, localTopicMap] = await Promise.all([
       fetchWeiboMobileHotBoards().catch((err) => ({ ok: false, error: err?.message || String(err), items: [] })),
-      collectLocalHotsearchCandidateTopics(now),
+      collectLocalHotsearchCandidateTopics(now, { manual }),
     ]);
     if (!localTopicMap.size) {
       return { ok: true, scanned: boardRes.items.length, topicChecked: 0, matched: 0, written: 0, reviewed: 0 };
@@ -3637,29 +3664,36 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
 
     // 通道 2：官方「数据详情」热搜记录（覆盖已下榜 + 社会/文娱/体育/科技等全部垂直细分榜）
     let topicChecked = 0;
+    const detailCap = manual ? 40 : 20;
     const detailCandidates = Array.from(localTopicMap.entries())
       .filter(([stem]) => {
         const alreadyMain = !ignoreTodaySeen && tierRank(todaySeen[stem]) >= 3;
         const alreadyHitMain = hitsByStem.get(stem)?.tier === "main";
         return !alreadyMain && !alreadyHitMain;
       })
-      .slice(0, 15);
+      .slice(0, detailCap);
 
-    for (const [stem, word] of detailCandidates) {
-      topicChecked += 1;
-      const detail = await fetchTopicHotsearchDetailViaHttp(word, hostName).catch(() => null);
-      if (!detail || !detail.hasHotsearchRecord) continue;
-      if (detail.detectedHost && !detail.hostMatched) continue;
-      mergeHit({
-        word,
-        stem,
-        tier: detail.tier,
-        boardType: detail.boardType,
-        listType: detail.listType,
-        hostVerified: Boolean(detail.hostMatched),
-        sourceLabel: detail.tier === "main" ? "自动抓榜·热搜记录(主榜)" : `自动抓榜·热搜记录(${detail.boardType})`,
-      });
-    }
+    const detailConcurrency = manual ? 3 : 2;
+    let detailIdx = 0;
+    const detailWorker = async () => {
+      while (detailIdx < detailCandidates.length) {
+        const [stem, word] = detailCandidates[detailIdx++];
+        topicChecked += 1;
+        const detail = await fetchTopicHotsearchDetailViaHttp(word, hostName).catch(() => null);
+        if (!detail || !detail.hasHotsearchRecord) continue;
+        if (detail.detectedHost && !detail.hostMatched) continue;
+        mergeHit({
+          word,
+          stem,
+          tier: detail.tier,
+          boardType: detail.boardType,
+          listType: detail.listType,
+          hostVerified: Boolean(detail.hostMatched),
+          sourceLabel: detail.tier === "main" ? "自动抓榜·热搜记录(主榜)" : `自动抓榜·热搜记录(${detail.boardType})`,
+        });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(detailConcurrency, detailCandidates.length) }, () => detailWorker()));
 
     let matched = 0;
     let written = 0;
@@ -3668,7 +3702,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
     let failed = 0;
     const errors = [];
     const batchDocSession = watch.mode === "auto" ? { tabId: null, isTemp: false, baseUrl: "" } : null;
-    const maxHitsToProcess = manual ? 15 : 10;
+    const maxHitsToProcess = manual ? 30 : 12;
 
     try {
       for (const item of Array.from(hitsByStem.values()).slice(0, maxHitsToProcess)) {
