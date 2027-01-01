@@ -9824,7 +9824,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const resp = await chrome.runtime.sendMessage({ action: "RUN_HOTSEARCH_BOARD_WATCH_NOW" });
       if (resp?.ok) {
         appendLog(
-          `[热搜写入] 立即抓榜完成：扫描 ${resp.scanned || 0} 条，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}）`,
+          `[热搜写入] 立即抓榜完成：在榜扫描 ${resp.scanned || 0} 条 + 话题热搜记录核验 ${resp.topicChecked || 0} 个，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}）`,
           resp.matched > 0 ? "success" : "info"
         );
         await refreshHotsearchState();

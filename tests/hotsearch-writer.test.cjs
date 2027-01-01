@@ -1303,53 +1303,96 @@ test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配�
       runtime: { sendMessage: async () => {} },
     };
     let boardRound = 1;
-    global.fetch = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        ok: 1,
-        data: {
-          cards: boardRound === 1
-            ? [
-                {
-                  title: "实时上升热点",
-                  card_group: [
-                    { desc: "一年办7000场的篮球赛靠摊派维持" },
-                    { desc: "其他账号主持的热搜" },
-                    { desc: "未发过的无关热搜" },
-                  ],
-                },
-              ]
-            : [
-                {
-                  title: "实时热点，每分钟更新一次",
-                  card_group: [
-                    { desc: "一年办7000场的篮球赛靠摊派维持" },
-                  ],
-                },
+    global.fetch = async (url) => {
+      const u = String(url || "");
+      if (u.includes("mymblog")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: 1,
+            data: {
+              list: [
+                { created_at: new Date().toUTCString(), text_raw: "【#蔡磊已经近两年没有尝过饭菜的味道#】正文" },
               ],
-        },
-      }),
-    });
+            },
+          }),
+        };
+      }
+      if (u.includes("ajax_topic/detail")) {
+        if (u.includes(encodeURIComponent("蔡磊已经近两年没有尝过饭菜的味道"))) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              code: "100000",
+              data: {
+                baseClaimList: { cur_claim_info: { screen_name: "新浪热点" } },
+                sub_ranks_beta: [],
+                baseData: {
+                  m_rank_pos_duration: {
+                    data: [{ cate: "social_board", cate_desc: "社会榜", top_pos: 19, duration_minute: 83 }],
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ code: "100000", data: { baseData: { m_rank_pos_duration: { data: [] } } } }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          data: {
+            cards: boardRound === 1
+              ? [
+                  {
+                    title: "实时上升热点",
+                    card_group: [
+                      { desc: "一年办7000场的篮球赛靠摊派维持" },
+                      { desc: "其他账号主持的热搜" },
+                      { desc: "未发过的无关热搜" },
+                    ],
+                  },
+                ]
+              : [
+                  {
+                    title: "实时热点，每分钟更新一次",
+                    card_group: [
+                      { desc: "一年办7000场的篮球赛靠摊派维持" },
+                    ],
+                  },
+                ],
+          },
+        }),
+      };
+    };
     global.inspectTopicHostViaMobileJsonInPinner = async (word) => (
       word.includes("篮球赛") ? { hostStatus: "self", hostName: "新浪热点" } : { hostStatus: "other", hostName: "某媒体" }
     );
 
-    // 1. 第1轮：实时上升命中（忽略标点差异），只录入新浪热点主持项进入待确认 review
+    // 1. 第1轮：实时上升命中（篮球赛）+ 官方热搜记录命中已下榜社会榜（蔡磊）
     const r1 = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
     assert.equal(r1.ok, true);
-    assert.equal(r1.matched, 1);
-    assert.equal(r1.reviewed, 1);
-    assert.equal(store.hotsearchHistory.length, 1);
-    assert.equal(store.hotsearchHistory[0].status, "review");
-    assert.equal(store.hotsearchHistory[0].listType, "实时");
+    assert.equal(r1.matched, 2);
+    assert.equal(r1.reviewed, 2);
+    assert.equal(store.hotsearchHistory.length, 2);
+    const caiLeiItem = store.hotsearchHistory.find((h) => h.topic.includes("蔡磊"));
+    assert.ok(caiLeiItem);
+    assert.equal(caiLeiItem.boardType, "社会");
+    assert.equal(caiLeiItem.listType, "热搜");
+    const ballItem = store.hotsearchHistory.find((h) => h.topic.includes("篮球赛"));
+    assert.ok(ballItem);
+    assert.equal(ballItem.listType, "实时");
 
     // 2. 同级别再扫一次：不重复生成待确认卡片
     const rDup = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
     assert.equal(rDup.matched, 0);
-    assert.equal(store.hotsearchHistory.length, 1);
+    assert.equal(store.hotsearchHistory.length, 2);
 
-    // 3. 第2轮冲上主榜：允许从 实时 升级到 主榜
+    // 3. 第2轮篮球赛冲上主榜：允许从 实时 升级到 主榜
     boardRound = 2;
     const rUp = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
     assert.equal(rUp.ok, true);
