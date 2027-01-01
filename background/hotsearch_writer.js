@@ -1988,10 +1988,10 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
         const cellApi = app.behaviorApi && app.behaviorApi.cellApi;
         const GridRangeCtor = tools && tools.GridRange;
         if (!cellApi || typeof cellApi.setBorder !== "function" || typeof GridRangeCtor !== "function") {
-          return;
+          return false;
         }
         if (getCellBorderSide(targetRow0, 0) && getCellBorderSide(targetRow0, 1)) {
-          return;
+          return false;
         }
         const candidateRows = [];
         for (let r = targetRow0 - 1; r >= Math.max(1, targetRow0 - 30); r--) {
@@ -2009,7 +2009,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
             break;
           }
         }
-        if (refBorderRow < 0 || !refSide) return;
+        if (refBorderRow < 0 || !refSide) return false;
 
         const maxColScan = Math.min(15, typeof targetSheet.getColCount === "function" ? targetSheet.getColCount() - 1 : 15);
         let endCol = 8;
@@ -2040,8 +2040,46 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
           },
         });
         await yieldFast();
-      } catch (_) {}
+        return true;
+      } catch (_) {
+        return false;
+      }
     };
+
+    if (isUpdate && dvRestoredCols.size === 0) {
+      const allColsAlreadyMatch = colsToWrite.every((colIdx) => {
+        const val = normalizedRow[colIdx];
+        if (!val && (colIdx === 2 || colIdx === 3)) return true;
+        if (!isColValueMatched(targetRow0, colIdx, val)) return false;
+        if (DROPDOWN_COLS.includes(colIdx)) {
+          const cellBefore = targetSheet.getCellDataAtPosition(targetRow0, colIdx);
+          if (val && cellBefore && typeof cellBefore.getExtendedType === "function" && cellBefore.getExtendedType() !== 1) {
+            return false;
+          }
+          if (!val && cellBefore && Boolean(cellBefore.extendedValue)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (allColsAlreadyMatch) {
+        const borderFixed = await ensureRowBorders();
+        if (borderFixed) {
+          const checkCols = [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
+          await waitForCloudSaveAndConfirm(checkCols);
+        }
+        return {
+          ok: true,
+          row: targetRow0 + 1,
+          isUpdate: true,
+          unchanged: !borderFixed,
+          topic: normalizedRow[1],
+          sheetName,
+          provider: borderFixed ? "borderRepair" : "unchanged",
+          finalRow: normalizedRow.slice(0, 9),
+        };
+      }
+    }
 
     // ── Tier 1: 通过 NameBox 定位到 A{row} 并触发 TSV 粘贴（100% 触发腾讯文档下拉选项胶囊与列样式） ──
     let pasteSkipReason = "";
@@ -3567,11 +3605,13 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
 
     const tierRank = (t) => (t === "main" ? 3 : (t === "vertical" ? 2 : (t === "realtime" ? 1 : 0)));
     const hostName = watch.hostAccountName || "新浪热点";
+    // 手动点「立即抓榜」时忽略本地当日去重（便于删行后补录或补齐边框），定时自动抓榜仍严格去重
+    const ignoreTodaySeen = Boolean(manual);
 
     // 汇总两路发现：key = stem -> { word, stem, tier, boardType, listType, hostVerified, sourceLabel }
     const hitsByStem = new Map();
     const mergeHit = (hit) => {
-      const prevRank = tierRank(todaySeen[hit.stem]);
+      const prevRank = ignoreTodaySeen ? 0 : tierRank(todaySeen[hit.stem]);
       if (tierRank(hit.tier) <= prevRank) return;
       const cur = hitsByStem.get(hit.stem);
       if (!cur || tierRank(hit.tier) > tierRank(cur.tier)) {
@@ -3599,7 +3639,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
     let topicChecked = 0;
     const detailCandidates = Array.from(localTopicMap.entries())
       .filter(([stem]) => {
-        const alreadyMain = tierRank(todaySeen[stem]) >= 3;
+        const alreadyMain = !ignoreTodaySeen && tierRank(todaySeen[stem]) >= 3;
         const alreadyHitMain = hitsByStem.get(stem)?.tier === "main";
         return !alreadyMain && !alreadyHitMain;
       })
@@ -3624,12 +3664,14 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
     let matched = 0;
     let written = 0;
     let reviewed = 0;
+    let skippedExisting = 0;
     let failed = 0;
     const errors = [];
     const batchDocSession = watch.mode === "auto" ? { tabId: null, isTemp: false, baseUrl: "" } : null;
+    const maxHitsToProcess = manual ? 15 : 10;
 
     try {
-      for (const item of Array.from(hitsByStem.values()).slice(0, 10)) {
+      for (const item of Array.from(hitsByStem.values()).slice(0, maxHitsToProcess)) {
         if (!item.hostVerified) {
           const hostRes = await checkTopicHostForAutoBoard(item.word, hostName).catch(() => null);
           if (!hostRes || hostRes.hostStatus !== "self") continue;
@@ -3649,6 +3691,13 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
                 preventBoardDowngrade: true,
               })
             );
+            if (tierRank(item.tier) > tierRank(todaySeen[item.stem])) {
+              todaySeen[item.stem] = item.tier;
+            }
+            if (writeRes?.unchanged || writeRes?.skippedDowngrade) {
+              skippedExisting += 1;
+              continue;
+            }
             const effectiveRow = Array.isArray(writeRes?.finalRow) && writeRes.finalRow.length >= 9 ? writeRes.finalRow : row;
             const record = {
               id: `hs_board_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -3678,7 +3727,6 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
               `自动抓榜${writeRes?.isUpdate ? "更新" : "新增"}第 ${writeRes?.row || "?"} 行: ${record.topic} (${record.boardType || "实时"}/${record.topicType})`,
               "success"
             );
-            todaySeen[item.stem] = item.tier;
             written += 1;
           } catch (writeErr) {
             const errMsg = writeErr?.message || String(writeErr);
@@ -3736,12 +3784,14 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
           };
           await appendHotsearchHistory(reviewRecord);
           hotsearchLog(`自动抓榜发现上榜话题（待确认写入）: ${topic} (${item.boardType || "实时上升"})`, "info");
-          todaySeen[item.stem] = item.tier;
+          if (tierRank(item.tier) > tierRank(todaySeen[item.stem])) {
+            todaySeen[item.stem] = item.tier;
+          }
           reviewed += 1;
         }
       }
     } finally {
-      if (written > 0 || reviewed > 0) {
+      if (written > 0 || reviewed > 0 || skippedExisting > 0) {
         await chrome.storage.local.set({ [HOTSEARCH_BOARD_SEEN_KEY]: { [today]: todaySeen } }).catch(() => {});
       }
       if (batchDocSession && batchDocSession.isTemp && batchDocSession.tabId) {
@@ -3768,7 +3818,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
       }
     }
 
-    if (matched > 0 && written === 0 && reviewed === 0 && failed > 0) {
+    if (matched > 0 && written === 0 && reviewed === 0 && skippedExisting === 0 && failed > 0) {
       return {
         ok: false,
         error: `${errors[0].topic}: ${errors[0].error}`,
@@ -3777,6 +3827,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
         matched,
         written,
         reviewed,
+        skippedExisting,
         failed,
         errors,
       };
@@ -3788,6 +3839,7 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
       matched,
       written,
       reviewed,
+      skippedExisting,
       failed,
       ...(errors.length ? { errors } : {}),
     };

@@ -1694,6 +1694,29 @@ test("runHotsearchAutoBoardWatchOnce 自动直写模式单条写入失败不中�
     const seen = store.__hotsearchAutoBoardSeen__?.[today] || {};
     assert.equal(seen["成功话题测试"], "main");
     assert.equal(seen["失败话题测试"], undefined);
+
+    // 手动点「立即抓榜」忽略本地去重：已删行重新补写，仍在表中未变化的行静默跳过不刷历史
+    let manualCalls = 0;
+    global.executeInTabDirect = async (_tabId, _fn, args) => {
+      manualCalls += 1;
+      const rowData = args[1];
+      if (String(rowData[1]).includes("成功话题测试")) {
+        return { ok: true, row: 14, isUpdate: true, unchanged: true, topic: rowData[1], sheetName: "2027", finalRow: rowData };
+      }
+      return { ok: true, row: 15, isUpdate: false, topic: rowData[1], sheetName: "2027", finalRow: rowData };
+    };
+    const resManual = await hw.runHotsearchAutoBoardWatchOnce({ manual: true });
+    assert.equal(resManual.ok, true);
+    assert.equal(resManual.matched, 2);
+    assert.equal(resManual.written, 1);
+    assert.equal(resManual.skippedExisting, 1);
+    assert.equal(manualCalls, 2);
+
+    // 定时自动抓榜（manual=false）仍严格遵守去重表，不重复触发
+    manualCalls = 0;
+    const resAuto = await hw.runHotsearchAutoBoardWatchOnce({ manual: false });
+    assert.equal(resAuto.matched, 0);
+    assert.equal(manualCalls, 0);
   } finally {
     if (prevChrome === undefined) delete global.chrome;
     else global.chrome = prevChrome;
