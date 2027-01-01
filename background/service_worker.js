@@ -9233,6 +9233,9 @@ const DEFAULT_AUTO_RELAY_CONFIG = {
   presetId: "",
   mode: "countdown", // "countdown" | "instant" | "manual"
   delaySec: 8,
+  timeWindowEnabled: false,
+  startTime: "08:00",
+  endTime: "23:00",
 };
 const AUTO_RELAY_SEEN_KEY = "__autoRelaySeenIds__";
 const AUTO_RELAY_MUTED_TOPICS_KEY = "__autoRelayMutedTopics__";
@@ -9246,18 +9249,49 @@ let autoRelaySeenQueue = Promise.resolve();
 let autoRelayMutedTopicQueue = Promise.resolve();
 let autoRelaySentTopicQueue = Promise.resolve();
 
+function normalizeAutoRelayTime(raw, fallback) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return fallback;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return fallback;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function isWithinAutoRelayTimeWindow(cfg, now = Date.now()) {
+  if (!cfg || !cfg.timeWindowEnabled) return true;
+  const startStr = normalizeAutoRelayTime(cfg.startTime, DEFAULT_AUTO_RELAY_CONFIG.startTime);
+  const endStr = normalizeAutoRelayTime(cfg.endTime, DEFAULT_AUTO_RELAY_CONFIG.endTime);
+  const [sh, sm] = startStr.split(":").map(Number);
+  const [eh, em] = endStr.split(":").map(Number);
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  if (startMin === endMin) return true;
+  const d = new Date(now);
+  const curMin = d.getHours() * 60 + d.getMinutes();
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin <= endMin;
+  }
+  // 跨午夜时段（如 22:00 ~ 02:00）
+  return curMin >= startMin || curMin <= endMin;
+}
+
 function normalizeAutoRelayConfig(raw = {}) {
   const src = raw && typeof raw === "object" ? raw : {};
   const validModes = new Set(["countdown", "instant", "manual"]);
   const mode = validModes.has(src.mode) ? src.mode : DEFAULT_AUTO_RELAY_CONFIG.mode;
   const rawDelay = Number(src.delaySec);
-  const delaySec = Number.isFinite(rawDelay) ? Math.max(3, Math.min(30, Math.round(rawDelay))) : DEFAULT_AUTO_RELAY_CONFIG.delaySec;
+  const delaySec = Number.isFinite(rawDelay) ? Math.max(3, Math.min(60, Math.round(rawDelay))) : DEFAULT_AUTO_RELAY_CONFIG.delaySec;
   return {
     enabled: Boolean(src.enabled),
     sourceAccount: String(src.sourceAccount || DEFAULT_AUTO_RELAY_CONFIG.sourceAccount).trim() || DEFAULT_AUTO_RELAY_CONFIG.sourceAccount,
     presetId: String(src.presetId || "").trim(),
     mode,
     delaySec,
+    timeWindowEnabled: Boolean(src.timeWindowEnabled),
+    startTime: normalizeAutoRelayTime(src.startTime, DEFAULT_AUTO_RELAY_CONFIG.startTime),
+    endTime: normalizeAutoRelayTime(src.endTime, DEFAULT_AUTO_RELAY_CONFIG.endTime),
   };
 }
 
@@ -9838,6 +9872,10 @@ async function handleAutoRelayDetected(payload = {}) {
   const cfg = normalizeAutoRelayConfig(stored?.autoRelayConfig);
   if (!cfg.enabled) {
     return { ok: true, ignored: true, reason: "disabled" };
+  }
+  if (!isWithinAutoRelayTimeWindow(cfg, Number(payload.now) || Date.now())) {
+    appendLog(`[自动散列] 当前不在生效时段 (${cfg.startTime}-${cfg.endTime}) 内，已跳过自动散列`, "info");
+    return { ok: true, ignored: true, reason: "outside_time_window" };
   }
   if (payload.isRetweet) {
     return { ok: true, ignored: true, reason: "retweet" };

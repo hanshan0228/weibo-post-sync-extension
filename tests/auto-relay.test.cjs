@@ -58,7 +58,7 @@ test('normalizeAutoRelayConfig 与 resolveAutoRelayPresets 严格剔除源账号
   assert.equal(cfg.enabled, true);
   assert.equal(cfg.sourceAccount, '新浪热点');
   assert.equal(cfg.mode, 'countdown');
-  assert.equal(cfg.delaySec, 30);
+  assert.equal(cfg.delaySec, 60);
 
   const presets = c.resolveAutoRelayPresets(
     [
@@ -693,4 +693,52 @@ test('runPreSchedulePlatformLoginCheck 仅在20分钟内有待发定时时预检
   await c.handleSyncPlatformAuthToken({ token: 'tok_new_valid' });
   assert.equal(store.__platformAuthTokenCache__?.token, 'tok_new_valid');
   assert.equal(store.__platformLoginPrecheckState__?.status, 'ok');
+});
+
+test('自动散列生效时段(含跨午夜)与自定义倒计时秒数(3~60s)控制生效', async () => {
+  const { c, store } = setupSw({
+    autoRelayConfig: {
+      enabled: true,
+      sourceAccount: '新浪热点',
+      presetId: 'p1',
+      mode: 'countdown',
+      delaySec: 45,
+      timeWindowEnabled: true,
+      startTime: '08:00',
+      endTime: '23:00',
+    },
+    quickPostAccountPresets: [
+      { id: 'p1', name: '分组5', accounts: ['新浪热点', '微资讯'] },
+    ],
+  });
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#时段测试话题# 正文内容',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+    author: '新浪热点',
+    isRetweet: false,
+    visibleType: 0,
+    visibleListId: 0,
+  });
+  c.inspectTopicHostViaMobileJson = async () => ({ hostStatus: 'self', hostName: '新浪热点' });
+
+  // 1. 凌晨 03:30 不在 08:00-23:00 内 -> 自动跳过
+  const tsNight = new Date(2027, 0, 1, 3, 30, 0).getTime();
+  const rOut = await c.handleAutoRelayDetected({ bid: 'TW1', mid: '9101', author: '新浪热点', visibleType: 0, now: tsNight });
+  assert.equal(rOut.ignored, true);
+  assert.equal(rOut.reason, 'outside_time_window');
+
+  // 2. 白天 10:15 在时段内 -> 正常放行且透传自定义 45 秒倒计时
+  const tsDay = new Date(2027, 0, 1, 10, 15, 0).getTime();
+  const rIn = await c.handleAutoRelayDetected({ bid: 'TW2', mid: '9102', author: '新浪热点', visibleType: 0, now: tsDay });
+  assert.equal(rIn.ok, true);
+  assert.equal(rIn.shouldPrompt, true);
+  assert.equal(rIn.delaySec, 45);
+
+  // 3. 跨午夜时段 22:00-02:00：01:30 放行，12:00 拦截
+  const crossCfg = c.normalizeAutoRelayConfig({ timeWindowEnabled: true, startTime: '22:00', endTime: '02:00', delaySec: 99 });
+  assert.equal(crossCfg.delaySec, 60); // 上限 60s
+  assert.equal(c.isWithinAutoRelayTimeWindow(crossCfg, new Date(2027, 0, 1, 1, 30, 0).getTime()), true);
+  assert.equal(c.isWithinAutoRelayTimeWindow(crossCfg, new Date(2027, 0, 1, 12, 0, 0).getTime()), false);
 });

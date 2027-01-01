@@ -1525,6 +1525,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   const qpAutoRelayEnabled = document.getElementById("qpAutoRelayEnabled");
   const qpAutoRelayPreset = document.getElementById("qpAutoRelayPreset");
   const qpAutoRelayMode = document.getElementById("qpAutoRelayMode");
+  const qpAutoRelayDelayWrap = document.getElementById("qpAutoRelayDelayWrap");
+  const qpAutoRelayDelaySec = document.getElementById("qpAutoRelayDelaySec");
+  const qpAutoRelayTimeWindowEnabled = document.getElementById("qpAutoRelayTimeWindowEnabled");
+  const qpAutoRelayStartTime = document.getElementById("qpAutoRelayStartTime");
+  const qpAutoRelayEndTime = document.getElementById("qpAutoRelayEndTime");
   const qpAccountGrid = document.getElementById("qpAccountGrid");
   const qpCharCount = document.getElementById("qpCharCount");
   const btnQpPasteClipboard = document.getElementById("btnQpPasteClipboard");
@@ -1564,7 +1569,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   let quickPostLoadPromise = null;
   let qpSelectedAccounts = new Set();
   let qpAccountPresets = [];
-  let qpAutoRelayConfig = { enabled: false, sourceAccount: "新浪热点", presetId: "", mode: "countdown", delaySec: 8 };
+  let qpAutoRelayConfig = {
+    enabled: false,
+    sourceAccount: "新浪热点",
+    presetId: "",
+    mode: "countdown",
+    delaySec: 8,
+    timeWindowEnabled: false,
+    startTime: "08:00",
+    endTime: "23:00",
+  };
   let qpImages = [];
   let qpImageGen = 0;
   let qpTopicStateMap = {};
@@ -11573,21 +11587,55 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (qpAutoRelayMode) {
       qpAutoRelayMode.value = ["countdown", "instant", "manual"].includes(qpAutoRelayConfig.mode) ? qpAutoRelayConfig.mode : "countdown";
     }
+    const safeDelay = Number.isFinite(Number(qpAutoRelayConfig.delaySec))
+      ? Math.max(3, Math.min(60, Math.round(Number(qpAutoRelayConfig.delaySec))))
+      : 8;
+    if (qpAutoRelayDelaySec) qpAutoRelayDelaySec.value = String(safeDelay);
+    if (qpAutoRelayDelayWrap) {
+      qpAutoRelayDelayWrap.style.display = qpAutoRelayConfig.mode === "countdown" ? "inline-flex" : "none";
+    }
+    const twEnabled = Boolean(qpAutoRelayConfig.timeWindowEnabled);
+    if (qpAutoRelayTimeWindowEnabled) qpAutoRelayTimeWindowEnabled.checked = twEnabled;
+    if (qpAutoRelayStartTime) {
+      qpAutoRelayStartTime.value = qpAutoRelayConfig.startTime || "08:00";
+      qpAutoRelayStartTime.style.opacity = twEnabled ? "1" : "0.55";
+    }
+    if (qpAutoRelayEndTime) {
+      qpAutoRelayEndTime.value = qpAutoRelayConfig.endTime || "23:00";
+      qpAutoRelayEndTime.style.opacity = twEnabled ? "1" : "0.55";
+    }
   }
 
   function saveAutoRelayConfigNow() {
+    const rawDelay = Number(qpAutoRelayDelaySec?.value);
+    const delaySec = Number.isFinite(rawDelay) ? Math.max(3, Math.min(60, Math.round(rawDelay))) : 8;
+    if (qpAutoRelayDelaySec) qpAutoRelayDelaySec.value = String(delaySec);
+    const mode = String(qpAutoRelayMode?.value || "countdown");
+    const timeWindowEnabled = Boolean(qpAutoRelayTimeWindowEnabled?.checked);
+    const startTime = String(qpAutoRelayStartTime?.value || qpAutoRelayConfig.startTime || "08:00").trim() || "08:00";
+    const endTime = String(qpAutoRelayEndTime?.value || qpAutoRelayConfig.endTime || "23:00").trim() || "23:00";
     qpAutoRelayConfig = {
       enabled: Boolean(qpAutoRelayEnabled?.checked),
       sourceAccount: QUICK_POST_LEAD_ACCOUNT,
       presetId: String(qpAutoRelayPreset?.value || qpAutoRelayConfig.presetId || "").trim(),
-      mode: String(qpAutoRelayMode?.value || "countdown"),
-      delaySec: 8,
+      mode,
+      delaySec,
+      timeWindowEnabled,
+      startTime,
+      endTime,
     };
+    if (qpAutoRelayDelayWrap) {
+      qpAutoRelayDelayWrap.style.display = mode === "countdown" ? "inline-flex" : "none";
+    }
+    if (qpAutoRelayStartTime) qpAutoRelayStartTime.style.opacity = timeWindowEnabled ? "1" : "0.55";
+    if (qpAutoRelayEndTime) qpAutoRelayEndTime.style.opacity = timeWindowEnabled ? "1" : "0.55";
     chrome.storage.local.set({ autoRelayConfig: qpAutoRelayConfig }).catch?.(() => {});
+    const modeDesc = mode === "instant" ? "0秒立即散列" : mode === "manual" ? "手动确认" : `${delaySec}秒倒计时`;
+    const twDesc = timeWindowEnabled ? `，生效时段 ${startTime}~${endTime}` : "";
     appendLog(
       qpAutoRelayConfig.enabled
-        ? `已开启「新浪热点发博自动散列」（模式: ${qpAutoRelayConfig.mode === "instant" ? "立即散列" : qpAutoRelayConfig.mode === "manual" ? "手动确认" : "8秒倒计时"}）`
-        : "已关闭「新浪热点发博自动散列」",
+        ? `已保存「新浪热点自动散列」（模式: ${modeDesc}${twDesc}）`
+        : `已关闭「新浪热点自动散列」（已保存设置: ${modeDesc}${twDesc}）`,
       "info"
     );
   }
@@ -11595,6 +11643,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   qpAutoRelayEnabled?.addEventListener("change", saveAutoRelayConfigNow);
   qpAutoRelayPreset?.addEventListener("change", saveAutoRelayConfigNow);
   qpAutoRelayMode?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayDelaySec?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayTimeWindowEnabled?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayStartTime?.addEventListener("change", saveAutoRelayConfigNow);
+  qpAutoRelayEndTime?.addEventListener("change", saveAutoRelayConfigNow);
 
   function renderQuickPostPresets() {
     if (!qpPresetsBar) {

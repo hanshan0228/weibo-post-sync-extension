@@ -264,10 +264,23 @@
           </label>
           <select id="qpAutoRelayPreset" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;min-width:106px;max-width:155px;" title="选择自动散列的目标快捷分组"></select>
           <select id="qpAutoRelayMode" class="ui-select" style="height:24px;padding:0 6px;font-size:11px;" title="选择触发后的执行方式">
-            <option value="countdown">8秒倒计时(可取消)</option>
+            <option value="countdown">倒计时(可取消)</option>
             <option value="instant">0秒立即散列</option>
             <option value="manual">仅弹提示手动点</option>
           </select>
+          <span id="qpAutoRelayDelayWrap" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-muted, #52525B);white-space:nowrap;">
+            <input type="number" id="qpAutoRelayDelaySec" class="ui-input" min="3" max="60" value="8" style="width:44px;height:24px;padding:0 4px;font-size:11px;text-align:center;" title="倒计时自动散列秒数（3~60秒）">
+            <span>秒</span>
+          </span>
+          <div style="display:flex;align-items:center;gap:5px;flex-basis:100%;padding-top:2px;color:var(--text-muted, #52525B);">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;" title="开启后仅在设定时段内自动散列（支持跨午夜如 22:00~02:00）；不影响手动点微博卡片「散列」">
+              <input type="checkbox" id="qpAutoRelayTimeWindowEnabled">
+              <span>生效时段</span>
+            </label>
+            <input type="time" id="qpAutoRelayStartTime" class="ui-input" value="08:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
+            <span>至</span>
+            <input type="time" id="qpAutoRelayEndTime" class="ui-input" value="23:00" style="height:22px;padding:0 5px;font-size:11px;width:82px;">
+          </div>
         </div>
         <div class="qp-acct-grid" id="qpAccountGrid"></div>
       </section>
