@@ -1620,6 +1620,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     const keepTabOpen = Boolean(options && options.keepTabOpen);
     const preserveExistingCommercial = Boolean(options && options.preserveExistingCommercial);
     const preventBoardDowngrade = Boolean(options && options.preventBoardDowngrade);
+    const onlyColIndex = Number.isInteger(options && options.onlyColIndex) ? options.onlyColIndex : -1;
     const isBgTab = typeof document !== "undefined" && (document.hidden === true || document.visibilityState === "hidden");
     const yieldFast = () => new Promise((resolve) => {
       if (typeof MessageChannel === "function") {
@@ -1823,6 +1824,10 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     let targetRow0;
     let colsToWrite;
 
+    if (onlyColIndex >= 0 && !matched) {
+      return { ok: false, error: `表格中未找到该话题行 (${incomingTopic})，无法单独修改该列` };
+    }
+
     if (matched) {
       isUpdate = true;
       targetRow0 = matched.row0;
@@ -1833,40 +1838,44 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       const existingBoard = readCellText(targetRow0, 3);
       const existingTopicType = readCellText(targetRow0, 7);
       const existingListType = readCellText(targetRow0, 8);
-      if (preventBoardDowngrade) {
-        const isExistingMain = existingBoard === "主榜";
-        const isExistingVertical = Boolean(existingBoard && existingBoard !== "主榜");
-        const isIncomingMain = normalizedRow[3] === "主榜";
-        const isIncomingRealtime = normalizedRow[8] === "实时" && !normalizedRow[3];
-        const wouldDowngrade =
-          (isExistingMain && !isIncomingMain) ||
-          (isExistingVertical && isIncomingRealtime);
-        if (wouldDowngrade) {
-          return {
-            ok: true,
-            row: targetRow0 + 1,
-            isUpdate: true,
-            skippedDowngrade: true,
-            sheetName: targetSheet.getName ? targetSheet.getName() : (targetSheet.name || ""),
-            finalRow: [
-              readCellText(targetRow0, 0) || normalizedRow[0],
-              matched.topic || normalizedRow[1],
-              readCellText(targetRow0, 2) || normalizedRow[2],
-              existingBoard,
-              "",
-              "",
-              "",
-              existingTopicType || normalizedRow[7],
-              existingListType || normalizedRow[8],
-            ],
-          };
+      if (onlyColIndex >= 0) {
+        colsToWrite = [onlyColIndex];
+      } else {
+        if (preventBoardDowngrade) {
+          const isExistingMain = existingBoard === "主榜";
+          const isExistingVertical = Boolean(existingBoard && existingBoard !== "主榜");
+          const isIncomingMain = normalizedRow[3] === "主榜";
+          const isIncomingRealtime = normalizedRow[8] === "实时" && !normalizedRow[3];
+          const wouldDowngrade =
+            (isExistingMain && !isIncomingMain) ||
+            (isExistingVertical && isIncomingRealtime);
+          if (wouldDowngrade) {
+            return {
+              ok: true,
+              row: targetRow0 + 1,
+              isUpdate: true,
+              skippedDowngrade: true,
+              sheetName: targetSheet.getName ? targetSheet.getName() : (targetSheet.name || ""),
+              finalRow: [
+                readCellText(targetRow0, 0) || normalizedRow[0],
+                matched.topic || normalizedRow[1],
+                readCellText(targetRow0, 2) || normalizedRow[2],
+                existingBoard,
+                "",
+                "",
+                "",
+                existingTopicType || normalizedRow[7],
+                existingListType || normalizedRow[8],
+              ],
+            };
+          }
         }
-      }
-      // 更新已有行时仅覆盖业务字段 A,B,C,D,H,I，保留人工填写的 E/F/G 榜位与阅读量
-      colsToWrite = [0, 1, 2, 3, 7, 8];
-      if (preserveExistingCommercial && existingTopicType === "商业" && normalizedRow[7] !== "商业") {
-        normalizedRow[7] = "商业";
-        colsToWrite = colsToWrite.filter((c) => c !== 7);
+        // 更新已有行时仅覆盖业务字段 A,B,C,D,H,I，保留人工填写的 E/F/G 榜位与阅读量
+        colsToWrite = [0, 1, 2, 3, 7, 8];
+        if (preserveExistingCommercial && existingTopicType === "商业" && normalizedRow[7] !== "商业") {
+          normalizedRow[7] = "商业";
+          colsToWrite = colsToWrite.filter((c) => c !== 7);
+        }
       }
     } else {
       isUpdate = false;
@@ -2084,6 +2093,10 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     // ── Tier 1: 通过 NameBox 定位到 A{row} 并触发 TSV 粘贴（100% 触发腾讯文档下拉选项胶囊与列样式） ──
     let pasteSkipReason = "";
     const tryTsvPaste = async () => {
+      if (onlyColIndex >= 0) {
+        pasteSkipReason = "single-col-use-tier2";
+        return false;
+      }
       if (typeof document === "undefined" || typeof DataTransfer === "undefined" || typeof ClipboardEvent === "undefined") {
         pasteSkipReason = "no-dom";
         return false;
@@ -2430,8 +2443,10 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       if (val) writtenCols.push(colIdx);
     }
 
-    // 核验整行关键字段全部落盘（A, B, C, D, H, I 中所有非空列）
-    const checkCols = [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
+    // 核验整行关键字段全部落盘（单列模式仅核验该列；整行模式核验 A, B, C, D, H, I 中所有非空列）
+    const checkCols = onlyColIndex >= 0
+      ? [onlyColIndex]
+      : [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
     let missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
     for (let attempt = 0; attempt < 6; attempt++) {
       if (missingCols.length === 0) {
@@ -2691,6 +2706,7 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
                 keepTabOpen,
                 preserveExistingCommercial: Boolean(options?.preserveExistingCommercial),
                 preventBoardDowngrade: Boolean(options?.preventBoardDowngrade),
+                ...(Number.isInteger(options?.onlyColIndex) ? { onlyColIndex: options.onlyColIndex } : {}),
               },
             ],
             "MAIN",
@@ -3032,6 +3048,80 @@ async function writeHotsearchPreparedRowTask(payload = {}) {
   await appendHotsearchHistory(record);
   hotsearchLog(`确认写入第 ${writeRes.row} 行: ${effectiveTopic} (${normalized[7]}/${normalized[8]})`, "success");
   return { ok: true, record };
+}
+
+async function toggleHotsearchRecordTopicTypeTask(payload = {}) {
+  const targetType = String(payload?.topicType || "").trim() === "商业" ? "商业" : "热点";
+  const recordId = String(payload?.id || "").trim();
+  const cfg = await getHotsearchConfig();
+  const history = await getHotsearchHistory();
+  const existing = recordId ? history.find((h) => h && h.id === recordId) : null;
+
+  const baseRow = Array.isArray(existing?.row) && existing.row.length >= 2
+    ? existing.row
+    : (Array.isArray(payload?.row) && payload.row.length >= 2 ? payload.row : null);
+  const rawTopic = String(payload?.topic || existing?.topic || (baseRow && baseRow[1]) || "").trim();
+  if (!rawTopic) {
+    throw new Error("缺少话题词，无法修改话题类型");
+  }
+
+  const normalized = Array.from({ length: 9 }, (_, i) => String((baseRow && baseRow[i]) ?? "").trim());
+  normalized[0] = normalized[0] || formatHotsearchToday();
+  normalized[1] = normalizeHotsearchTopic(rawTopic);
+  normalized[2] = normalized[2] || normalizeHotsearchHost(existing?.host || "");
+  normalized[3] = normalized[3] || normalizeHotsearchBoardType(existing?.boardType || "");
+  normalized[7] = targetType;
+  normalized[8] = normalized[8] || String(existing?.listType || "热搜").trim() || "热搜";
+
+  const writeRes = await withHotsearchWriteLock(() =>
+    writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, normalized, {
+      onlyColIndex: 7,
+      preserveExistingCommercial: false,
+      preventBoardDowngrade: false,
+    })
+  );
+
+  const effectiveTopic = writeRes.topic || normalized[1];
+  normalized[1] = effectiveTopic;
+  const updatedRecord = existing
+    ? {
+        ...existing,
+        rowNum: writeRes.row || existing.rowNum,
+        sheetName: writeRes.sheetName || existing.sheetName || cfg.sheetId || "",
+        row: normalized,
+        topic: effectiveTopic,
+        topicType: targetType,
+        error: "",
+      }
+    : {
+        id: recordId || `hs_toggle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: "text",
+        fileName: "切换商业标注",
+        status: "updated",
+        rowNum: writeRes.row || null,
+        isUpdate: true,
+        sheetName: writeRes.sheetName || cfg.sheetId || "",
+        row: normalized,
+        topic: effectiveTopic,
+        host: normalized[2],
+        boardType: normalized[3],
+        topicType: targetType,
+        listType: normalized[8],
+        createdAt: Date.now(),
+        elapsedMs: 0,
+        error: "",
+      };
+
+  await withHotsearchHistoryLock(async () => {
+    const cur = await getHotsearchHistory();
+    const idx = cur.findIndex((h) => h && h.id === updatedRecord.id);
+    const next = idx >= 0
+      ? cur.map((h, i) => (i === idx ? updatedRecord : h))
+      : [updatedRecord, ...cur].slice(0, HOTSEARCH_MAX_HISTORY);
+    await chrome.storage.local.set({ hotsearchHistory: next }).catch(() => {});
+  });
+  hotsearchLog(`已将第 ${writeRes.row || "?"} 行 ${effectiveTopic} 的话题类型改为「${targetType}」`, "success");
+  return { ok: true, record: updatedRecord };
 }
 
 async function processHotsearchTextTask(payload = {}) {
@@ -3909,6 +3999,7 @@ if (typeof module !== "undefined" && module.exports) {
     computeHotsearchFingerprint,
     directWriteHotsearchRowToDoc,
     writeHotsearchRowToDoc,
+    toggleHotsearchRecordTopicTypeTask,
     normalizeHotsearchFuzzyStem,
     fetchWeiboMobileHotBoards,
     collectLocalHotsearchCandidateTopics,

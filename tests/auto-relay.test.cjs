@@ -623,3 +623,57 @@ test('handlePrepareCardScatterRelay 为微博卡片原地散列准备8秒可取�
   assert.deepEqual([...cancelRes.mutedTopics], []);
   assert.equal(store.__autoRelayMutedTopics__, undefined);
 });
+
+test('runPreSchedulePlatformLoginCheck 仅在20分钟内有待发定时时预检登录态，401触发桌面预警，网络异常不误报，新Token自动解除预警', async () => {
+  const now = 1_700_000_000_000;
+  const { c, store } = setupSw({
+    scheduledTasks: [
+      { id: 'st1', status: 'pending', dryRun: false, account: '新浪热点', fireAtTimestamp: now + 60 * 60 * 1000 },
+    ],
+    __platformAuthTokenCache__: { token: 'tok_old', updatedAt: now - 10_000 },
+  });
+  const createdNotifs = [];
+  c.chrome.notifications = { create: async (id, opts) => { createdNotifs.push({ id, opts }); } };
+  c.chrome.runtime.getURL = (p) => `chrome-extension://mock/${p}`;
+  c.chrome.tabs = { ...(c.chrome.tabs || {}), query: async () => [] };
+
+  let fetchCount = 0;
+  let mockResp = { ok: true, status: 200, text: async () => JSON.stringify({ code: 401, data: {}, msg: '未登录' }) };
+  c.fetch = async () => { fetchCount += 1; return mockResp; };
+
+  // 1. 距下次定时还有 60 分钟 -> 直接跳过，0 网络请求
+  const rFar = await c.runPreSchedulePlatformLoginCheck({ now });
+  assert.equal(rFar.skipped, true);
+  assert.equal(rFar.reason, 'no_upcoming');
+  assert.equal(fetchCount, 0);
+
+  // 2. 10 分钟后有待发定时，但接口返回 HTTP 500 网络异常 -> 判 unknown，绝不误报
+  store.scheduledTasks = [
+    { id: 'st2', status: 'pending', dryRun: false, account: '新浪热点', fireAtTimestamp: now + 10 * 60 * 1000 },
+  ];
+  mockResp = { ok: false, status: 500, text: async () => 'server error' };
+  const rNetErr = await c.runPreSchedulePlatformLoginCheck({ now });
+  assert.equal(rNetErr.status, 'unknown');
+  assert.equal(fetchCount, 1);
+  assert.equal(createdNotifs.length, 0);
+
+  // 3. 接口明确返回 code: 401 未登录 -> 落盘 expired 并弹出桌面通知
+  mockResp = { ok: true, status: 200, text: async () => JSON.stringify({ code: 401, data: {}, msg: '未登录' }) };
+  const rExpired = await c.runPreSchedulePlatformLoginCheck({ now: now + 1000 });
+  assert.equal(rExpired.status, 'expired');
+  assert.equal(store.__platformLoginPrecheckState__?.status, 'expired');
+  assert.equal(createdNotifs.length, 1);
+  assert.equal(createdNotifs[0].opts.title, '微博助手 · 登录态失效');
+  assert.match(createdNotifs[0].opts.message, /新浪热点/);
+
+  // 4. 5 分钟冷却内不重复发请求
+  const rCool = await c.runPreSchedulePlatformLoginCheck({ now: now + 60_000 });
+  assert.equal(rCool.skipped, true);
+  assert.equal(rCool.reason, 'cooldown');
+  assert.equal(fetchCount, 2);
+
+  // 5. 用户重新登录中台同步新 token -> 立即自动解除 expired 预警状态
+  await c.handleSyncPlatformAuthToken({ token: 'tok_new_valid' });
+  assert.equal(store.__platformAuthTokenCache__?.token, 'tok_new_valid');
+  assert.equal(store.__platformLoginPrecheckState__?.status, 'ok');
+});

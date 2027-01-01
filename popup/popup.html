@@ -176,6 +176,15 @@
           <button id="btnResumeSchedQuick" class="btn-xs btn-primary">立即恢复</button>
         </div>
 
+        <!-- 发稿中台登录失效预警条（发前 15 分钟静默预检触发） -->
+        <div id="schedLoginExpiredBanner" class="notice-banner warning" style="display: none; background: rgba(239, 68, 68, 0.09); border-color: rgba(239, 68, 68, 0.28); color: #B91C1C;">
+          <span id="schedLoginExpiredText"><b>发稿中台登录已失效</b>：即将有定时任务触发，请先重新登录</span>
+          <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+            <button type="button" id="btnOpenPlatformLogin" class="btn-xs btn-primary">前往登录</button>
+            <button type="button" id="btnRecheckPlatformLogin" class="btn-xs btn-outline">重新检测</button>
+          </div>
+        </div>
+
         <!-- 状态过滤 + 折叠搜索开关同行 -->
         <div class="sched-toolbar-compact">
           <div class="filter-chips" id="schedFilterChips">

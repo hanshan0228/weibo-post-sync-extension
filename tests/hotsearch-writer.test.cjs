@@ -1801,3 +1801,140 @@ test("collectLocalHotsearchCandidateTopics 按时间倒序优先最新话题，�
     else global.fetch = prevFetch;
   }
 });
+
+test("directWriteHotsearchRowToDoc 单列模式(onlyColIndex=7)仅改写 H 列商业/热点，不触碰其他列且查无此行时阻断", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  try {
+    const grid = new Map([
+      ["0:0", { text: "日期" }],
+      ["0:1", { text: "话题词" }],
+      ["1:0", { text: "1月1日" }],
+      ["1:1", { text: "#一键改商业测试#" }],
+      ["1:2", { text: "新浪热点" }],
+      ["1:3", { text: "主榜" }],
+      ["1:4", { text: "第3位" }],
+      ["1:7", { text: "热点" }],
+      ["1:8", { text: "热搜" }],
+    ]);
+    const writtenCols = [];
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => 20,
+      getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+    };
+    global.document = { hidden: true, visibilityState: "hidden" };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: {
+          isReadOnly: () => false,
+          worksheetManager: { sheetList: [sheet] },
+        },
+        e2eTools: {
+          getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+        },
+        behaviorApi: {
+          cellApi: {
+            setSingleValue: async (payload) => {
+              writtenCols.push({ r: payload.rowIndex, c: payload.colIndex, v: payload.userEnterValue });
+              const key = `${payload.rowIndex}:${payload.colIndex}`;
+              const cur = grid.get(key) || {};
+              cur.text = payload.userEnterValue;
+              grid.set(key, cur);
+            },
+          },
+        },
+      },
+    };
+
+    // 传入旧的 D="" / I="实时"，但因 onlyColIndex=7，绝不降级 D/I 或覆盖人工 E 列，只改 H 列为 商业
+    const res1 = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#一键改商业测试#", "新浪热点", "", "", "", "", "商业", "实时"],
+      { onlyColIndex: 7 }
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(res1.row, 2);
+    assert.deepEqual(writtenCols, [{ r: 1, c: 7, v: "商业" }]);
+    assert.equal(grid.get("1:3").text, "主榜");
+    assert.equal(grid.get("1:4").text, "第3位");
+    assert.equal(grid.get("1:7").text, "商业");
+    assert.equal(grid.get("1:8").text, "热搜");
+
+    // 表格中不存在该话题时直接报错阻断，不新增半空行
+    const resMissing = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#不存在的话题#", "新浪热点", "", "", "", "", "商业", "热搜"],
+      { onlyColIndex: 7 }
+    );
+    assert.equal(resMissing.ok, false);
+    assert.match(resMissing.error, /未找到该话题行/);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("toggleHotsearchRecordTopicTypeTask 原位更新热搜历史卡片的 topicType 且透传 onlyColIndex=7", async () => {
+  const prevChrome = global.chrome;
+  const prevFindOrCreate = global.findOrCreateTab;
+  const prevWaitLoaded = global.waitForTabLoaded;
+  const prevExecDirect = global.executeInTabDirect;
+  try {
+    const store = {
+      hotsearchConfig: hw.normalizeHotsearchConfig({
+        docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
+        sheetId: "bvt6zy",
+      }),
+      hotsearchHistory: [
+        { id: "h_top", status: "written", rowNum: 15, topic: "#顶部话题#", topicType: "热点", row: ["1月1日", "#顶部话题#", "新浪热点", "主榜", "", "", "", "热点", "热搜"] },
+        { id: "h_mid", status: "written", rowNum: 14, topic: "#中间商业话题#", topicType: "热点", host: "新浪热点", boardType: "社会", listType: "热搜", row: ["1月1日", "#中间商业话题#", "新浪热点", "社会", "", "", "", "热点", "热搜"] },
+      ],
+    };
+    global.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of arr) out[k] = store[k];
+            return out;
+          },
+          set: async (patch) => { Object.assign(store, patch); },
+        },
+      },
+      tabs: { query: async () => [], get: async (id) => ({ id, active: false }), remove: async () => {} },
+      runtime: { sendMessage: async () => {} },
+    };
+    global.findOrCreateTab = async (_b, _u, _a, onCreated) => { if (onCreated) onCreated(); return { id: 910, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false }; };
+    global.waitForTabLoaded = async (id) => ({ id, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false });
+    let capturedOpts = null;
+    global.executeInTabDirect = async (_tabId, _fn, args) => {
+      capturedOpts = args[2];
+      return { ok: true, row: 14, isUpdate: true, topic: args[1][1], sheetName: "2027", finalRow: args[1] };
+    };
+
+    const res = await hw.toggleHotsearchRecordTopicTypeTask({ id: "h_mid", topicType: "商业" });
+    assert.equal(res.ok, true);
+    assert.equal(capturedOpts?.onlyColIndex, 7);
+    assert.equal(res.record.topicType, "商业");
+    assert.equal(res.record.row[7], "商业");
+    // 保持卡片在历史列表中的原有顺序（仍在第 2 位，不突兀跳顶）
+    assert.equal(store.hotsearchHistory[0].id, "h_top");
+    assert.equal(store.hotsearchHistory[1].id, "h_mid");
+    assert.equal(store.hotsearchHistory[1].topicType, "商业");
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFindOrCreate === undefined) delete global.findOrCreateTab;
+    else global.findOrCreateTab = prevFindOrCreate;
+    if (prevWaitLoaded === undefined) delete global.waitForTabLoaded;
+    else global.waitForTabLoaded = prevWaitLoaded;
+    if (prevExecDirect === undefined) delete global.executeInTabDirect;
+    else global.executeInTabDirect = prevExecDirect;
+  }
+});

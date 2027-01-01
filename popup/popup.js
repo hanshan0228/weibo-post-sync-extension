@@ -4931,6 +4931,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (request.action === "HOTSEARCH_BATCH_PROGRESS" && typeof onHotsearchBatchProgress === "function") {
       onHotsearchBatchProgress(request);
     }
+    if (request.action === "PLATFORM_LOGIN_STATUS_CHANGED") {
+      refreshPlatformLoginBanner(request.state || null).catch(() => {});
+    }
     if (request.action === "SCHEDULE_UPDATED") {
       scheduleDirty = false;
       preloadedScheduleData = null;
@@ -5194,7 +5197,63 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (schedPausedBanner) {
       schedPausedBanner.style.display = schedulePaused ? "flex" : "none";
     }
+    refreshPlatformLoginBanner().catch(() => {});
   }
+
+  async function refreshPlatformLoginBanner(preloadedState = null) {
+    const banner = document.getElementById("schedLoginExpiredBanner");
+    const textEl = document.getElementById("schedLoginExpiredText");
+    if (!banner) return;
+    try {
+      let loginState = preloadedState;
+      if (!loginState) {
+        const stored = await chrome.storage.local.get(["__platformLoginPrecheckState__"]).catch(() => ({}));
+        loginState = stored?.__platformLoginPrecheckState__ || null;
+      }
+      const isExpired = loginState && loginState.status === "expired" && (Date.now() - Number(loginState.checkedAt || 0) < 60 * 60 * 1000);
+      banner.style.display = isExpired ? "flex" : "none";
+      if (isExpired && textEl) {
+        const minsLeft = loginState.nextFireAt > Date.now()
+          ? Math.max(1, Math.round((loginState.nextFireAt - Date.now()) / 60000))
+          : 0;
+        const hint = loginState.upcomingCount > 0 && minsLeft > 0
+          ? `约 ${minsLeft} 分钟后有 ${loginState.upcomingCount} 条定时任务，请先重新登录`
+          : `检测到登录凭证已失效（${loginState.reason || "未登录"}），请尽快重新登录`;
+        textEl.innerHTML = `<b>发稿中台登录已失效</b>：${escapeHtml(hint)}`;
+      }
+    } catch (_) {}
+  }
+
+  document.getElementById("btnOpenPlatformLogin")?.addEventListener("click", () => {
+    chrome.tabs?.create?.({ url: "https://ai-publish-platform.weibo.com/#/post", active: true });
+  });
+
+  document.getElementById("btnRecheckPlatformLogin")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnRecheckPlatformLogin");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "检测中...";
+    }
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "CHECK_PLATFORM_LOGIN_NOW" });
+      if (resp?.status === "ok") {
+        await refreshPlatformLoginBanner(resp);
+        showToast("发稿中台登录态正常", "success");
+      } else if (resp?.status === "expired") {
+        await refreshPlatformLoginBanner(resp);
+        showToast(`中台登录已失效（${resp.reason || "未登录"}），请重新登录`, "error");
+      } else {
+        showToast("尚未获取到中台登录凭证，请先打开一次发稿中台页", "info");
+      }
+    } catch (err) {
+      showToast(`检测失败: ${err?.message || err}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "重新检测";
+      }
+    }
+  });
 
   schedulePauseToggle?.addEventListener("change", async () => {
     const newPaused = !!schedulePauseToggle.checked;
@@ -8973,7 +9032,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (item.boardType) metaParts.push(`<span>🏷️ ${escapeHtml(item.boardType)}</span>`);
       if (item.topicType) {
         const cls = item.topicType === "商业" ? "is-biz" : "is-hot";
-        metaParts.push(`<span class="hs-tag-pill ${cls}">${escapeHtml(item.topicType)}</span>`);
+        const canQuickToggleBiz = (item.status === "written" || item.status === "updated") && Boolean(item.topic);
+        if (canQuickToggleBiz) {
+          const nextType = item.topicType === "商业" ? "热点" : "商业";
+          metaParts.push(
+            `<button type="button" class="hs-tag-pill ${cls} hs-toggle-biz-btn" data-hs-id="${escapeHtml(item.id)}" data-target-type="${nextType}" title="点击一键在腾讯文档中将此行 H 列改为「${nextType}」">${escapeHtml(item.topicType)} ⇄</button>`
+          );
+        } else {
+          metaParts.push(`<span class="hs-tag-pill ${cls}">${escapeHtml(item.topicType)}</span>`);
+        }
       }
       if (item.listType) {
         const cls = item.listType === "实时" ? "is-realtime" : "is-hotsearch";
@@ -9126,6 +9193,43 @@ document.addEventListener("DOMContentLoaded", async () => {
                 btn.textContent = "✅ 确认写表";
               }
             }
+          }
+        });
+      });
+
+      container.querySelectorAll(".hs-toggle-biz-btn").forEach((btn) => {
+        if (btn.dataset.boundToggleBiz) return;
+        btn.dataset.boundToggleBiz = "1";
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hs-id");
+          const targetType = btn.getAttribute("data-target-type") === "商业" ? "商业" : "热点";
+          const item = cachedHotsearchHistory.find((h) => h && h.id === id);
+          if (!item) return;
+          const prevText = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "⏳ 改标中...";
+          try {
+            const resp = await chrome.runtime.sendMessage({
+              action: "TOGGLE_HOTSEARCH_TOPIC_TYPE",
+              payload: { id, topicType: targetType, topic: item.topic, row: item.row },
+            });
+            if (resp?.ok && resp.record) {
+              cachedHotsearchHistory = cachedHotsearchHistory.map((h) => (h && h.id === resp.record.id ? resp.record : h));
+              renderHotsearchHistory();
+              showToast(`已将第 ${resp.record.rowNum || "?"} 行改为「${targetType}」`, "success");
+            } else {
+              const errMsg = resp?.error || "改标失败";
+              btn.disabled = false;
+              btn.textContent = prevText;
+              appendLog(`[热搜写入] 切换话题类型失败: ${errMsg}`, "error");
+              showToast(`改标失败: ${errMsg}`, "error");
+            }
+          } catch (err) {
+            const errMsg = err?.message || String(err);
+            btn.disabled = false;
+            btn.textContent = prevText;
+            appendLog(`[热搜写入] 切换话题类型异常: ${errMsg}`, "error");
+            showToast(`改标异常: ${errMsg}`, "error");
           }
         });
       });

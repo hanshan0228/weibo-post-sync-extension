@@ -13616,8 +13616,217 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   await sweepAndRunDueSchedules(alarm.name);
   if (alarm?.name === HEARTBEAT_ALARM_NAME) {
     autoRetryUnwrittenReceipts().catch(() => {});
+    runPreSchedulePlatformLoginCheck().catch(() => {});
   }
 });
+
+const PLATFORM_AUTH_TOKEN_CACHE_KEY = "__platformAuthTokenCache__";
+const PLATFORM_LOGIN_PRECHECK_STATE_KEY = "__platformLoginPrecheckState__";
+const PLATFORM_PRECHECK_LOOKAHEAD_MS = 20 * 60 * 1000;
+const PLATFORM_PRECHECK_INTERVAL_MS = 5 * 60 * 1000;
+const PLATFORM_LOGIN_PROBE_URL = "https://ai-publish-platform.weibo.com/admin/weibo_account/property_list";
+let platformLoginPrecheckRunning = false;
+
+async function handleSyncPlatformAuthToken(payload = {}) {
+  const token = String(payload?.token || "").trim();
+  if (!token) return { ok: false, skipped: true };
+  const now = Date.now();
+  const prev = await chrome.storage.local.get([PLATFORM_AUTH_TOKEN_CACHE_KEY, PLATFORM_LOGIN_PRECHECK_STATE_KEY]).catch(() => ({}));
+  const prevToken = String(prev?.[PLATFORM_AUTH_TOKEN_CACHE_KEY]?.token || "").trim();
+  await chrome.storage.local.set({
+    [PLATFORM_AUTH_TOKEN_CACHE_KEY]: { token, updatedAt: now },
+  }).catch(() => {});
+  const prevState = prev?.[PLATFORM_LOGIN_PRECHECK_STATE_KEY];
+  if (prevState?.status === "expired" && token !== prevToken) {
+    const nextState = { status: "ok", checkedAt: now, upcomingCount: 0, reason: "已重新登录" };
+    await chrome.storage.local.set({ [PLATFORM_LOGIN_PRECHECK_STATE_KEY]: nextState }).catch(() => {});
+    chrome.runtime?.sendMessage?.({ action: "PLATFORM_LOGIN_STATUS_CHANGED", state: nextState })?.catch?.(() => {});
+  }
+  return { ok: true };
+}
+
+async function readPlatformAuthTokenFromOpenTabs() {
+  if (typeof chrome === "undefined" || typeof chrome.tabs?.query !== "function") return null;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["https://ai-publish-platform.weibo.com/*"] });
+    const liveTabs = (Array.isArray(tabs) ? tabs : []).filter((t) => t && t.id && !t.discarded && t.status === "complete");
+    for (const t of liveTabs) {
+      const urlStr = String(t.url || "");
+      if (/(?:cas|sso|login|oauth)/i.test(urlStr) && !urlStr.includes("#/post") && !urlStr.includes("#/wb-list")) {
+        return { expiredByUrl: true, reason: "中台页面已跳转至登录页" };
+      }
+      if (typeof chrome.scripting?.executeScript !== "function") continue;
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: t.id },
+          world: "MAIN",
+          func: () => {
+            try {
+              const raw = window.localStorage?.getItem("user-store");
+              if (!raw) return { hasStore: false, token: "" };
+              const parsed = JSON.parse(raw);
+              return {
+                hasStore: true,
+                expiredFlag: Boolean(parsed?.expired),
+                token: String(parsed?.userInfo?.token || "").trim(),
+              };
+            } catch (_) {
+              return { hasStore: false, token: "" };
+            }
+          },
+        });
+        const data = res?.[0]?.result;
+        if (data?.token) {
+          return { token: data.token, fromOpenTab: true };
+        }
+        if (data?.hasStore && !data?.token) {
+          return { expiredByStore: true, reason: "中台本地登录凭证已清空" };
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function probePlatformLoginTokenViaHttp(token) {
+  if (!token || typeof fetch !== "function") return { status: "unknown", reason: "no_token_or_fetch" };
+  let controller = null;
+  let timer = null;
+  try {
+    if (typeof AbortController === "function") {
+      controller = new AbortController();
+      timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, 8000);
+    }
+    const resp = await fetch(PLATFORM_LOGIN_PROBE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: token,
+        Accept: "application/json, text/plain, */*",
+      },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp) return { status: "unknown", reason: "no_response" };
+    if (resp.status === 401 || resp.status === 403) {
+      return { status: "expired", reason: `HTTP ${resp.status}` };
+    }
+    if (!resp.ok) {
+      return { status: "unknown", reason: `HTTP ${resp.status}` };
+    }
+    const rawText = typeof resp.text === "function" ? await resp.text() : "";
+    if (!rawText || rawText[0] !== "{") {
+      return { status: "unknown", reason: "non_json" };
+    }
+    let json = null;
+    try { json = JSON.parse(rawText); } catch (_) { return { status: "unknown", reason: "bad_json" }; }
+    const code = Number(json?.code);
+    const msg = String(json?.msg || json?.message || "").trim();
+    if (code === 200 || code === 0) {
+      return { status: "ok", reason: "" };
+    }
+    if (code === 401 || code === 403 || /未登录|登录.*(?:失效|过期)|token.*(?:失效|过期|无效)/i.test(msg)) {
+      return { status: "expired", reason: msg || `code=${code}` };
+    }
+    return { status: "unknown", reason: msg || `code=${code}` };
+  } catch (err) {
+    return { status: "unknown", reason: err?.message || String(err) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function runPreSchedulePlatformLoginCheck({ force = false, now = Date.now() } = {}) {
+  if (platformLoginPrecheckRunning) {
+    return { ok: true, skipped: true, reason: "busy" };
+  }
+  platformLoginPrecheckRunning = true;
+  try {
+    const stored = await chrome.storage.local.get([
+      "scheduledTasks",
+      "schedulePaused",
+      "dryRun",
+      PLATFORM_AUTH_TOKEN_CACHE_KEY,
+      PLATFORM_LOGIN_PRECHECK_STATE_KEY,
+    ]).catch(() => ({}));
+
+    const schedulePaused = Boolean(stored?.schedulePaused);
+    const dryRun = Boolean(stored?.dryRun);
+    const tasks = Array.isArray(stored?.scheduledTasks) ? stored.scheduledTasks : [];
+    const prevState = stored?.[PLATFORM_LOGIN_PRECHECK_STATE_KEY] || null;
+    const upcoming = tasks
+      .filter((t) =>
+        t &&
+        t.status === "pending" &&
+        !t.dryRun &&
+        Number.isFinite(Number(t.fireAtTimestamp)) &&
+        Number(t.fireAtTimestamp) >= now - 60 * 1000 &&
+        Number(t.fireAtTimestamp) <= now + PLATFORM_PRECHECK_LOOKAHEAD_MS
+      )
+      .sort((a, b) => Number(a.fireAtTimestamp) - Number(b.fireAtTimestamp));
+
+    if (!force) {
+      if (schedulePaused || dryRun) {
+        return { ok: true, skipped: true, reason: "paused_or_dryrun" };
+      }
+      if (upcoming.length === 0) {
+        if (prevState?.status === "expired" && now - Number(prevState.checkedAt || 0) > 30 * 60 * 1000) {
+          await chrome.storage.local.set({
+            [PLATFORM_LOGIN_PRECHECK_STATE_KEY]: { status: "unknown", checkedAt: now, upcomingCount: 0, reason: "" },
+          }).catch(() => {});
+        }
+        return { ok: true, skipped: true, reason: "no_upcoming" };
+      }
+      if (now - Number(prevState?.checkedAt || 0) < PLATFORM_PRECHECK_INTERVAL_MS) {
+        return { ok: true, skipped: true, reason: "cooldown" };
+      }
+    }
+
+    const openInfo = await readPlatformAuthTokenFromOpenTabs();
+    const cachedToken = String(stored?.[PLATFORM_AUTH_TOKEN_CACHE_KEY]?.token || "").trim();
+    let probe = null;
+    if (openInfo?.expiredByUrl || openInfo?.expiredByStore) {
+      probe = { status: "expired", reason: openInfo.reason || "未登录" };
+    } else {
+      const effectiveToken = String(openInfo?.token || cachedToken || "").trim();
+      if (openInfo?.token && openInfo.token !== cachedToken) {
+        await chrome.storage.local.set({
+          [PLATFORM_AUTH_TOKEN_CACHE_KEY]: { token: openInfo.token, updatedAt: now },
+        }).catch(() => {});
+      }
+      if (!effectiveToken) {
+        return { ok: true, status: "unknown", reason: "no_token_cached", upcomingCount: upcoming.length };
+      }
+      probe = await probePlatformLoginTokenViaHttp(effectiveToken);
+    }
+
+    if (probe.status === "unknown") {
+      return { ok: true, status: "unknown", reason: probe.reason, upcomingCount: upcoming.length };
+    }
+
+    const nextTask = upcoming[0] || null;
+    const nextState = {
+      status: probe.status,
+      checkedAt: now,
+      upcomingCount: upcoming.length,
+      nextFireAt: nextTask ? Number(nextTask.fireAtTimestamp) : 0,
+      nextAccount: nextTask ? String(nextTask.account || "") : "",
+      reason: probe.reason || "",
+    };
+    await chrome.storage.local.set({ [PLATFORM_LOGIN_PRECHECK_STATE_KEY]: nextState }).catch(() => {});
+    chrome.runtime?.sendMessage?.({ action: "PLATFORM_LOGIN_STATUS_CHANGED", state: nextState })?.catch?.(() => {});
+
+    if (probe.status === "expired") {
+      const msg = nextTask
+        ? `[登录预检] 约 ${Math.max(1, Math.round((Number(nextTask.fireAtTimestamp) - now) / 60000))} 分钟后有 ${upcoming.length} 条定时任务（${nextTask.account || "定时账号"}），但发稿中台登录已失效（${probe.reason || "未登录"}），请尽快扫码重新登录`
+        : `[登录预检] 发稿中台登录已失效（${probe.reason || "未登录"}），请尽快扫码重新登录`;
+      appendLog(msg, "warn");
+      notifyCriticalDesktopAlert(msg, now);
+    }
+
+    return { ok: true, ...nextState };
+  } finally {
+    platformLoginPrecheckRunning = false;
+  }
+}
 
 let isAutoRetryWriteBackRunning = false;
 const autoWriteBackCooldownMap = new Map();
@@ -14915,6 +15124,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     writeHotsearchPreparedRowTask(request.payload || {})
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "TOGGLE_HOTSEARCH_TOPIC_TYPE") {
+    if (typeof toggleHotsearchRecordTopicTypeTask !== "function") {
+      sendResponse({ ok: false, error: "热搜写表模块未加载" });
+      return false;
+    }
+    toggleHotsearchRecordTopicTypeTask(request.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "SYNC_PLATFORM_AUTH_TOKEN") {
+    handleSyncPlatformAuthToken(request.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "CHECK_PLATFORM_LOGIN_NOW") {
+    runPreSchedulePlatformLoginCheck({ force: true })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (request.action === "GET_PLATFORM_LOGIN_STATUS") {
+    chrome.storage.local.get([PLATFORM_LOGIN_PRECHECK_STATE_KEY])
+      .then((stored) => sendResponse({ ok: true, state: stored?.[PLATFORM_LOGIN_PRECHECK_STATE_KEY] || null }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 

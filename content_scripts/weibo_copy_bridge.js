@@ -1046,14 +1046,39 @@
     } catch (_) {}
   }
 
-  // 发稿中台（ai-publish-platform.weibo.com）手动发布只读旁路感知：
-  // 仅观察发布结果弹窗或成功轻提示出现，不触碰中台任何请求或按钮，触发后台 2s 后秒级核对话题主持人申请。
+  // 发稿中台（ai-publish-platform.weibo.com）手动发布只读旁路感知 + 登录 Token 被动镜像：
+  // 仅观察发布结果弹窗或成功轻提示出现，并把 localStorage 里的 user-store.userInfo.token 同步给后台用于发前 15 分钟静默预检。
   let platformObserver = null;
   let platformHintDebounce = null;
   let lastPlatformHintAt = 0;
   let lastPlatformSignalKey = "";
+  let lastSyncedPlatformToken = "";
+  let lastPlatformTokenSyncAt = 0;
+  let handlePlatformStorageSync = null;
   const isAiPublishPlatform = /^ai-publish-platform\.weibo\.com$/i.test(String(window.location.hostname || ""));
   if (isAiPublishPlatform && document.body) {
+    const syncPlatformAuthToken = (force = false) => {
+      try {
+        const now = Date.now();
+        if (!force && now - lastPlatformTokenSyncAt < 5000) return;
+        const raw = window.localStorage?.getItem("user-store");
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const token = String(parsed?.userInfo?.token || "").trim();
+        if (!token || (!force && token === lastSyncedPlatformToken)) return;
+        lastSyncedPlatformToken = token;
+        lastPlatformTokenSyncAt = now;
+        chrome.runtime?.sendMessage?.({
+          action: "SYNC_PLATFORM_AUTH_TOKEN",
+          payload: { token, ts: now },
+        })?.catch?.(() => {});
+      } catch (_) {}
+    };
+    syncPlatformAuthToken(true);
+    handlePlatformStorageSync = (evt) => {
+      if (!evt || evt.key === "user-store") syncPlatformAuthToken(true);
+    };
+    window.addEventListener("storage", handlePlatformStorageSync);
     const isNodeShown = (el) => {
       if (!el || typeof el.getBoundingClientRect !== "function") return false;
       const st = window.getComputedStyle(el);
@@ -1080,6 +1105,7 @@
       return null;
     };
     const schedulePlatformHintScan = () => {
+      syncPlatformAuthToken(false);
       if (platformHintDebounce) clearTimeout(platformHintDebounce);
       platformHintDebounce = setTimeout(() => {
         platformHintDebounce = null;
@@ -1116,6 +1142,7 @@
     window.removeEventListener("click", handleToolkitFullCopyTrigger, { capture: true });
     dismissAutoRelayBanner();
     dismissScatterMenu();
+    if (handlePlatformStorageSync) window.removeEventListener("storage", handlePlatformStorageSync);
     try { barObserver.disconnect(); } catch (_) {}
     try { platformObserver?.disconnect?.(); } catch (_) {}
     if (platformHintDebounce) {
