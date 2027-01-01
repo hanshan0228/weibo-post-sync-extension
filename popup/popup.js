@@ -9827,7 +9827,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           `[热搜写入] 立即抓榜完成：扫描 ${resp.scanned || 0} 条，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}）`,
           resp.matched > 0 ? "success" : "info"
         );
-        await loadHotsearchState();
+        await refreshHotsearchState();
       } else {
         appendLog(`[热搜写入] 立即抓榜失败: ${resp?.error || "未知错误"}`, "warn");
       }
