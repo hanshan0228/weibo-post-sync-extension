@@ -9819,25 +9819,93 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnHsRunBoardWatchNow")?.addEventListener("click", async () => {
     const btn = document.getElementById("btnHsRunBoardWatchNow");
-    if (btn) btn.disabled = true;
+    const statusEl = document.getElementById("hsAutoBoardWatchStatus");
+    const setWatchStatus = (text, tone = "info") => {
+      if (!statusEl) return;
+      statusEl.style.display = text ? "block" : "none";
+      statusEl.textContent = text || "";
+      const colorMap = {
+        success: "#16A34A",
+        warn: "#D97706",
+        error: "#DC2626",
+        info: "var(--text-muted, #71717A)",
+      };
+      statusEl.style.color = colorMap[tone] || colorMap.info;
+    };
+    const nowTime = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "抓榜中...";
+    }
+    setWatchStatus("正在扫描实时热搜并核验近期话题上榜记录...", "info");
     try {
       const resp = await chrome.runtime.sendMessage({ action: "RUN_HOTSEARCH_BOARD_WATCH_NOW" });
+      if (resp?.busy) {
+        setWatchStatus(`${nowTime()} 后台正在执行抓榜，请稍候...`, "info");
+        showToast("后台正在执行抓榜，请稍候...", "info");
+        return;
+      }
       if (resp?.ok) {
-        const skipPart = resp.skippedExisting > 0 ? ` / 已在表跳过 ${resp.skippedExisting}` : "";
-        const failPart = resp.failed > 0 ? ` / 失败 ${resp.failed}` : "";
+        const written = Number(resp.written || 0);
+        const reviewed = Number(resp.reviewed || 0);
+        const skippedExisting = Number(resp.skippedExisting || 0);
+        const failed = Number(resp.failed || 0);
+        const matched = Number(resp.matched || 0);
+        const scanned = Number(resp.scanned || 0);
+        const topicChecked = Number(resp.topicChecked || 0);
+        const skipPart = skippedExisting > 0 ? ` / 已在表跳过 ${skippedExisting}` : "";
+        const failPart = failed > 0 ? ` / 失败 ${failed}` : "";
         appendLog(
-          `[热搜写入] 立即抓榜完成：在榜扫描 ${resp.scanned || 0} 条 + 话题热搜记录核验 ${resp.topicChecked || 0} 个，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}${skipPart}${failPart}）`,
-          resp.failed > 0 ? "warn" : (resp.written > 0 || resp.reviewed > 0 ? "success" : "info")
+          `[热搜写入] 立即抓榜完成：在榜扫描 ${scanned} 条 + 话题热搜记录核验 ${topicChecked} 个，命中 ${matched} 条（直写 ${written} / 待确认 ${reviewed}${skipPart}${failPart}）`,
+          failed > 0 ? "warn" : (written > 0 || reviewed > 0 ? "success" : "info")
         );
+
+        let toastMsg = "";
+        let statusMsg = "";
+        let tone = "info";
+        if (failed > 0) {
+          tone = "warn";
+          toastMsg = `抓榜完成：写表 ${written} 条，失败 ${failed} 条`;
+          statusMsg = `⚠ ${nowTime()} 抓榜完成：核验 ${topicChecked} 话题，命中 ${matched} 条（写表 ${written}${skipPart} · 失败 ${failed}）`;
+        } else if (written > 0 || reviewed > 0) {
+          tone = "success";
+          const actionSummary = [
+            written > 0 ? `写入/更新 ${written} 条` : "",
+            reviewed > 0 ? `待确认 ${reviewed} 条` : "",
+            skippedExisting > 0 ? `已在表跳过 ${skippedExisting} 条` : "",
+          ].filter(Boolean).join("，");
+          toastMsg = `抓榜完成：${actionSummary}`;
+          statusMsg = `✓ ${nowTime()} 抓榜完成：核验 ${topicChecked} 话题，命中 ${matched} 条（${actionSummary}）`;
+        } else if (skippedExisting > 0) {
+          tone = "success";
+          toastMsg = `抓榜完成：命中 ${matched} 条，均已在表中无需重复写入`;
+          statusMsg = `✓ ${nowTime()} 抓榜完成：核验 ${topicChecked} 话题，命中 ${matched} 条（均已在表中）`;
+        } else {
+          tone = "info";
+          toastMsg = `抓榜完成：核验 ${topicChecked} 个话题，暂无新上榜`;
+          statusMsg = `✓ ${nowTime()} 抓榜完成：扫描 ${scanned} 条 + 核验 ${topicChecked} 话题，暂无新上榜`;
+        }
+        setWatchStatus(statusMsg, tone);
+        showToast(toastMsg, tone);
         await refreshHotsearchState();
       } else {
-        appendLog(`[热搜写入] 立即抓榜失败: ${resp?.error || "未知错误"}`, "warn");
+        const errMsg = resp?.error || "未知错误";
+        appendLog(`[热搜写入] 立即抓榜失败: ${errMsg}`, "warn");
+        setWatchStatus(`✗ ${nowTime()} 抓榜失败：${errMsg}`, "error");
+        showToast(`抓榜失败: ${errMsg}`, "error");
         await refreshHotsearchState();
       }
     } catch (err) {
-      appendLog(`[热搜写入] 立即抓榜异常: ${err?.message || err}`, "error");
+      const errMsg = err?.message || String(err);
+      appendLog(`[热搜写入] 立即抓榜异常: ${errMsg}`, "error");
+      setWatchStatus(`✗ ${nowTime()} 抓榜异常：${errMsg}`, "error");
+      showToast(`抓榜异常: ${errMsg}`, "error");
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即抓榜";
+      }
     }
   });
 
