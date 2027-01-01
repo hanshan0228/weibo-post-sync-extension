@@ -491,7 +491,13 @@
         showDirectToast(`散列准备失败：${resp?.error || "请重试"}`, true);
         return;
       }
-      if (resp.shouldPrompt) {
+      if (resp.firedImmediately) {
+        showDirectToast(
+          resp.queued
+            ? `已加入散列队列 → ${resp.presetName} (${resp.accountCount}号)`
+            : `已立即散列 → ${resp.presetName} (${resp.accountCount}号)`
+        );
+      } else if (resp.shouldPrompt) {
         showAutoRelayBanner(resp);
       }
     } catch (err) {

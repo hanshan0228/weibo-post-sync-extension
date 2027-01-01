@@ -10060,10 +10060,12 @@ function resolveManualScatterPresets(rawPresets = [], disabledAccounts = []) {
 
 async function handlePrepareCardScatterRelay(payload = {}) {
   const stored = await chrome.storage.local.get([
+    "autoRelayConfig",
     "quickPostAccountPresets",
     "disabledAccounts",
     "silentMode",
   ]).catch(() => ({}));
+  const cfg = normalizeAutoRelayConfig(stored?.autoRelayConfig);
   const presets = resolveManualScatterPresets(stored?.quickPostAccountPresets, stored?.disabledAccounts);
   if (!presets.length) {
     return { ok: false, error: "「快捷直发」中暂无可用账号分组，请先在插件中保存分组" };
@@ -10103,6 +10105,31 @@ async function handlePrepareCardScatterRelay(payload = {}) {
 
   const savedImgUrls = await fetchAndSaveAutoRelayImages(candidateImageUrls);
   const postTags = extractAutoRelayHashtags(finalContent);
+
+  if (cfg.mode === "instant") {
+    const dispatchRes = await dispatchAutoRelayScatter({
+      content: finalContent,
+      imgUrls: savedImgUrls,
+      accounts: selectedPreset.accounts,
+      presetName: selectedPreset.name,
+      silentMode: stored?.silentMode !== false,
+    });
+    if (!dispatchRes?.ok) {
+      return { ok: false, error: dispatchRes?.error || "立即散列调度失败" };
+    }
+    if (postTags[0]) await rememberAutoRelaySentTopic(postTags[0]);
+    return {
+      ok: true,
+      firedImmediately: true,
+      queued: Boolean(dispatchRes.queued),
+      presetId: selectedPreset.id,
+      presetName: selectedPreset.name,
+      accountCount: selectedPreset.count,
+      mode: "instant",
+      delaySec: 0,
+    };
+  }
+
   prunePendingAutoRelays();
   const relayId = `relay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   pendingAutoRelays.set(relayId, {
@@ -10127,8 +10154,8 @@ async function handlePrepareCardScatterRelay(payload = {}) {
     presetName: selectedPreset.name,
     accountCount: selectedPreset.count,
     presets: presets.map((p) => ({ id: p.id, name: p.name, count: p.count })),
-    mode: "countdown",
-    delaySec: 8,
+    mode: cfg.mode,
+    delaySec: cfg.delaySec,
   };
 }
 

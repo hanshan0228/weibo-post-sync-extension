@@ -622,6 +622,21 @@ test('handlePrepareCardScatterRelay 为微博卡片原地散列准备8秒可取�
   assert.equal(cancelRes.ok, true);
   assert.deepEqual([...cancelRes.mutedTopics], []);
   assert.equal(store.__autoRelayMutedTopics__, undefined);
+
+  // 遵循快捷直发「0秒立即散列」模式设置（即使未勾选自动散列，点击卡片散列也直接触发不弹倒计时窗）
+  store.autoRelayConfig = { enabled: false, mode: 'instant', delaySec: 8 };
+  const dispatched = [];
+  c.dispatchAutoRelayScatter = async (opts) => {
+    dispatched.push(opts);
+    return { ok: true, queued: false };
+  };
+  const rInstant = await c.handlePrepareCardScatterRelay({ bid: 'BC2', presetId: 'p1' });
+  assert.equal(rInstant.ok, true);
+  assert.equal(rInstant.firedImmediately, true);
+  assert.equal(rInstant.shouldPrompt, undefined);
+  assert.equal(rInstant.mode, 'instant');
+  assert.equal(dispatched.length, 1);
+  assert.deepEqual([...dispatched[0].accounts], ['新浪热点', '微资讯']);
 });
 
 test('runPreSchedulePlatformLoginCheck 仅在20分钟内有待发定时时预检登录态，401触发桌面预警，网络异常不误报，新Token自动解除预警', async () => {
