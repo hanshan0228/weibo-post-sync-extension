@@ -1969,6 +1969,80 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
 
     await ensureRowDropdownValidation();
 
+    const getCellBorderSide = (r, c) => {
+      try {
+        const cell = targetSheet.getCellDataAtPosition(r, c);
+        if (!cell) return null;
+        const styleObj = (typeof cell.getStyle === "function" ? cell.getStyle(wb) : null) || cell.style;
+        const border = (styleObj && typeof styleObj.getBorder === "function" ? styleObj.getBorder() : null) || (styleObj && styleObj.border);
+        if (!border || typeof border !== "object") return null;
+        for (const side of [border.bottom, border.top, border.left, border.right]) {
+          if (side && (side.style || side.color)) return side;
+        }
+      } catch (_) {}
+      return null;
+    };
+
+    const ensureRowBorders = async () => {
+      try {
+        const cellApi = app.behaviorApi && app.behaviorApi.cellApi;
+        const GridRangeCtor = tools && tools.GridRange;
+        if (!cellApi || typeof cellApi.setBorder !== "function" || typeof GridRangeCtor !== "function") {
+          return;
+        }
+        if (getCellBorderSide(targetRow0, 0) && getCellBorderSide(targetRow0, 1)) {
+          return;
+        }
+        const candidateRows = [];
+        for (let r = targetRow0 - 1; r >= Math.max(1, targetRow0 - 30); r--) {
+          candidateRows.push(r);
+        }
+        if (targetRow0 > 31) candidateRows.push(1);
+        let refBorderRow = -1;
+        let refSide = null;
+        for (const r of candidateRows) {
+          const s0 = getCellBorderSide(r, 0);
+          const s1 = getCellBorderSide(r, 1);
+          if (s0 || s1) {
+            refBorderRow = r;
+            refSide = s0 || s1;
+            break;
+          }
+        }
+        if (refBorderRow < 0 || !refSide) return;
+
+        const maxColScan = Math.min(15, typeof targetSheet.getColCount === "function" ? targetSheet.getColCount() - 1 : 15);
+        let endCol = 8;
+        for (let c = 0; c <= maxColScan; c++) {
+          if (getCellBorderSide(refBorderRow, c)) {
+            if (c > endCol) endCol = c;
+          } else if (c > 8) {
+            break;
+          }
+        }
+
+        const range = new GridRangeCtor({
+          sheetId: sid,
+          startRowIndex: targetRow0,
+          endRowIndex: targetRow0,
+          startColIndex: 0,
+          endColIndex: endCol,
+        });
+        const colorObj = refSide.color && typeof refSide.color.clone === "function"
+          ? refSide.color.clone()
+          : refSide.color;
+        await cellApi.setBorder({
+          gridRanges: [range],
+          category: "all",
+          props: {
+            style: refSide.style,
+            color: colorObj,
+          },
+        });
+        await yieldFast();
+      } catch (_) {}
+    };
+
     // ── Tier 1: 通过 NameBox 定位到 A{row} 并触发 TSV 粘贴（100% 触发腾讯文档下拉选项胶囊与列样式） ──
     let pasteSkipReason = "";
     const tryTsvPaste = async () => {
@@ -2111,6 +2185,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
             pasteSkipReason = "paste-missing-dropdown-pill";
             return false;
           }
+          await ensureRowBorders();
           const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
           if (rolledBack.length === 0) return true;
           pasteSkipReason = "paste-rolled-back";
@@ -2322,6 +2397,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     let missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
     for (let attempt = 0; attempt < 6; attempt++) {
       if (missingCols.length === 0) {
+        await ensureRowBorders();
         // 等待腾讯文档云端保存完成，防止最后一列 (I列 热搜) 尚未同步到服务端就被关闭后台标签页
         const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
         if (rolledBack.length === 0) {

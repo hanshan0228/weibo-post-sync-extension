@@ -1497,6 +1497,102 @@ test("directWriteHotsearchRowToDoc 处理腾讯文档数字 requestKey 拒绝：
   }
 });
 
+test("directWriteHotsearchRowToDoc 自动继承上方参照行的单元格全边框（按参照行最右列 A~J 补齐，已有边框行不重复写入）", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  try {
+    const blackBorder = {
+      bottom: { style: 2, color: { rgb: "FF000000", clone: () => ({ rgb: "FF000000", cloned: true }) } },
+      top: { style: 2, color: { rgb: "FF000000" } },
+      left: { style: 2, color: { rgb: "FF000000" } },
+      right: { style: 2, color: { rgb: "FF000000" } },
+    };
+    const grid = new Map([
+      ["0:0", { text: "日期" }],
+      ["0:1", { text: "话题词" }],
+    ]);
+    // 第 2 行（row0=1）A~J（0..9）带黑框，第 3 行（row0=2）无边框，模拟 2027 表末尾现状
+    for (let c = 0; c <= 9; c++) {
+      grid.set(`1:${c}`, {
+        text: c === 0 ? "1月1日" : c === 1 ? "#旧话题#" : "",
+        style: { border: blackBorder },
+      });
+    }
+    grid.set("2:0", { text: "1月1日" });
+    grid.set("2:1", { text: "#无边框已写行#" });
+
+    const borderCalls = [];
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => 50,
+      getColCount: () => 20,
+      getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+    };
+    class FakeGridRange {
+      constructor(opts) {
+        Object.assign(this, opts);
+      }
+    }
+    global.document = { hidden: true, visibilityState: "hidden" };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: {
+          isReadOnly: () => false,
+          worksheetManager: { sheetList: [sheet] },
+        },
+        e2eTools: {
+          GridRange: FakeGridRange,
+          getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+        },
+        behaviorApi: {
+          cellApi: {
+            setSingleValue: async (payload) => {
+              const key = `${payload.rowIndex}:${payload.colIndex}`;
+              const cur = grid.get(key) || {};
+              cur.text = payload.userEnterValue;
+              grid.set(key, cur);
+            },
+            setBorder: async (opts) => {
+              borderCalls.push(opts);
+            },
+          },
+        },
+      },
+    };
+
+    // 1. 新增第 4 行（row0=3）：向上越过无边框第 3 行找到第 2 行，补齐 A~J（0..9）黑色全边框
+    const res1 = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#新上榜热搜#", "新浪热点", "科技", "", "", "", "热点", "热搜"]
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(borderCalls.length, 1);
+    assert.equal(borderCalls[0].category, "all");
+    assert.equal(borderCalls[0].props.style, 2);
+    assert.equal(borderCalls[0].props.color.rgb, "FF000000");
+    assert.equal(borderCalls[0].props.color.cloned, true);
+    assert.equal(borderCalls[0].gridRanges[0].startRowIndex, 3);
+    assert.equal(borderCalls[0].gridRanges[0].endRowIndex, 3);
+    assert.equal(borderCalls[0].gridRanges[0].startColIndex, 0);
+    assert.equal(borderCalls[0].gridRanges[0].endColIndex, 9);
+
+    // 2. 更新已有边框的第 2 行（row0=1）：不重复调用 setBorder
+    const res2 = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#旧话题#", "新浪热点", "主榜", "", "", "", "热点", "热搜"]
+    );
+    assert.equal(res2.ok, true);
+    assert.equal(borderCalls.length, 1);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
 test("runHotsearchAutoBoardWatchOnce 自动直写模式单条写入失败不中断其余话题，并保留成功条目的去重记录", async () => {
   const prevChrome = global.chrome;
   const prevFetch = global.fetch;
