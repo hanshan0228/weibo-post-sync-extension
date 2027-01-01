@@ -1621,6 +1621,14 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     const preserveExistingCommercial = Boolean(options && options.preserveExistingCommercial);
     const preventBoardDowngrade = Boolean(options && options.preventBoardDowngrade);
     const onlyColIndex = Number.isInteger(options && options.onlyColIndex) ? options.onlyColIndex : -1;
+    const onlyCols = Array.isArray(options && options.onlyCols)
+      ? options.onlyCols.filter((c) => Number.isInteger(c) && c >= 0 && c <= 8)
+      : [];
+    const explicitCols = onlyCols.length > 0 ? onlyCols : (onlyColIndex >= 0 ? [onlyColIndex] : null);
+    const allowClearCols = Array.isArray(options && options.allowClearCols)
+      ? options.allowClearCols.filter((c) => Number.isInteger(c) && c >= 0 && c <= 8)
+      : [];
+    const matchTopicOverride = String((options && options.matchTopic) || "").trim();
     const isBgTab = typeof document !== "undefined" && (document.hidden === true || document.visibilityState === "hidden");
     const yieldFast = () => new Promise((resolve) => {
       if (typeof MessageChannel === "function") {
@@ -1788,58 +1796,66 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     }
 
     const incomingTopic = normalizedRow[1];
-    const incomingStem = cleanStem(incomingTopic);
-    const incomingInfo = isTruncated(incomingStem);
+    const lookupTopics = matchTopicOverride && matchTopicOverride !== incomingTopic
+      ? [matchTopicOverride, incomingTopic]
+      : [incomingTopic];
 
     let matched = null;
-    for (const entry of bColEntries) {
-      if (entry.topic === incomingTopic) {
-        matched = entry;
-        break;
-      }
-    }
-    if (!matched && incomingStem) {
+    for (const lookupTopic of lookupTopics) {
+      const lookupStem = cleanStem(lookupTopic);
+      const lookupInfo = isTruncated(lookupStem);
       for (const entry of bColEntries) {
-        const cStem = cleanStem(entry.topic);
-        if (!cStem) continue;
-        if (cStem === incomingStem) {
+        if (entry.topic === lookupTopic) {
           matched = entry;
           break;
         }
-        const cInfo = isTruncated(cStem);
-        if (incomingInfo.truncated && incomingInfo.prefix.length >= 6) {
-          const minLen = Math.min(incomingInfo.prefix.length, cInfo.prefix.length);
-          if (cStem.startsWith(incomingInfo.prefix) || (cInfo.truncated && minLen >= 6 && cInfo.prefix.startsWith(incomingInfo.prefix.slice(0, minLen)))) {
+      }
+      if (!matched && lookupStem) {
+        for (const entry of bColEntries) {
+          const cStem = cleanStem(entry.topic);
+          if (!cStem) continue;
+          if (cStem === lookupStem) {
             matched = entry;
             break;
           }
-        } else if (cInfo.truncated && cInfo.prefix.length >= 6 && incomingStem.startsWith(cInfo.prefix)) {
-          matched = entry;
-          break;
+          const cInfo = isTruncated(cStem);
+          if (lookupInfo.truncated && lookupInfo.prefix.length >= 6) {
+            const minLen = Math.min(lookupInfo.prefix.length, cInfo.prefix.length);
+            if (cStem.startsWith(lookupInfo.prefix) || (cInfo.truncated && minLen >= 6 && cInfo.prefix.startsWith(lookupInfo.prefix.slice(0, minLen)))) {
+              matched = entry;
+              break;
+            }
+          } else if (cInfo.truncated && cInfo.prefix.length >= 6 && lookupStem.startsWith(cInfo.prefix)) {
+            matched = entry;
+            break;
+          }
         }
       }
+      if (matched) break;
     }
+    const incomingStem = cleanStem(incomingTopic);
+    const incomingInfo = isTruncated(incomingStem);
 
     let isUpdate = false;
     let targetRow0;
     let colsToWrite;
 
-    if (onlyColIndex >= 0 && !matched) {
-      return { ok: false, error: `表格中未找到该话题行 (${incomingTopic})，无法单独修改该列` };
+    if (explicitCols && !matched) {
+      return { ok: false, error: `表格中未找到该话题行 (${matchTopicOverride || incomingTopic})，无法原位修改` };
     }
 
     if (matched) {
       isUpdate = true;
       targetRow0 = matched.row0;
       const cInfo = isTruncated(cleanStem(matched.topic));
-      if (incomingInfo.truncated && (!cInfo.truncated || cInfo.prefix.length > incomingInfo.prefix.length)) {
+      if (!explicitCols && incomingInfo.truncated && (!cInfo.truncated || cInfo.prefix.length > incomingInfo.prefix.length)) {
         normalizedRow[1] = matched.topic;
       }
       const existingBoard = readCellText(targetRow0, 3);
       const existingTopicType = readCellText(targetRow0, 7);
       const existingListType = readCellText(targetRow0, 8);
-      if (onlyColIndex >= 0) {
-        colsToWrite = [onlyColIndex];
+      if (explicitCols) {
+        colsToWrite = explicitCols;
       } else {
         if (preventBoardDowngrade) {
           const isExistingMain = existingBoard === "主榜";
@@ -2093,7 +2109,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     // ── Tier 1: 通过 NameBox 定位到 A{row} 并触发 TSV 粘贴（100% 触发腾讯文档下拉选项胶囊与列样式） ──
     let pasteSkipReason = "";
     const tryTsvPaste = async () => {
-      if (onlyColIndex >= 0) {
+      if (explicitCols) {
         pasteSkipReason = "single-col-use-tier2";
         return false;
       }
@@ -2364,9 +2380,9 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     const writtenCols = [];
     for (const colIdx of colsToWrite) {
       const val = normalizedRow[colIdx];
-      // 新行 E/F/G 空列跳过；更新已有行时若新识别的 C(主持人)/D(榜单类型) 为空，保留原列不清空
+      // 新行 E/F/G 空列跳过；更新已有行时若新识别的 C(主持人)/D(榜单类型) 为空，保留原列不清空（除非用户显式清空）
       if (!val && colIdx >= 4 && colIdx <= 6 && !isUpdate) continue;
-      if (!val && isUpdate && (colIdx === 2 || colIdx === 3)) continue;
+      if (!val && isUpdate && (colIdx === 2 || colIdx === 3) && !allowClearCols.includes(colIdx)) continue;
       const targetCellBefore = targetSheet.getCellDataAtPosition(targetRow0, colIdx);
       const needsDropdownRepair =
         dvRestoredCols.has(colIdx) ||
@@ -2443,9 +2459,9 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       if (val) writtenCols.push(colIdx);
     }
 
-    // 核验整行关键字段全部落盘（单列模式仅核验该列；整行模式核验 A, B, C, D, H, I 中所有非空列）
-    const checkCols = onlyColIndex >= 0
-      ? [onlyColIndex]
+    // 核验整行关键字段全部落盘（指定列模式仅核验指定列；整行模式核验 A, B, C, D, H, I 中所有非空列）
+    const checkCols = explicitCols
+      ? explicitCols.filter((c) => normalizedRow[c] || allowClearCols.includes(c))
       : [0, 1, 2, 3, 7, 8].filter((c) => normalizedRow[c]);
     let missingCols = checkCols.filter((c) => !isColValueMatched(targetRow0, c, normalizedRow[c]));
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -2707,6 +2723,9 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
                 preserveExistingCommercial: Boolean(options?.preserveExistingCommercial),
                 preventBoardDowngrade: Boolean(options?.preventBoardDowngrade),
                 ...(Number.isInteger(options?.onlyColIndex) ? { onlyColIndex: options.onlyColIndex } : {}),
+                ...(Array.isArray(options?.onlyCols) && options.onlyCols.length ? { onlyCols: options.onlyCols } : {}),
+                ...(Array.isArray(options?.allowClearCols) && options.allowClearCols.length ? { allowClearCols: options.allowClearCols } : {}),
+                ...(options?.matchTopic ? { matchTopic: String(options.matchTopic) } : {}),
               },
             ],
             "MAIN",
@@ -3122,6 +3141,110 @@ async function toggleHotsearchRecordTopicTypeTask(payload = {}) {
   });
   hotsearchLog(`已将第 ${writeRes.row || "?"} 行 ${effectiveTopic} 的话题类型改为「${targetType}」`, "success");
   return { ok: true, record: updatedRecord };
+}
+
+async function updateHotsearchRecordFieldsTask(payload = {}) {
+  const recordId = String(payload?.id || "").trim();
+  const cfg = await getHotsearchConfig();
+  const history = await getHotsearchHistory();
+  const existing = recordId ? history.find((h) => h && h.id === recordId) : null;
+
+  const baseRow = Array.isArray(existing?.row) && existing.row.length >= 2
+    ? existing.row
+    : (Array.isArray(payload?.row) && payload.row.length >= 2 ? payload.row : null);
+  const prevTopic = String(existing?.topic || (baseRow && baseRow[1]) || payload?.prevTopic || "").trim();
+  const rawNextTopic = payload?.topic !== undefined ? String(payload.topic || "").trim() : prevTopic;
+  if (!rawNextTopic) {
+    throw new Error("话题词不能为空");
+  }
+
+  const prevRow = Array.from({ length: 9 }, (_, i) => String((baseRow && baseRow[i]) ?? "").trim());
+  prevRow[0] = prevRow[0] || formatHotsearchToday();
+  prevRow[1] = prevTopic ? normalizeHotsearchTopic(prevTopic) : normalizeHotsearchTopic(rawNextTopic);
+  prevRow[2] = prevRow[2] || normalizeHotsearchHost(existing?.host || "");
+  prevRow[3] = prevRow[3] || normalizeHotsearchBoardType(existing?.boardType || "");
+  prevRow[7] = prevRow[7] || String(existing?.topicType || "热点").trim() || "热点";
+  prevRow[8] = prevRow[8] || String(existing?.listType || "热搜").trim() || "热搜";
+
+  const nextRow = [...prevRow];
+  nextRow[1] = normalizeHotsearchTopic(rawNextTopic);
+  if (payload?.host !== undefined) {
+    const h = String(payload.host || "").trim();
+    nextRow[2] = h ? normalizeHotsearchHost(h) : "";
+  }
+  if (payload?.boardType !== undefined) {
+    const b = String(payload.boardType || "").trim();
+    nextRow[3] = b ? (normalizeHotsearchBoardType(b) || b) : "";
+  }
+  if (payload?.topicType !== undefined) {
+    nextRow[7] = String(payload.topicType || "").trim() || "热点";
+  }
+  if (payload?.listType !== undefined) {
+    nextRow[8] = String(payload.listType || "").trim() || "热搜";
+  }
+
+  const changedCols = [1, 2, 3, 7, 8].filter((c) => nextRow[c] !== prevRow[c]);
+  if (changedCols.length === 0) {
+    return { ok: true, unchanged: true, record: existing || { id: recordId, row: nextRow, topic: nextRow[1], host: nextRow[2], boardType: nextRow[3], topicType: nextRow[7], listType: nextRow[8] } };
+  }
+  const allowClearCols = changedCols.filter((c) => !nextRow[c] && (c === 2 || c === 3));
+
+  const writeRes = await withHotsearchWriteLock(() =>
+    writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, nextRow, {
+      onlyCols: changedCols,
+      allowClearCols,
+      matchTopic: prevRow[1],
+      preserveExistingCommercial: false,
+      preventBoardDowngrade: false,
+    })
+  );
+
+  const updatedRecord = existing
+    ? {
+        ...existing,
+        rowNum: writeRes.row || existing.rowNum,
+        sheetName: writeRes.sheetName || existing.sheetName || cfg.sheetId || "",
+        row: nextRow,
+        topic: nextRow[1],
+        host: nextRow[2],
+        boardType: nextRow[3],
+        topicType: nextRow[7],
+        listType: nextRow[8],
+        error: "",
+      }
+    : {
+        id: recordId || `hs_edit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: "text",
+        fileName: "原位修改",
+        status: "updated",
+        rowNum: writeRes.row || null,
+        isUpdate: true,
+        sheetName: writeRes.sheetName || cfg.sheetId || "",
+        row: nextRow,
+        topic: nextRow[1],
+        host: nextRow[2],
+        boardType: nextRow[3],
+        topicType: nextRow[7],
+        listType: nextRow[8],
+        createdAt: Date.now(),
+        elapsedMs: 0,
+        error: "",
+      };
+
+  await withHotsearchHistoryLock(async () => {
+    const cur = await getHotsearchHistory();
+    const idx = cur.findIndex((h) => h && h.id === updatedRecord.id);
+    const next = idx >= 0
+      ? cur.map((h, i) => (i === idx ? updatedRecord : h))
+      : [updatedRecord, ...cur].slice(0, HOTSEARCH_MAX_HISTORY);
+    await chrome.storage.local.set({ hotsearchHistory: next }).catch(() => {});
+  });
+
+  hotsearchLog(
+    `已原位修改第 ${writeRes.row || "?"} 行: ${nextRow[1]} (${nextRow[2] || "-"}/${nextRow[3] || "空"}/${nextRow[7]}/${nextRow[8]})`,
+    "success"
+  );
+  return { ok: true, record: updatedRecord, changedCols };
 }
 
 async function processHotsearchTextTask(payload = {}) {
@@ -4000,6 +4123,7 @@ if (typeof module !== "undefined" && module.exports) {
     directWriteHotsearchRowToDoc,
     writeHotsearchRowToDoc,
     toggleHotsearchRecordTopicTypeTask,
+    updateHotsearchRecordFieldsTask,
     normalizeHotsearchFuzzyStem,
     fetchWeiboMobileHotBoards,
     collectLocalHotsearchCandidateTopics,

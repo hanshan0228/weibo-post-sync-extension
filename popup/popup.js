@@ -8943,6 +8943,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
+  const expandedHotsearchEditIds = new Set();
+  const HS_BOARD_OPTIONS = ["", "主榜", "文娱", "体育", "社会", "生活", "ACG", "科技"];
+  const HS_TOPIC_TYPE_OPTIONS = ["热点", "商业", "策划", "伴随策划", "站外"];
+  const HS_LIST_TYPE_OPTIONS = ["热搜", "实时", "热议"];
+  const HS_HOST_PRESETS = ["新浪热点", "赛博对话", "BOOM视频", "硬核大脑", "新浪ai", "微资讯"];
+
   function renderHotsearchHistory() {
     const container = document.getElementById("hsHistoryList");
     const countEl = document.getElementById("hsHistoryCount");
@@ -8958,6 +8964,18 @@ document.addEventListener("DOMContentLoaded", async () => {
         board: editor.querySelector(".hs-rev-board")?.value ?? "",
         topicType: editor.querySelector(".hs-rev-topictype")?.value ?? "",
         listType: editor.querySelector(".hs-rev-listtype")?.value ?? "",
+      });
+    });
+    const savedEditDrafts = new Map();
+    container.querySelectorAll(".hs-review-editor[data-edit-id]").forEach((editor) => {
+      const eid = editor.getAttribute("data-edit-id");
+      if (!eid) return;
+      savedEditDrafts.set(eid, {
+        topic: editor.querySelector(".hs-edit-topic")?.value ?? "",
+        host: editor.querySelector(".hs-edit-host")?.value ?? "",
+        board: editor.querySelector(".hs-edit-board")?.value ?? "",
+        topicType: editor.querySelector(".hs-edit-topictype")?.value ?? "",
+        listType: editor.querySelector(".hs-edit-listtype")?.value ?? "",
       });
     });
 
@@ -9031,7 +9049,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (item.host) metaParts.push(`<span>👤 ${escapeHtml(item.host)}</span>`);
       if (item.boardType) metaParts.push(`<span>🏷️ ${escapeHtml(item.boardType)}</span>`);
       if (item.topicType) {
-        const cls = item.topicType === "商业" ? "is-biz" : "is-hot";
+        const cls = item.topicType === "商业" ? "is-biz" : (item.topicType === "热点" ? "is-hot" : "is-topic-other");
         const canQuickToggleBiz = (item.status === "written" || item.status === "updated") && Boolean(item.topic);
         if (canQuickToggleBiz) {
           const nextType = item.topicType === "商业" ? "热点" : "商业";
@@ -9061,20 +9079,37 @@ document.addEventListener("DOMContentLoaded", async () => {
       const confirmBtn = item.status === "review"
         ? `<button type="button" class="btn-xs btn-primary hs-confirm-btn" data-hs-id="${escapeHtml(item.id)}">✅ 确认写表</button>`
         : "";
+      const canEditWritten = (item.status === "written" || item.status === "updated") && Boolean(item.topic);
+      const isEditingThis = canEditWritten && expandedHotsearchEditIds.has(item.id);
+      const editToggleBtn = canEditWritten
+        ? `<button type="button" class="btn-xs btn-outline hs-edit-toggle-btn" data-hs-id="${escapeHtml(item.id)}" title="在插件内直接修改话题词/主持人/榜单/话题类型/类型并原位同步腾讯文档">${isEditingThis ? "收起" : "✏️ 修改"}</button>`
+        : "";
+      const buildOptionsHtml = (opts, curVal, emptyLabel = "") => {
+        const cur = String(curVal || "").trim();
+        const list = cur && !opts.includes(cur) ? [...opts, cur] : opts;
+        return list.map((o) => `<option value="${escapeHtml(o)}" ${o === cur ? "selected" : ""}>${escapeHtml(o || emptyLabel)}</option>`).join("");
+      };
       const errHtml = item.error ? `<div class="hs-history-error">${escapeHtml(item.error)}</div>` : "";
       const reviewEditorHtml = item.status === "review" && Array.isArray(item.row) ? `
         <div class="hs-review-editor" data-review-id="${escapeHtml(item.id)}">
           <input type="text" class="ui-input hs-rev-topic" value="${escapeHtml(item.row[1] || "")}" placeholder="#话题词#">
-          <input type="text" class="ui-input hs-rev-host" value="${escapeHtml(item.row[2] || "")}" placeholder="主持人">
-          <input type="text" class="ui-input hs-rev-board" value="${escapeHtml(item.row[3] || "")}" placeholder="榜单类型">
-          <select class="ui-select hs-rev-topictype">
-            <option value="热点" ${item.row[7] !== "商业" ? "selected" : ""}>热点</option>
-            <option value="商业" ${item.row[7] === "商业" ? "selected" : ""}>商业</option>
-          </select>
-          <select class="ui-select hs-rev-listtype">
-            <option value="热搜" ${item.row[8] !== "实时" ? "selected" : ""}>热搜</option>
-            <option value="实时" ${item.row[8] === "实时" ? "selected" : ""}>实时</option>
-          </select>
+          <input type="text" class="ui-input hs-rev-host" list="hsHostPresetList" value="${escapeHtml(item.row[2] || "")}" placeholder="主持人">
+          <select class="ui-select hs-rev-board" title="榜单类型">${buildOptionsHtml(HS_BOARD_OPTIONS, item.row[3] || "", "榜单(空)")}</select>
+          <select class="ui-select hs-rev-topictype" title="话题类型">${buildOptionsHtml(HS_TOPIC_TYPE_OPTIONS, item.row[7] || "热点")}</select>
+          <select class="ui-select hs-rev-listtype" title="类型">${buildOptionsHtml(HS_LIST_TYPE_OPTIONS, item.row[8] || "热搜")}</select>
+        </div>
+      ` : "";
+      const writtenEditorHtml = isEditingThis ? `
+        <div class="hs-review-editor" data-edit-id="${escapeHtml(item.id)}">
+          <input type="text" class="ui-input hs-edit-topic" value="${escapeHtml(item.topic || item.row?.[1] || "")}" placeholder="#话题词#">
+          <input type="text" class="ui-input hs-edit-host" list="hsHostPresetList" value="${escapeHtml(item.host ?? item.row?.[2] ?? "")}" placeholder="主持人">
+          <select class="ui-select hs-edit-board" title="榜单类型">${buildOptionsHtml(HS_BOARD_OPTIONS, item.boardType ?? item.row?.[3] ?? "", "榜单(空)")}</select>
+          <select class="ui-select hs-edit-topictype" title="话题类型">${buildOptionsHtml(HS_TOPIC_TYPE_OPTIONS, item.topicType || item.row?.[7] || "热点")}</select>
+          <select class="ui-select hs-edit-listtype" title="类型">${buildOptionsHtml(HS_LIST_TYPE_OPTIONS, item.listType || item.row?.[8] || "热搜")}</select>
+          <div class="hs-edit-actions">
+            <button type="button" class="btn-xs btn-primary hs-edit-save-btn" data-hs-id="${escapeHtml(item.id)}">保存写表</button>
+            <button type="button" class="btn-xs btn-outline hs-edit-cancel-btn" data-hs-id="${escapeHtml(item.id)}">取消</button>
+          </div>
         </div>
       ` : "";
 
@@ -9086,18 +9121,21 @@ document.addEventListener("DOMContentLoaded", async () => {
               <span class="hs-history-topic" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
               <div style="display:flex;align-items:center;gap:4px;">
                 ${confirmBtn}
+                ${editToggleBtn}
                 ${retryBtn}
                 <span class="hs-status-pill ${st.cls}">${st.text}</span>
               </div>
             </div>
             <div class="hs-history-meta">${metaParts.join("")}</div>
             ${reviewEditorHtml}
+            ${writtenEditorHtml}
             ${errHtml}
           </div>
         </div>
       `;
     };
-    container.innerHTML = visibleHs.map(renderHsCardHtml).join("") + (
+    const hostDatalistHtml = `<datalist id="hsHostPresetList">${HS_HOST_PRESETS.map((h) => `<option value="${escapeHtml(h)}"></option>`).join("")}</datalist>`;
+    container.innerHTML = hostDatalistHtml + visibleHs.map(renderHsCardHtml).join("") + (
       visibleHs.length < filtered.length
         ? `<button type="button" class="btn-sm btn-outline" id="btnHsShowMoreHistory" style="width:100%;margin-top:6px;">🔽 显示其余 ${filtered.length - visibleHs.length} 条识别记录</button>`
         : ""
@@ -9112,6 +9150,23 @@ document.addEventListener("DOMContentLoaded", async () => {
         const boardEl = editor.querySelector(".hs-rev-board");
         const topicTypeEl = editor.querySelector(".hs-rev-topictype");
         const listTypeEl = editor.querySelector(".hs-rev-listtype");
+        if (topicEl) topicEl.value = draft.topic;
+        if (hostEl) hostEl.value = draft.host;
+        if (boardEl) boardEl.value = draft.board;
+        if (topicTypeEl && draft.topicType) topicTypeEl.value = draft.topicType;
+        if (listTypeEl && draft.listType) listTypeEl.value = draft.listType;
+      });
+    }
+    if (savedEditDrafts.size > 0) {
+      container.querySelectorAll(".hs-review-editor[data-edit-id]").forEach((editor) => {
+        const eid = editor.getAttribute("data-edit-id");
+        const draft = eid ? savedEditDrafts.get(eid) : null;
+        if (!draft) return;
+        const topicEl = editor.querySelector(".hs-edit-topic");
+        const hostEl = editor.querySelector(".hs-edit-host");
+        const boardEl = editor.querySelector(".hs-edit-board");
+        const topicTypeEl = editor.querySelector(".hs-edit-topictype");
+        const listTypeEl = editor.querySelector(".hs-edit-listtype");
         if (topicEl) topicEl.value = draft.topic;
         if (hostEl) hostEl.value = draft.host;
         if (boardEl) boardEl.value = draft.board;
@@ -9193,6 +9248,77 @@ document.addEventListener("DOMContentLoaded", async () => {
                 btn.textContent = "✅ 确认写表";
               }
             }
+          }
+        });
+      });
+
+      container.querySelectorAll(".hs-edit-toggle-btn").forEach((btn) => {
+        if (btn.dataset.boundEditToggle) return;
+        btn.dataset.boundEditToggle = "1";
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-hs-id");
+          if (!id) return;
+          if (expandedHotsearchEditIds.has(id)) expandedHotsearchEditIds.delete(id);
+          else expandedHotsearchEditIds.add(id);
+          renderHotsearchHistory();
+        });
+      });
+
+      container.querySelectorAll(".hs-edit-cancel-btn").forEach((btn) => {
+        if (btn.dataset.boundEditCancel) return;
+        btn.dataset.boundEditCancel = "1";
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-hs-id");
+          if (id) expandedHotsearchEditIds.delete(id);
+          renderHotsearchHistory();
+        });
+      });
+
+      container.querySelectorAll(".hs-edit-save-btn").forEach((btn) => {
+        if (btn.dataset.boundEditSave) return;
+        btn.dataset.boundEditSave = "1";
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hs-id");
+          const item = cachedHotsearchHistory.find((h) => h && h.id === id);
+          const escapedId = (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+            ? CSS.escape(String(id || ""))
+            : String(id || "").replace(/"/g, '\\"');
+          const editor = container.querySelector(`.hs-review-editor[data-edit-id="${escapedId}"]`);
+          if (!item || !editor) return;
+          const topic = String(editor.querySelector(".hs-edit-topic")?.value || "").trim();
+          const host = String(editor.querySelector(".hs-edit-host")?.value || "").trim();
+          const boardType = String(editor.querySelector(".hs-edit-board")?.value || "").trim();
+          const topicType = String(editor.querySelector(".hs-edit-topictype")?.value || "热点").trim();
+          const listType = String(editor.querySelector(".hs-edit-listtype")?.value || "热搜").trim();
+          if (!topic) {
+            showToast("话题词不能为空", "warn");
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = "⏳ 保存中...";
+          try {
+            const resp = await chrome.runtime.sendMessage({
+              action: "UPDATE_HOTSEARCH_RECORD_FIELDS",
+              payload: { id, topic, host, boardType, topicType, listType, row: item.row, prevTopic: item.topic },
+            });
+            if (resp?.ok && resp.record) {
+              expandedHotsearchEditIds.delete(id);
+              cachedHotsearchHistory = cachedHotsearchHistory.map((h) => (h && h.id === resp.record.id ? resp.record : h));
+              renderHotsearchHistory();
+              showToast(resp.unchanged ? "未检测到字段变化" : `已原位更新第 ${resp.record.rowNum || "?"} 行`, resp.unchanged ? "info" : "success");
+            } else {
+              const errMsg = resp?.error || "保存失败";
+              btn.disabled = false;
+              btn.textContent = "保存写表";
+              appendLog(`[热搜写入] 原位修改失败: ${errMsg}`, "error");
+              showToast(`修改失败: ${errMsg}`, "error");
+            }
+          } catch (err) {
+            const errMsg = err?.message || String(err);
+            btn.disabled = false;
+            btn.textContent = "保存写表";
+            appendLog(`[热搜写入] 原位修改异常: ${errMsg}`, "error");
+            showToast(`修改异常: ${errMsg}`, "error");
           }
         });
       });

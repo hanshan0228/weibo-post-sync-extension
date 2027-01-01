@@ -4011,6 +4011,13 @@ details[open] > *:not(summary) {
 }
 .hs-tag-pill.is-biz { background: var(--success-light); color: var(--success); }
 .hs-tag-pill.is-hot { background: var(--danger-light); color: var(--danger); }
+.hs-tag-pill.is-topic-other { background: rgba(139, 92, 246, 0.12); color: #6D28D9; }
+.hs-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
 .hs-tag-pill.hs-toggle-biz-btn {
   border: 1px solid transparent;
   cursor: pointer;

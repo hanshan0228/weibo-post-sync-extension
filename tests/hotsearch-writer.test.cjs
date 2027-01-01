@@ -1938,3 +1938,124 @@ test("toggleHotsearchRecordTopicTypeTask 原位更新热搜历史卡片的 topic
     else global.executeInTabDirect = prevExecDirect;
   }
 });
+
+test("updateHotsearchRecordFieldsTask 支持原位修改话题词/主持人/清空榜单/策划/热议并仅写变更列，不覆盖E/F/G列", async () => {
+  const prevChrome = global.chrome;
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  const prevFindOrCreate = global.findOrCreateTab;
+  const prevWaitLoaded = global.waitForTabLoaded;
+  const prevExecDirect = global.executeInTabDirect;
+  try {
+    const grid = new Map([
+      ["0:0", { text: "日期" }],
+      ["0:1", { text: "话题词" }],
+      ["1:0", { text: "1月1日" }],
+      ["1:1", { text: "#原漏字话题#" }],
+      ["1:2", { text: "新浪热点" }],
+      ["1:3", { text: "社会" }],
+      ["1:4", { text: "第5位" }],
+      ["1:7", { text: "热点" }],
+      ["1:8", { text: "热搜" }],
+    ]);
+    const writtenCols = [];
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => 20,
+      getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+    };
+    global.document = { hidden: true, visibilityState: "hidden" };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: { isReadOnly: () => false, worksheetManager: { sheetList: [sheet] } },
+        e2eTools: { getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "" },
+        behaviorApi: {
+          cellApi: {
+            setSingleValue: async (payload) => {
+              writtenCols.push({ r: payload.rowIndex, c: payload.colIndex, v: payload.userEnterValue });
+              const key = `${payload.rowIndex}:${payload.colIndex}`;
+              const cur = grid.get(key) || {};
+              cur.text = payload.userEnterValue;
+              grid.set(key, cur);
+            },
+          },
+        },
+      },
+    };
+    const store = {
+      hotsearchConfig: hw.normalizeHotsearchConfig({
+        docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
+        sheetId: "bvt6zy",
+      }),
+      hotsearchHistory: [
+        {
+          id: "h_edit_1",
+          status: "written",
+          rowNum: 2,
+          topic: "#原漏字话题#",
+          host: "新浪热点",
+          boardType: "社会",
+          topicType: "热点",
+          listType: "热搜",
+          row: ["1月1日", "#原漏字话题#", "新浪热点", "社会", "", "", "", "热点", "热搜"],
+        },
+      ],
+    };
+    global.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of arr) out[k] = store[k];
+            return out;
+          },
+          set: async (patch) => { Object.assign(store, patch); },
+        },
+      },
+      tabs: { query: async () => [], get: async (id) => ({ id, active: false }), remove: async () => {} },
+      runtime: { sendMessage: async () => {} },
+    };
+    global.findOrCreateTab = async (_b, _u, _a, onCreated) => { if (onCreated) onCreated(); return { id: 920, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false }; };
+    global.waitForTabLoaded = async (id) => ({ id, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false });
+    global.executeInTabDirect = async (_tabId, fn, args) => fn(...args);
+
+    const res = await hw.updateHotsearchRecordFieldsTask({
+      id: "h_edit_1",
+      topic: "#修正完整话题#",
+      host: "新浪热点",
+      boardType: "",
+      topicType: "策划",
+      listType: "热议",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.record.rowNum, 2);
+    // 仅写实际变更的 B(1)/D(3)/H(7)/I(8)，未变更的 C(2) 和人工填写的 E(4) 均不受影响
+    assert.deepEqual(writtenCols, [
+      { r: 1, c: 1, v: "#修正完整话题#" },
+      { r: 1, c: 3, v: "" },
+      { r: 1, c: 7, v: "策划" },
+      { r: 1, c: 8, v: "热议" },
+    ]);
+    assert.equal(grid.get("1:4").text, "第5位");
+    assert.equal(store.hotsearchHistory[0].topic, "#修正完整话题#");
+    assert.equal(store.hotsearchHistory[0].boardType, "");
+    assert.equal(store.hotsearchHistory[0].topicType, "策划");
+    assert.equal(store.hotsearchHistory[0].listType, "热议");
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+    if (prevFindOrCreate === undefined) delete global.findOrCreateTab;
+    else global.findOrCreateTab = prevFindOrCreate;
+    if (prevWaitLoaded === undefined) delete global.waitForTabLoaded;
+    else global.waitForTabLoaded = prevWaitLoaded;
+    if (prevExecDirect === undefined) delete global.executeInTabDirect;
+    else global.executeInTabDirect = prevExecDirect;
+  }
+});

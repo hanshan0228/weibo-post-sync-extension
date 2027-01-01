@@ -15138,6 +15138,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === "UPDATE_HOTSEARCH_RECORD_FIELDS") {
+    if (typeof updateHotsearchRecordFieldsTask !== "function") {
+      sendResponse({ ok: false, error: "热搜写表模块未加载" });
+      return false;
+    }
+    updateHotsearchRecordFieldsTask(request.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (request.action === "SYNC_PLATFORM_AUTH_TOKEN") {
     handleSyncPlatformAuthToken(request.payload || {})
       .then((res) => sendResponse(res))
