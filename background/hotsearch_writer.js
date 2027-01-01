@@ -1670,6 +1670,45 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       return { ok: false, error: "当前腾讯文档处于只读/无编辑权限状态，已阻断写入" };
     }
 
+    const colNames = ["A(日期)", "B(话题词)", "C(主持人)", "D(榜单类型)", "E", "F", "G", "H(话题类型)", "I(类型)"];
+    const inspectBehaviorWriteStatus = () => {
+      const res = { appEditable: true, canEditDoc: true, editFrozen: false, shutDown: false, checkerBlocked: false };
+      try {
+        const beh = (app.behaviorApi && app.behaviorApi.cellApi && app.behaviorApi.cellApi.behavior) || app.behavior;
+        const uu = beh && beh._uu;
+        if (uu) {
+          if (typeof uu.getAppEditable === "function") res.appEditable = Boolean(uu.getAppEditable());
+          if (typeof uu.canEditDocument === "function") res.canEditDoc = Boolean(uu.canEditDocument());
+          if (uu.statusChecker && typeof uu.statusChecker._cMo === "function") res.editFrozen = Boolean(uu.statusChecker._cMo());
+          if (uu.shutDownStatus && uu.shutDownStatus.status && uu.shutDownStatus.status.activate && !uu.shutDownStatus.status.canEdit) {
+            res.shutDown = true;
+          }
+        }
+        if (beh && Array.isArray(beh._BSg)) {
+          res.checkerBlocked = beh._BSg.some((c) => typeof c?.canExecute === "function" && !c.canExecute());
+        }
+      } catch (_) {}
+      return res;
+    };
+
+    const preStatus = inspectBehaviorWriteStatus();
+    if (preStatus.shutDown || preStatus.checkerBlocked) {
+      return { ok: false, needReload: true, error: "腾讯文档编辑连接已断开或进入保护态，需要刷新表格后重试" };
+    }
+    if (!preStatus.canEditDoc || !preStatus.appEditable) {
+      return { ok: false, error: "腾讯文档编辑权限尚未就绪，请等待表格加载完成或检查编辑权限" };
+    }
+    if (preStatus.editFrozen) {
+      const freezeWaitStart = Date.now();
+      while (Date.now() - freezeWaitStart < 2500) {
+        await new Promise((r) => setTimeout(r, 250));
+        if (!inspectBehaviorWriteStatus().editFrozen) break;
+      }
+      if (inspectBehaviorWriteStatus().editFrozen) {
+        return { ok: false, needReload: true, error: "腾讯文档正在同步锁定中，需要刷新或稍后重试" };
+      }
+    }
+
     const sid = targetSheet.getSheetId();
     const sheetName = targetSheet.getSheetName ? targetSheet.getSheetName() : sid;
     let rowCount = typeof targetSheet.getRowCount === "function" ? targetSheet.getRowCount() : 5000;
@@ -2090,6 +2129,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
         topic: normalizedRow[1],
         sheetName,
         provider: "ClipboardPaste",
+        finalRow: normalizedRow.slice(0, 9),
       };
     }
 
@@ -2215,7 +2255,44 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       let cellWritten = false;
       for (let cellAttempt = 0; cellAttempt < 3; cellAttempt++) {
         const payload = buildCellPayload(colIdx, val);
-        const writeRes = await app.behaviorApi.cellApi.setSingleValue(payload);
+        let writeRes;
+        try {
+          writeRes = await app.behaviorApi.cellApi.setSingleValue(payload);
+        } catch (callErr) {
+          if (isColValueMatched(targetRow0, colIdx, val)) {
+            cellWritten = true;
+            break;
+          }
+          const rawErr = callErr?.message || String(callErr);
+          const isNumericRequestKey = /^\d{6,15}$/.test(rawErr);
+          const st = inspectBehaviorWriteStatus();
+          if (st.shutDown || st.checkerBlocked) {
+            return {
+              ok: false,
+              needReload: true,
+              error: `写入第 ${targetRow0 + 1} 行 ${colNames[colIdx]} 被中断(requestKey=${rawErr}，腾讯文档连接已断开/保护态)，需要刷新表格后重试`,
+            };
+          }
+          if (!st.canEditDoc || !st.appEditable) {
+            return {
+              ok: false,
+              error: `写入第 ${targetRow0 + 1} 行 ${colNames[colIdx]} 被拒绝(requestKey=${rawErr}，无编辑权限或权限未就绪)`,
+            };
+          }
+          if (cellAttempt < 2) {
+            await new Promise((r) => setTimeout(r, 250 * (cellAttempt + 1)));
+            continue;
+          }
+          return {
+            ok: false,
+            needReload: isNumericRequestKey,
+            error: `写入第 ${targetRow0 + 1} 行 ${colNames[colIdx]}="${val}" 失败: ${
+              isNumericRequestKey
+                ? `腾讯文档内部写锁/校验拒绝(requestKey=${rawErr}${st.editFrozen ? ",EditFrozen" : ""})`
+                : rawErr
+            }`,
+          };
+        }
         if (writeRes === false || (writeRes && typeof writeRes === "object" && (writeRes.ok === false || writeRes.success === false))) {
           return { ok: false, error: `写入第 ${targetRow0 + 1} 行第 ${colIdx + 1} 列被拒绝: ${writeRes?.error || writeRes?.message || "请检查编辑权限"}` };
         }
@@ -2255,6 +2332,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
             topic: normalizedRow[1],
             sheetName,
             provider: "setSingleValue",
+            finalRow: normalizedRow.slice(0, 9),
           };
         }
         missingCols = rolledBack;
@@ -2266,7 +2344,6 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       }
     }
 
-    const colNames = ["A(日期)", "B(话题词)", "C(主持人)", "D(榜单类型)", "E", "F", "G", "H(话题类型)", "I(类型)"];
     const missingDesc = missingCols.map((c) => `${colNames[c]}期望"${normalizedRow[c]}"实际"${readCellText(targetRow0, c) || "空"}"`).join("；");
     return {
       ok: false,
@@ -2623,7 +2700,31 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
       }
       if (!writeRes?.ok) {
         const errText = String(writeRes?.error || firstErr?.message || "");
-        const isHardBlock = /只读|格式无效|未找到指定子表|被拒绝/.test(errText);
+        const needsReload = Boolean(writeRes?.needReload) || /连接已断开|保护态|同步锁定中|requestKey=/i.test(errText);
+        if (needsReload && docTab?.id && typeof chrome?.tabs?.reload === "function") {
+          const liveId = resolveCurTabId(docTab.id);
+          const curTab = typeof chrome?.tabs?.get === "function"
+            ? await chrome.tabs.get(liveId).catch(() => null)
+            : docTab;
+          const isManagedBgTab = Boolean(batchSession?.isTemp || tempTabId) || Boolean(curTab && !curTab.active);
+          if (curTab && isManagedBgTab) {
+            await chrome.tabs.reload(liveId).catch(() => {});
+            const loadedRetry = await waitForTabLoaded(liveId, 15000, true).catch(() => null);
+            if (loadedRetry?.id) docTab = loadedRetry;
+            if (batchSession && docTab?.id) batchSession.tabId = resolveCurTabId(docTab.id);
+            await new Promise((r) => setTimeout(r, 500));
+            try {
+              writeRes = await runWriteAttempts(25000);
+              firstErr = null;
+            } catch (reloadErr) {
+              firstErr = reloadErr;
+            }
+          }
+        }
+      }
+      if (!writeRes?.ok) {
+        const errText = String(writeRes?.error || firstErr?.message || "");
+        const isHardBlock = !writeRes?.needReload && /只读|格式无效|未找到指定子表|无编辑权限/.test(errText);
         const awakeId = resolveCurTabId(docTab?.id);
         if (!isHardBlock && awakeId) {
           const awake = await holdBackgroundTabAwake(awakeId);
@@ -3447,89 +3548,173 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
     let matched = 0;
     let written = 0;
     let reviewed = 0;
+    let failed = 0;
+    const errors = [];
+    const batchDocSession = watch.mode === "auto" ? { tabId: null, isTemp: false, baseUrl: "" } : null;
 
-    for (const item of Array.from(hitsByStem.values()).slice(0, 10)) {
-      if (!item.hostVerified) {
-        const hostRes = await checkTopicHostForAutoBoard(item.word, hostName).catch(() => null);
-        if (!hostRes || hostRes.hostStatus !== "self") continue;
+    try {
+      for (const item of Array.from(hitsByStem.values()).slice(0, 10)) {
+        if (!item.hostVerified) {
+          const hostRes = await checkTopicHostForAutoBoard(item.word, hostName).catch(() => null);
+          if (!hostRes || hostRes.hostStatus !== "self") continue;
+        }
+
+        matched += 1;
+        const topic = normalizeHotsearchTopic(item.word);
+        const row = [today, topic, hostName, item.boardType, "", "", "", "热点", item.listType];
+        const modelLabel = item.sourceLabel || "自动抓榜";
+
+        if (watch.mode === "auto") {
+          try {
+            const writeRes = await withHotsearchWriteLock(() =>
+              writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row, {
+                batchSession: batchDocSession,
+                preserveExistingCommercial: true,
+                preventBoardDowngrade: true,
+              })
+            );
+            const effectiveRow = Array.isArray(writeRes?.finalRow) && writeRes.finalRow.length >= 9 ? writeRes.finalRow : row;
+            const record = {
+              id: `hs_board_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: "text",
+              fileName: modelLabel,
+              sourceText: `${topic} (${item.boardType || "实时上升"})`,
+              status: writeRes?.isUpdate ? "updated" : "written",
+              rowNum: writeRes?.row || null,
+              isUpdate: Boolean(writeRes?.isUpdate),
+              sheetName: writeRes?.sheetName || cfg.sheetId || "",
+              row: effectiveRow,
+              topic: effectiveRow[1] || topic,
+              host: effectiveRow[2] || hostName,
+              boardType: effectiveRow[3] || "",
+              topicType: effectiveRow[7] || "热点",
+              listType: effectiveRow[8] || item.listType,
+              notice: false,
+              providerName: "自动抓榜",
+              model: modelLabel,
+              usedFallback: false,
+              createdAt: Date.now(),
+              elapsedMs: 0,
+              error: "",
+            };
+            await appendHotsearchHistory(record);
+            hotsearchLog(
+              `自动抓榜${writeRes?.isUpdate ? "更新" : "新增"}第 ${writeRes?.row || "?"} 行: ${record.topic} (${record.boardType || "实时"}/${record.topicType})`,
+              "success"
+            );
+            todaySeen[item.stem] = item.tier;
+            written += 1;
+          } catch (writeErr) {
+            const errMsg = writeErr?.message || String(writeErr);
+            failed += 1;
+            errors.push({ topic, error: errMsg });
+            const errRecord = {
+              id: `hs_board_err_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: "text",
+              fileName: modelLabel,
+              sourceText: `${topic} (${item.boardType || "实时上升"})`,
+              status: "error",
+              rowNum: null,
+              isUpdate: false,
+              sheetName: cfg.sheetId || "",
+              row,
+              topic,
+              host: hostName,
+              boardType: item.boardType,
+              topicType: "热点",
+              listType: item.listType,
+              notice: false,
+              providerName: "自动抓榜",
+              model: modelLabel,
+              usedFallback: false,
+              createdAt: Date.now(),
+              elapsedMs: 0,
+              error: errMsg,
+            };
+            await appendHotsearchHistory(errRecord);
+            hotsearchLog(`自动抓榜写入失败 (${topic}): ${errMsg}`, "error");
+          }
+        } else {
+          const reviewRecord = {
+            id: `hs_board_${now}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: "text",
+            fileName: modelLabel,
+            sourceText: `${topic} (${item.boardType || "实时上升"})`,
+            status: "review",
+            rowNum: null,
+            isUpdate: false,
+            sheetName: cfg.sheetId || "",
+            row,
+            topic,
+            host: hostName,
+            boardType: item.boardType,
+            topicType: "热点",
+            listType: item.listType,
+            notice: false,
+            providerName: "自动抓榜",
+            model: modelLabel,
+            usedFallback: false,
+            createdAt: Date.now(),
+            elapsedMs: 0,
+            error: "",
+          };
+          await appendHotsearchHistory(reviewRecord);
+          hotsearchLog(`自动抓榜发现上榜话题（待确认写入）: ${topic} (${item.boardType || "实时上升"})`, "info");
+          todaySeen[item.stem] = item.tier;
+          reviewed += 1;
+        }
       }
-
-      matched += 1;
-      const topic = normalizeHotsearchTopic(item.word);
-      const row = [today, topic, hostName, item.boardType, "", "", "", "热点", item.listType];
-      const modelLabel = item.sourceLabel || "自动抓榜";
-
-      if (watch.mode === "auto") {
-        const writeRes = await withHotsearchWriteLock(() =>
-          writeHotsearchRowToDoc(cfg.docUrl, cfg.sheetId, row, {
-            preserveExistingCommercial: true,
-            preventBoardDowngrade: true,
-          })
-        );
-        const effectiveRow = Array.isArray(writeRes?.finalRow) && writeRes.finalRow.length >= 9 ? writeRes.finalRow : row;
-        const record = {
-          id: `hs_board_${now}_${Math.random().toString(36).slice(2, 6)}`,
-          kind: "text",
-          fileName: modelLabel,
-          sourceText: `${topic} (${item.boardType || "实时上升"})`,
-          status: writeRes?.isUpdate ? "updated" : "written",
-          rowNum: writeRes?.row || null,
-          isUpdate: Boolean(writeRes?.isUpdate),
-          sheetName: writeRes?.sheetName || cfg.sheetId || "",
-          row: effectiveRow,
-          topic: effectiveRow[1] || topic,
-          host: effectiveRow[2] || hostName,
-          boardType: effectiveRow[3] || "",
-          topicType: effectiveRow[7] || "热点",
-          listType: effectiveRow[8] || item.listType,
-          notice: false,
-          providerName: "自动抓榜",
-          model: modelLabel,
-          usedFallback: false,
-          createdAt: Date.now(),
-          elapsedMs: 0,
-          error: "",
-        };
-        await appendHotsearchHistory(record);
-        hotsearchLog(
-          `自动抓榜${writeRes?.isUpdate ? "更新" : "新增"}第 ${writeRes?.row || "?"} 行: ${record.topic} (${record.boardType || "实时"}/${record.topicType})`,
-          "success"
-        );
-        todaySeen[item.stem] = item.tier;
-        written += 1;
-      } else {
-        const reviewRecord = {
-          id: `hs_board_${now}_${Math.random().toString(36).slice(2, 6)}`,
-          kind: "text",
-          fileName: modelLabel,
-          sourceText: `${topic} (${item.boardType || "实时上升"})`,
-          status: "review",
-          rowNum: null,
-          isUpdate: false,
-          sheetName: cfg.sheetId || "",
-          row,
-          topic,
-          host: hostName,
-          boardType: item.boardType,
-          topicType: "热点",
-          listType: item.listType,
-          notice: false,
-          providerName: "自动抓榜",
-          model: modelLabel,
-          usedFallback: false,
-          createdAt: Date.now(),
-          elapsedMs: 0,
-          error: "",
-        };
-        await appendHotsearchHistory(reviewRecord);
-        hotsearchLog(`自动抓榜发现上榜话题（待确认写入）: ${topic} (${item.boardType || "实时上升"})`, "info");
-        todaySeen[item.stem] = item.tier;
-        reviewed += 1;
+    } finally {
+      if (written > 0 || reviewed > 0) {
+        await chrome.storage.local.set({ [HOTSEARCH_BOARD_SEEN_KEY]: { [today]: todaySeen } }).catch(() => {});
+      }
+      if (batchDocSession && batchDocSession.isTemp && batchDocSession.tabId) {
+        const rmId = typeof resolveLiveTabId === "function" ? resolveLiveTabId(batchDocSession.tabId) : batchDocSession.tabId;
+        if (
+          batchDocSession.baseUrl &&
+          typeof managedBackgroundDocTabs !== "undefined" &&
+          typeof scheduleBackgroundTencentTabCleanup === "function"
+        ) {
+          const cleanupKey = `tencent:${batchDocSession.baseUrl}`;
+          managedBackgroundDocTabs.set(cleanupKey, rmId);
+          if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.add === "function") {
+            ephemeralDocTabIds.add(rmId);
+          }
+          await scheduleBackgroundTencentTabCleanup(cleanupKey, rmId).catch(() => {});
+        } else {
+          await new Promise((r) => setTimeout(r, 1500));
+          if (typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
+            ephemeralDocTabIds.delete(batchDocSession.tabId);
+            ephemeralDocTabIds.delete(rmId);
+          }
+          await chrome?.tabs?.remove?.(rmId)?.catch?.(() => {});
+        }
       }
     }
 
-    await chrome.storage.local.set({ [HOTSEARCH_BOARD_SEEN_KEY]: { [today]: todaySeen } }).catch(() => {});
-    return { ok: true, scanned: boardRes.items.length, topicChecked, matched, written, reviewed };
+    if (matched > 0 && written === 0 && reviewed === 0 && failed > 0) {
+      return {
+        ok: false,
+        error: `${errors[0].topic}: ${errors[0].error}`,
+        scanned: boardRes.items.length,
+        topicChecked,
+        matched,
+        written,
+        reviewed,
+        failed,
+        errors,
+      };
+    }
+    return {
+      ok: true,
+      scanned: boardRes.items.length,
+      topicChecked,
+      matched,
+      written,
+      reviewed,
+      failed,
+      ...(errors.length ? { errors } : {}),
+    };
   } finally {
     hotsearchBoardWatchRunning = false;
   }

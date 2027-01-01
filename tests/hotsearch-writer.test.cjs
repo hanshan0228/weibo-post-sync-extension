@@ -1409,3 +1409,211 @@ test("runHotsearchAutoBoardWatchOnce 抓取主榜与实时上升，模糊匹配�
     else global.inspectTopicHostViaMobileJsonInPinner = prevHostFn;
   }
 });
+
+test("directWriteHotsearchRowToDoc 处理腾讯文档数字 requestKey 拒绝：瞬时拒绝自动重试成功，断连/保护态返回 needReload 与明确列诊断", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  try {
+    const grid = new Map([
+      ["0:0", { text: "日期" }],
+      ["0:1", { text: "话题词" }],
+    ]);
+    let col3Attempts = 0;
+    let shutDownActive = false;
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => 50,
+      getCellDataAtPosition: (r, c) => grid.get(`${r}:${c}`) || null,
+    };
+    const fakeBehavior = {
+      _uu: {
+        getAppEditable: () => true,
+        canEditDocument: () => true,
+        statusChecker: { _cMo: () => false },
+        shutDownStatus: { status: { get activate() { return shutDownActive; }, canEdit: false } },
+      },
+      _BSg: [{ canExecute: () => true }],
+    };
+    global.document = { hidden: true, visibilityState: "hidden" };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: {
+          isReadOnly: () => false,
+          worksheetManager: { sheetList: [sheet] },
+        },
+        e2eTools: {
+          getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+        },
+        behaviorApi: {
+          cellApi: {
+            behavior: fakeBehavior,
+            setSingleValue: async (payload) => {
+              if (payload.colIndex === 3) {
+                col3Attempts += 1;
+                if (col3Attempts === 1) {
+                  throw 8062314170;
+                }
+                if (shutDownActive) {
+                  throw 8062314171;
+                }
+              }
+              const key = `${payload.rowIndex}:${payload.colIndex}`;
+              const cur = grid.get(key) || {};
+              cur.text = payload.userEnterValue;
+              grid.set(key, cur);
+            },
+          },
+        },
+      },
+    };
+
+    // 1. 第 1 次 D 列抛出数字 requestKey=8062314170，自动重试后成功落盘
+    const res1 = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#AI攻击蔓延至个人信用卡#", "新浪热点", "科技", "", "", "", "热点", "热搜"],
+      { preserveExistingCommercial: true, preventBoardDowngrade: true }
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(col3Attempts, 2);
+    assert.equal(grid.get("1:3").text, "科技");
+    assert.deepEqual(res1.finalRow[3], "科技");
+
+    // 2. 文档进入 shutDown 保护态时，直接返回 needReload=true 和可读中文诊断而非裸数字
+    shutDownActive = true;
+    const res2 = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月1日", "#第二个话题#", "新浪热点", "社会", "", "", "", "热点", "热搜"]
+    );
+    assert.equal(res2.ok, false);
+    assert.equal(res2.needReload, true);
+    assert.match(res2.error, /连接已断开|保护态/);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("runHotsearchAutoBoardWatchOnce 自动直写模式单条写入失败不中断其余话题，并保留成功条目的去重记录", async () => {
+  const prevChrome = global.chrome;
+  const prevFetch = global.fetch;
+  const prevHostFn = global.inspectTopicHostViaMobileJsonInPinner;
+  const prevFindOrCreate = global.findOrCreateTab;
+  const prevWaitLoaded = global.waitForTabLoaded;
+  const prevExecDirect = global.executeInTabDirect;
+  const prevHoldAwake = global.holdBackgroundTabAwake;
+  const prevReleaseAwake = global.releaseBackgroundTab;
+  try {
+    const store = {
+      hotsearchConfig: hw.normalizeHotsearchConfig({
+        docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
+        sheetId: "bvt6zy",
+        autoBoardWatch: { enabled: true, mode: "auto", intervalMin: 4, hostAccountName: "新浪热点" },
+      }),
+      topicPinTasks: [
+        { createdAt: Date.now(), topics: [{ hashtag: "失败话题测试" }, { hashtag: "成功话题测试" }] },
+      ],
+      hotsearchHistory: [],
+    };
+    global.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of arr) out[k] = store[k];
+            return out;
+          },
+          set: async (patch) => { Object.assign(store, patch); },
+        },
+      },
+      tabs: {
+        query: async () => [],
+        get: async (id) => ({ id, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false }),
+        reload: async () => {},
+        remove: async () => {},
+      },
+      runtime: { sendMessage: async () => {} },
+    };
+    global.fetch = async (url) => {
+      const u = String(url || "");
+      if (u.includes("mymblog")) {
+        return { ok: true, status: 200, json: async () => ({ ok: 1, data: { list: [] } }) };
+      }
+      if (u.includes("ajax_topic/detail")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ code: "100000", data: { baseData: { m_rank_pos_duration: { data: [] } } } }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          data: {
+            cards: [
+              {
+                title: "实时热点，每分钟更新一次",
+                card_group: [
+                  { desc: "失败话题测试" },
+                  { desc: "成功话题测试" },
+                ],
+              },
+            ],
+          },
+        }),
+      };
+    };
+    global.inspectTopicHostViaMobileJsonInPinner = async () => ({ hostStatus: "self", hostName: "新浪热点" });
+    let openTabCalls = 0;
+    global.findOrCreateTab = async (_base, _url, _active, onCreated) => {
+      openTabCalls += 1;
+      if (onCreated) onCreated();
+      return { id: 901, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false };
+    };
+    global.waitForTabLoaded = async (id) => ({ id, url: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y?tab=bvt6zy", active: false });
+    global.holdBackgroundTabAwake = async () => false;
+    global.releaseBackgroundTab = async () => {};
+    global.executeInTabDirect = async (_tabId, _fn, args) => {
+      const rowData = args[1];
+      if (String(rowData[1]).includes("失败话题测试")) {
+        return { ok: false, error: "当前腾讯文档处于只读/无编辑权限状态，已阻断写入" };
+      }
+      return { ok: true, row: 14, isUpdate: false, topic: rowData[1], sheetName: "2027", finalRow: rowData };
+    };
+
+    const res = await hw.runHotsearchAutoBoardWatchOnce({ manual: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.matched, 2);
+    assert.equal(res.written, 1);
+    assert.equal(res.failed, 1);
+    // 复用同一 batchSession，仅打开一次临时腾讯文档页
+    assert.equal(openTabCalls, 1);
+    assert.equal(store.hotsearchHistory.length, 2);
+    assert.ok(store.hotsearchHistory.some((h) => h.status === "written" && h.topic === "#成功话题测试#"));
+    assert.ok(store.hotsearchHistory.some((h) => h.status === "error" && h.topic === "#失败话题测试#"));
+    // 去重表只记录成功的条目，失败条目保留下次重试机会
+    const today = hw.formatHotsearchToday();
+    const seen = store.__hotsearchAutoBoardSeen__?.[today] || {};
+    assert.equal(seen["成功话题测试"], "main");
+    assert.equal(seen["失败话题测试"], undefined);
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFetch === undefined) delete global.fetch;
+    else global.fetch = prevFetch;
+    if (prevHostFn === undefined) delete global.inspectTopicHostViaMobileJsonInPinner;
+    else global.inspectTopicHostViaMobileJsonInPinner = prevHostFn;
+    if (prevFindOrCreate === undefined) delete global.findOrCreateTab;
+    else global.findOrCreateTab = prevFindOrCreate;
+    if (prevWaitLoaded === undefined) delete global.waitForTabLoaded;
+    else global.waitForTabLoaded = prevWaitLoaded;
+    if (prevExecDirect === undefined) delete global.executeInTabDirect;
+    else global.executeInTabDirect = prevExecDirect;
+    if (prevHoldAwake === undefined) delete global.holdBackgroundTabAwake;
+    else global.holdBackgroundTabAwake = prevHoldAwake;
+    if (prevReleaseAwake === undefined) delete global.releaseBackgroundTab;
+    else global.releaseBackgroundTab = prevReleaseAwake;
+  }
+});

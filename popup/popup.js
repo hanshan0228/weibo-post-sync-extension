@@ -9823,13 +9823,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const resp = await chrome.runtime.sendMessage({ action: "RUN_HOTSEARCH_BOARD_WATCH_NOW" });
       if (resp?.ok) {
+        const failPart = resp.failed > 0 ? ` / 失败 ${resp.failed}` : "";
         appendLog(
-          `[热搜写入] 立即抓榜完成：在榜扫描 ${resp.scanned || 0} 条 + 话题热搜记录核验 ${resp.topicChecked || 0} 个，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}）`,
-          resp.matched > 0 ? "success" : "info"
+          `[热搜写入] 立即抓榜完成：在榜扫描 ${resp.scanned || 0} 条 + 话题热搜记录核验 ${resp.topicChecked || 0} 个，命中 ${resp.matched || 0} 条（直写 ${resp.written || 0} / 待确认 ${resp.reviewed || 0}${failPart}）`,
+          resp.failed > 0 ? "warn" : (resp.matched > 0 ? "success" : "info")
         );
         await refreshHotsearchState();
       } else {
         appendLog(`[热搜写入] 立即抓榜失败: ${resp?.error || "未知错误"}`, "warn");
+        await refreshHotsearchState();
       }
     } catch (err) {
       appendLog(`[热搜写入] 立即抓榜异常: ${err?.message || err}`, "error");
