@@ -4298,8 +4298,32 @@ async function collectLocalHotsearchCandidateTopics(now = Date.now(), { manual =
       prev.ts = safeTs;
     }
   };
+  const decodeEntities = (txt) => {
+    let out = String(txt || "");
+    if (!out || !out.includes("&")) return out;
+    for (let pass = 0; pass < 2 && /&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/i.test(out); pass++) {
+      out = out
+        .replace(/&#(\d+);/g, (m, code) => {
+          const cp = Number(code);
+          if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+          try { return String.fromCodePoint(cp); } catch (_) { return m; }
+        })
+        .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+          const cp = parseInt(hex, 16);
+          if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+          try { return String.fromCodePoint(cp); } catch (_) { return m; }
+        })
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;/gi, "'")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&");
+    }
+    return out;
+  };
   const addTextTags = (txt, ts = 0) => {
-    const raw = String(txt || "");
+    const raw = decodeEntities(String(txt || "").replace(/<[^>]+>/g, " "));
     const matches = raw.match(/[#＃]([^#＃\r\n]{1,60}?)[#＃]/g) || [];
     for (const m of matches) addTopic(m, ts);
   };
@@ -4370,11 +4394,11 @@ async function collectLocalHotsearchCandidateTopics(now = Date.now(), { manual =
             continue;
           }
           const tsVal = Number.isFinite(createdTs) ? createdTs : 0;
-          const mainText = post.text_raw || post.text || "";
+          const mainText = decodeEntities(String(post.longText?.longTextContent || post.text_raw || post.text || "").replace(/<[^>]+>/g, " "));
           addTextTags(mainText, tsVal);
           // 转发博若主评语未带 #话题#，补充提取被转发原博里的话题入候选池（后续仍严格校验主持人 === 新浪热点）
-          if (post.retweeted_status && !/[#＃][^#＃\r\n]{1,60}?[#＃]/.test(String(mainText))) {
-            addTextTags(post.retweeted_status.text_raw || post.retweeted_status.text || "", tsVal);
+          if (post.retweeted_status && !/[#＃][^#＃\r\n]{1,60}?[#＃]/.test(mainText)) {
+            addTextTags(post.retweeted_status.longText?.longTextContent || post.retweeted_status.text_raw || post.retweeted_status.text || "", tsVal);
           }
         }
         if (hitCutoff || list.length < 15) break;

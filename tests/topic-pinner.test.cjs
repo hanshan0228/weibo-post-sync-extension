@@ -1427,5 +1427,24 @@ test('waiting_review 阶段优先用 m.weibo.cn JSON 免风控快检，未通过
   assert.equal(h.data.topicPinTasks[0].topics[0].status, 'pinned');
 });
 
+test('extractHashtagsFromText 与 normalizeWeiboPostItem 自动解码 &#39; 实体并优先长文，不抽出 #39; 假话题', async () => {
+  const h = createTopicHarness();
+  const tags = h.run(`extractHashtagsFromText('司机称“I&#39;m the boss.” #挪威司机拒载中国游客撂话我说了算#')`);
+  assert.deepEqual([...tags], ['挪威司机拒载中国游客撂话我说了算']);
+
+  const twoQuotes = h.run(`extractHashtagsFromText('I&#39;m sure it&#39;s fine #真实话题词#')`);
+  assert.deepEqual([...twoQuotes], ['真实话题词']);
+
+  const normalized = h.run(`normalizeWeiboPostItem({
+    idstr: '52001',
+    mblogid: 'Nb001',
+    text_raw: '截断...',
+    longText: { longTextContent: '第一行 I&#39;m ok<br/>#完整长文置顶话题#' },
+    user: { idstr: '2318910945' }
+  })`);
+  assert.equal(normalized.post.text, "第一行 I'm ok\n#完整长文置顶话题#");
+  assert.deepEqual([...normalized.post.hashtags], ['完整长文置顶话题']);
+});
+
 
 

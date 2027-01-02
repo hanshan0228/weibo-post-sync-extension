@@ -904,4 +904,46 @@ test('fetchWeiboStatusForCopyBridge 解码微博接口返回的 &#39; 等 HTML �
 
   // 顺带验证双转义 &amp;#39; 与十六进制 &#x27;
   assert.equal(c.decodeWeiboHtmlEntities('I&amp;#39;m &#x27;ok&#x27; &lt;a&gt;'), "I'm 'ok' <a>");
+
+  // 2. inline longText.longTextContent 与截断 text_raw 并存时优先完整长文，且 <br/> 保留换行
+  c.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      ok: 1,
+      mblogid: 'NorBus2',
+      isLongText: true,
+      text_raw: '截断140字预览...',
+      longText: {
+        longTextContent: '第一段“I&#39;m here”<br/>第二段详情 #完整长文不截断#',
+      },
+      user: { screen_name: '新浪热点' },
+      visible: { type: 0, list_id: 0 },
+    }),
+  });
+  const longInline = await c.fetchWeiboStatusForCopyBridge('NorBus2');
+  assert.equal(longInline.textRaw, '第一段“I\'m here”\n第二段详情 #完整长文不截断#');
+
+  // 3. 正文含其他网页 t.cn 短链时仍精准补拼视频短链，不重复拼同一视频短链
+  assert.equal(
+    c.appendVideoShortUrlIfMissing('详情见 http://t.cn/NEWS999 #测试#', 'http://t.cn/VID123'),
+    '详情见 http://t.cn/NEWS999 #测试# http://t.cn/VID123'
+  );
+  assert.equal(
+    c.appendVideoShortUrlIfMissing('正文 https://t.cn/VID123 #测试#', 'http://t.cn/VID123'),
+    '正文 https://t.cn/VID123 #测试#'
+  );
+
+  // 4. 移动端卡片提取其他作者精确话题时先解码 &#39;，不误拆真实话题
+  const entityCards = [
+    {
+      mblog: {
+        text: 'He said I&#39;m fine #实体解码话题测试#',
+        user: { screen_name: '其他媒体' },
+      },
+    },
+  ];
+  assert.deepEqual(
+    [...c.extractExactTopicOtherAuthorsFromMobileCards(entityCards, '实体解码话题测试', '新浪热点')],
+    ['其他媒体']
+  );
 });

@@ -279,8 +279,33 @@ function parseWeiboPostUrl(url) {
   return { uid, mblogid, mid, canonicalUrl };
 }
 
+function decodeWeiboTextEntities(text) {
+  let out = String(text || "");
+  if (!out || !out.includes("&")) return out;
+  for (let pass = 0; pass < 2 && /&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/i.test(out); pass++) {
+    out = out
+      .replace(/&#(\d+);/g, (m, code) => {
+        const cp = Number(code);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+        try { return String.fromCodePoint(cp); } catch (_) { return m; }
+      })
+      .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+        const cp = parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+        try { return String.fromCodePoint(cp); } catch (_) { return m; }
+      })
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&");
+  }
+  return out;
+}
+
 function extractHashtagsFromText(text) {
-  const raw = String(text || "");
+  const raw = decodeWeiboTextEntities(text);
   const matches = raw.match(/#([^#\n]{1,50}?)#/g) || [];
   const seen = new Set();
   const out = [];
@@ -825,8 +850,8 @@ async function fetchPostInfoInTab(tabId, postUrl) {
 
     const item = apiRes?.json;
     if (item && (item.id || item.idstr) && item.ok !== 0) {
-      const textRaw = item.text_raw || item.text || "";
-      const cleanText = String(textRaw).replace(/<[^>]+>/g, "");
+      const textRaw = item.longText?.longTextContent || item.text_raw || item.text || "";
+      const cleanText = decodeWeiboTextEntities(String(textRaw).replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""));
       const uid = String(item.user?.id || item.user?.idstr || parsed.uid || "");
       const mblogid = String(item.mblogid || parsed.mblogid || "");
       const canonical = uid && mblogid ? `https://weibo.com/${uid}/${mblogid}` : parsed.canonicalUrl;
@@ -1127,8 +1152,8 @@ function normalizeWeiboPostItem(item, fallbackUid = "") {
   if (!id) return null;
   const mblogid = String(item.mblogid || "").trim();
   const uid = String(item.user?.id || item.user?.idstr || fallbackUid || "").trim();
-  const textRaw = item.text_raw || item.text || "";
-  const cleanText = String(textRaw).replace(/<[^>]+>/g, "");
+  const textRaw = item.longText?.longTextContent || item.text_raw || item.text || "";
+  const cleanText = decodeWeiboTextEntities(String(textRaw).replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""));
   return {
     post: {
       id,

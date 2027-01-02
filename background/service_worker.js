@@ -8696,6 +8696,28 @@ function decodeWeiboHtmlEntities(text) {
   return out;
 }
 
+function stripWeiboHtmlKeepNewlines(raw) {
+  return decodeWeiboHtmlEntities(
+    String(raw || "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+  ).trim();
+}
+
+function appendVideoShortUrlIfMissing(content, videoShortUrl) {
+  const body = String(content || "").trim();
+  const shortUrl = String(videoShortUrl || "").trim();
+  if (!body || !shortUrl) return body;
+  const codeMatch = shortUrl.match(/t\.cn\/([A-Za-z0-9]+)/i);
+  if (codeMatch && codeMatch[1]) {
+    const codeRe = new RegExp(`t\\.cn\\/${codeMatch[1]}(?![A-Za-z0-9])`, "i");
+    if (codeRe.test(body)) return body;
+  } else if (body.includes(shortUrl)) {
+    return body;
+  }
+  return `${body} ${shortUrl}`;
+}
+
 async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
   const candidates = Array.from(new Set([String(idOrBid || "").trim(), String(fallbackId || "").trim()].filter(Boolean)));
   if (!candidates.length) return null;
@@ -8716,8 +8738,10 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       if (resp.ok) {
         const data = await resp.json().catch(() => null);
         if (data && typeof data === "object" && data.ok !== 0 && (data.id || data.mid || data.mblogid || data.text_raw || data.text)) {
-          let textRaw = decodeWeiboHtmlEntities(String(data.text_raw || data.longText?.longTextContent || data.text || "").replace(/<[^>]+>/g, "")).trim();
-          if (data.isLongText && (!data.longText?.longTextContent) && (data.mblogid || cleanId)) {
+          const inlineLongText = stripWeiboHtmlKeepNewlines(data.longText?.longTextContent || data.longTextContent_raw || "");
+          const baseText = stripWeiboHtmlKeepNewlines(data.text_raw || data.text || "");
+          let textRaw = inlineLongText.length > baseText.length ? inlineLongText : baseText;
+          if (data.isLongText && !inlineLongText && (data.mblogid || cleanId)) {
             try {
               const ltResp = await fetch(`https://weibo.com/ajax/statuses/longtext?id=${encodeURIComponent(data.mblogid || cleanId)}`, {
                 method: "GET",
@@ -8726,7 +8750,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
               });
               if (ltResp.ok) {
                 const ltJson = await ltResp.json().catch(() => null);
-                const lt = decodeWeiboHtmlEntities(String(ltJson?.data?.longTextContent || "").replace(/<[^>]+>/g, "")).trim();
+                const lt = stripWeiboHtmlKeepNewlines(ltJson?.data?.longTextContent || "");
                 if (lt.length > textRaw.length) textRaw = lt;
               }
             } catch (_) {}
@@ -8751,7 +8775,9 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
           }
           let retweetTextRaw = "";
           if (data.retweeted_status && typeof data.retweeted_status === "object") {
-            retweetTextRaw = decodeWeiboHtmlEntities(String(data.retweeted_status.text_raw || data.retweeted_status.text || "").replace(/<[^>]+>/g, "")).trim();
+            const rtLong = stripWeiboHtmlKeepNewlines(data.retweeted_status.longText?.longTextContent || data.retweeted_status.longTextContent_raw || "");
+            const rtBase = stripWeiboHtmlKeepNewlines(data.retweeted_status.text_raw || data.retweeted_status.text || "");
+            retweetTextRaw = rtLong.length > rtBase.length ? rtLong : rtBase;
             if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(data.retweeted_status)) {
               imageUrls = extractImagesFromStatusObj(data.retweeted_status);
             }
@@ -8777,7 +8803,9 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       const mJson = await mResp.json().catch(() => null);
       const mData = mJson?.data;
       if (!mData || typeof mData !== "object") continue;
-      const textRaw = decodeWeiboHtmlEntities(String(mData.raw_text || mData.text || "").replace(/<[^>]+>/g, "")).trim();
+      const mLong = stripWeiboHtmlKeepNewlines(mData.longText?.longTextContent || "");
+      const mBase = stripWeiboHtmlKeepNewlines(mData.raw_text || mData.text || "");
+      const textRaw = mLong.length > mBase.length ? mLong : mBase;
       const outerIsVideo = isStrongVideoStatusObj(mData);
       const isVote = Boolean(
         isVoteStatusObj(mData) ||
@@ -8798,7 +8826,9 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       let imageUrls = dedupeBridgeImageUrls(picUrls);
       let retweetTextRaw = "";
       if (mData.retweeted_status && typeof mData.retweeted_status === "object") {
-        retweetTextRaw = decodeWeiboHtmlEntities(String(mData.retweeted_status.raw_text || mData.retweeted_status.text || "").replace(/<[^>]+>/g, "")).trim();
+        const mRtLong = stripWeiboHtmlKeepNewlines(mData.retweeted_status.longText?.longTextContent || "");
+        const mRtBase = stripWeiboHtmlKeepNewlines(mData.retweeted_status.raw_text || mData.retweeted_status.text || "");
+        retweetTextRaw = mRtLong.length > mRtBase.length ? mRtLong : mRtBase;
         if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(mData.retweeted_status) && Array.isArray(mData.retweeted_status.pics)) {
           imageUrls = dedupeBridgeImageUrls(mData.retweeted_status.pics.map((p) => p?.large?.url || p?.url || "").filter(Boolean));
         }
@@ -9026,8 +9056,8 @@ async function handleSendWeiboToQuickPost(payload = {}, sender = null) {
     if (!fallbackText && apiData?.retweetTextRaw) {
       fallbackText = String(apiData.retweetTextRaw || "").trim();
     }
-    if (fallbackText && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(fallbackText)) {
-      fallbackText = `${fallbackText} ${apiData.videoShortUrl}`;
+    if (fallbackText && apiData?.videoShortUrl) {
+      fallbackText = appendVideoShortUrlIfMissing(fallbackText, apiData.videoShortUrl);
     }
     finalContent = fallbackText || cardText;
   }
@@ -9700,7 +9730,7 @@ function extractAutoRelayHashtags(text) {
       if (Array.isArray(list)) return list;
     } catch (_) {}
   }
-  const raw = String(text || "");
+  const raw = decodeWeiboHtmlEntities(text);
   const matches = raw.match(/#([^#\r\n]{1,50}?)#/g) || [];
   const seen = new Set();
   const out = [];
@@ -9722,7 +9752,7 @@ function extractExactTopicOtherAuthorsFromMobileCards(cards, tag, hostName) {
   const inspectBlog = (mblog) => {
     if (!mblog || typeof mblog !== "object") return;
     const rawHtml = String(mblog.raw_text || mblog.text || "");
-    const plain = rawHtml.replace(/<[^>]+>/g, " ");
+    const plain = decodeWeiboHtmlEntities(rawHtml.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " "));
     const blogTags = extractAutoRelayHashtags(plain);
     const hasExact = blogTags.some((bt) => normalizeAutoRelayTopicKey(bt) === targetNorm);
     if (!hasExact) return;
@@ -9994,8 +10024,8 @@ async function handleAutoRelayDetected(payload = {}) {
   }
 
   let finalContent = String(apiData?.textRaw || payload.textRaw || "").trim();
-  if (finalContent && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(finalContent)) {
-    finalContent = `${finalContent} ${apiData.videoShortUrl}`;
+  if (finalContent && apiData?.videoShortUrl) {
+    finalContent = appendVideoShortUrlIfMissing(finalContent, apiData.videoShortUrl);
   }
   const isVotePost = Boolean(apiData?.isVote || /https?:\/\/vote\.weibo\.com\/\S+/i.test(finalContent));
   if (isVotePost) {
@@ -10179,8 +10209,8 @@ async function handlePrepareCardScatterRelay(payload = {}) {
   const cardText = String(payload.cardText || "").trim();
   let finalContent = String(apiData?.textRaw || copiedText || cardText || "").trim();
   if (copiedText.length > finalContent.length) finalContent = copiedText;
-  if (finalContent && apiData?.videoShortUrl && !/t\.cn\/[A-Za-z0-9]+/i.test(finalContent)) {
-    finalContent = `${finalContent} ${apiData.videoShortUrl}`;
+  if (finalContent && apiData?.videoShortUrl) {
+    finalContent = appendVideoShortUrlIfMissing(finalContent, apiData.videoShortUrl);
   }
 
   const isVote = Boolean(isVoteCard || apiData?.isVote || /https?:\/\/vote\.weibo\.com\/\S+/i.test(finalContent));
