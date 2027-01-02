@@ -862,3 +862,46 @@ test('自动散列生效时段(含跨午夜)与自定义倒计时秒数(3~60s)�
   assert.equal(c.isWithinAutoRelayTimeWindow(crossCfg, new Date(2027, 0, 1, 1, 30, 0).getTime()), true);
   assert.equal(c.isWithinAutoRelayTimeWindow(crossCfg, new Date(2027, 0, 1, 12, 0, 0).getTime()), false);
 });
+
+test('fetchWeiboStatusForCopyBridge 解码微博接口返回的 &#39; 等 HTML 实体，防止 #39; 错配并破坏后续话题词', async () => {
+  const { c } = setupSw({});
+  c.getWeiboXsrfTokenSafe = async () => '';
+  c.fetch = async (url) => {
+    if (String(url).includes('/ajax/statuses/longtext')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: 1,
+          data: {
+            longTextContent:
+              '争执过程中，司机还称“I&#39;m the boss on the bus.” &amp; &quot;Go!&quot; #挪威司机拒载中国游客撂话我说了算#',
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        ok: 1,
+        mblogid: 'NorBus1',
+        isLongText: true,
+        text_raw: '争执过程中，司机还称“I&#39;m the boss...”',
+        user: { screen_name: '新浪热点' },
+        visible: { type: 0, list_id: 0 },
+      }),
+    };
+  };
+
+  const data = await c.fetchWeiboStatusForCopyBridge('NorBus1');
+  assert.ok(data);
+  assert.equal(
+    data.textRaw,
+    '争执过程中，司机还称“I\'m the boss on the bus.” & "Go!" #挪威司机拒载中国游客撂话我说了算#'
+  );
+  assert.equal(data.textRaw.includes('&#39;'), false);
+  const tags = [...c.extractAutoRelayHashtags(data.textRaw)];
+  assert.deepEqual(tags, ['挪威司机拒载中国游客撂话我说了算']);
+
+  // 顺带验证双转义 &amp;#39; 与十六进制 &#x27;
+  assert.equal(c.decodeWeiboHtmlEntities('I&amp;#39;m &#x27;ok&#x27; &lt;a&gt;'), "I'm 'ok' <a>");
+});

@@ -63,7 +63,31 @@
     const author = String(rawData.user?.screen_name || rawData.screen_name || "").trim();
     const uid = String(rawData.user?.idstr || rawData.user?.id || "").trim();
     const isRetweet = Boolean(rawData.retweeted_status && typeof rawData.retweeted_status === "object");
-    const textRaw = String(rawData.text_raw || rawData.text || "").replace(/<[^>]+>/g, "").trim().slice(0, 2000);
+    const decodeHtml = (s) => {
+      let out = String(s || "");
+      if (!out || !out.includes("&")) return out;
+      for (let pass = 0; pass < 2 && /&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/i.test(out); pass++) {
+        out = out
+          .replace(/&#(\d+);/g, (m, code) => {
+            const cp = Number(code);
+            if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+            try { return String.fromCodePoint(cp); } catch (_) { return m; }
+          })
+          .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+            const cp = parseInt(hex, 16);
+            if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+            try { return String.fromCodePoint(cp); } catch (_) { return m; }
+          })
+          .replace(/&quot;/gi, '"')
+          .replace(/&apos;/gi, "'")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .replace(/&nbsp;/gi, " ")
+          .replace(/&amp;/gi, "&");
+      }
+      return out;
+    };
+    const textRaw = decodeHtml(String(rawData.text_raw || rawData.text || "").replace(/<[^>]+>/g, "")).trim().slice(0, 2000);
     const piType = String(rawData.page_info?.object_type || rawData.page_info?.type || "").toLowerCase();
     const piUrl = String(rawData.page_info?.page_url || rawData.page_info?.short_url || "");
     const isVote = Boolean(

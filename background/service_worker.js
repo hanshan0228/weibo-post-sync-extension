@@ -8671,6 +8671,31 @@ function extractWeiboVisibleInfo(statusObj) {
   return { visibleType: null, visibleListId: 0 };
 }
 
+function decodeWeiboHtmlEntities(text) {
+  let out = String(text || "");
+  if (!out || !out.includes("&")) return out;
+  for (let pass = 0; pass < 2 && /&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/i.test(out); pass++) {
+    out = out
+      .replace(/&#(\d+);/g, (m, code) => {
+        const cp = Number(code);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+        try { return String.fromCodePoint(cp); } catch (_) { return m; }
+      })
+      .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+        const cp = parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+        try { return String.fromCodePoint(cp); } catch (_) { return m; }
+      })
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&");
+  }
+  return out;
+}
+
 async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
   const candidates = Array.from(new Set([String(idOrBid || "").trim(), String(fallbackId || "").trim()].filter(Boolean)));
   if (!candidates.length) return null;
@@ -8691,7 +8716,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       if (resp.ok) {
         const data = await resp.json().catch(() => null);
         if (data && typeof data === "object" && data.ok !== 0 && (data.id || data.mid || data.mblogid || data.text_raw || data.text)) {
-          let textRaw = String(data.text_raw || data.longText?.longTextContent || data.text || "").replace(/<[^>]+>/g, "").trim();
+          let textRaw = decodeWeiboHtmlEntities(String(data.text_raw || data.longText?.longTextContent || data.text || "").replace(/<[^>]+>/g, "")).trim();
           if (data.isLongText && (!data.longText?.longTextContent) && (data.mblogid || cleanId)) {
             try {
               const ltResp = await fetch(`https://weibo.com/ajax/statuses/longtext?id=${encodeURIComponent(data.mblogid || cleanId)}`, {
@@ -8701,7 +8726,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
               });
               if (ltResp.ok) {
                 const ltJson = await ltResp.json().catch(() => null);
-                const lt = String(ltJson?.data?.longTextContent || "").trim();
+                const lt = decodeWeiboHtmlEntities(String(ltJson?.data?.longTextContent || "").replace(/<[^>]+>/g, "")).trim();
                 if (lt.length > textRaw.length) textRaw = lt;
               }
             } catch (_) {}
@@ -8726,7 +8751,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
           }
           let retweetTextRaw = "";
           if (data.retweeted_status && typeof data.retweeted_status === "object") {
-            retweetTextRaw = String(data.retweeted_status.text_raw || data.retweeted_status.text || "").replace(/<[^>]+>/g, "").trim();
+            retweetTextRaw = decodeWeiboHtmlEntities(String(data.retweeted_status.text_raw || data.retweeted_status.text || "").replace(/<[^>]+>/g, "")).trim();
             if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(data.retweeted_status)) {
               imageUrls = extractImagesFromStatusObj(data.retweeted_status);
             }
@@ -8752,7 +8777,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       const mJson = await mResp.json().catch(() => null);
       const mData = mJson?.data;
       if (!mData || typeof mData !== "object") continue;
-      const textRaw = String(mData.raw_text || mData.text || "").replace(/<[^>]+>/g, "").trim();
+      const textRaw = decodeWeiboHtmlEntities(String(mData.raw_text || mData.text || "").replace(/<[^>]+>/g, "")).trim();
       const outerIsVideo = isStrongVideoStatusObj(mData);
       const isVote = Boolean(
         isVoteStatusObj(mData) ||
@@ -8773,7 +8798,7 @@ async function fetchWeiboStatusForCopyBridge(idOrBid, fallbackId = "") {
       let imageUrls = dedupeBridgeImageUrls(picUrls);
       let retweetTextRaw = "";
       if (mData.retweeted_status && typeof mData.retweeted_status === "object") {
-        retweetTextRaw = String(mData.retweeted_status.raw_text || mData.retweeted_status.text || "").replace(/<[^>]+>/g, "").trim();
+        retweetTextRaw = decodeWeiboHtmlEntities(String(mData.retweeted_status.raw_text || mData.retweeted_status.text || "").replace(/<[^>]+>/g, "")).trim();
         if (imageUrls.length === 0 && !outerIsVideo && !isStrongVideoStatusObj(mData.retweeted_status) && Array.isArray(mData.retweeted_status.pics)) {
           imageUrls = dedupeBridgeImageUrls(mData.retweeted_status.pics.map((p) => p?.large?.url || p?.url || "").filter(Boolean));
         }
@@ -14053,7 +14078,29 @@ async function autoRetryUnwrittenReceipts(now = Date.now()) {
 // ─────────────────────────────────────────────────────────────
 async function directExtractPollFromWeiboPage(ids) {
   const cleanBodyContent = (rawText) => {
-    return String(rawText || "")
+    let out = String(rawText || "");
+    if (out.includes("&")) {
+      for (let pass = 0; pass < 2 && /&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/i.test(out); pass++) {
+        out = out
+          .replace(/&#(\d+);/g, (m, code) => {
+            const cp = Number(code);
+            if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+            try { return String.fromCodePoint(cp); } catch (_) { return m; }
+          })
+          .replace(/&#x([0-9a-fA-F]+);/gi, (m, hex) => {
+            const cp = parseInt(hex, 16);
+            if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return m;
+            try { return String.fromCodePoint(cp); } catch (_) { return m; }
+          })
+          .replace(/&quot;/gi, '"')
+          .replace(/&apos;/gi, "'")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .replace(/&nbsp;/gi, " ")
+          .replace(/&amp;/gi, "&");
+      }
+    }
+    return out
       .replace(/https?:\/\/t\.cn\/\S+/gi, "")
       .replace(/\s*的?微博投票\s*$/g, "")
       .trim();
