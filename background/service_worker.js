@@ -9456,10 +9456,19 @@ function rememberAutoRelayMutedTopic(topic, now = Date.now()) {
   return op;
 }
 
-function rememberAutoRelaySentTopic(topic, now = Date.now()) {
-  const cleanTopic = String(topic || "").replace(/^#+|#+$/g, "").trim();
-  const key = normalizeAutoRelayTopicKey(cleanTopic);
-  if (!key) return Promise.resolve(null);
+function rememberAutoRelaySentTopic(topicOrTopics, now = Date.now()) {
+  const rawInput = Array.isArray(topicOrTopics) ? topicOrTopics : [topicOrTopics];
+  const pairs = [];
+  const seenKeys = new Set();
+  for (const item of rawInput) {
+    const cleanTopic = String(item || "").replace(/^#+|#+$/g, "").trim();
+    const key = normalizeAutoRelayTopicKey(cleanTopic);
+    if (key && !seenKeys.has(key)) {
+      seenKeys.add(key);
+      pairs.push({ key, topic: cleanTopic, sentAt: now });
+    }
+  }
+  if (!pairs.length) return Promise.resolve(null);
   const op = autoRelaySentTopicQueue.then(async () => {
     const stored = await chrome.storage.local.get([AUTO_RELAY_SENT_TOPICS_KEY]).catch(() => ({}));
     const rawList = Array.isArray(stored?.[AUTO_RELAY_SENT_TOPICS_KEY]) ? stored[AUTO_RELAY_SENT_TOPICS_KEY] : [];
@@ -9468,12 +9477,12 @@ function rememberAutoRelaySentTopic(topic, now = Date.now()) {
         entry &&
         typeof entry === "object" &&
         entry.key &&
-        entry.key !== key &&
+        !seenKeys.has(entry.key) &&
         now - Number(entry.sentAt || 0) < AUTO_RELAY_SENT_TOPIC_TTL_MS
     );
-    const next = [{ key, topic: cleanTopic, sentAt: now }, ...valid].slice(0, AUTO_RELAY_SENT_TOPIC_LIMIT);
+    const next = [...pairs, ...valid].slice(0, AUTO_RELAY_SENT_TOPIC_LIMIT);
     await chrome.storage.local.set({ [AUTO_RELAY_SENT_TOPICS_KEY]: next }).catch(() => {});
-    return cleanTopic;
+    return Array.isArray(topicOrTopics) ? pairs.map((p) => p.topic) : pairs[0].topic;
   });
   autoRelaySentTopicQueue = op.then(() => {}, () => {});
   return op;
@@ -9500,30 +9509,17 @@ async function fetchAndSaveAutoRelayImages(candidateImageUrls = []) {
 }
 
 async function findAutoRelayExcludedTopic(postTags = [], now = Date.now()) {
-  const tagPairs = (Array.isArray(postTags) ? postTags : [])
-    .map((t) => ({ raw: String(t || "").replace(/^#+|#+$/g, "").trim(), key: normalizeAutoRelayTopicKey(t) }))
-    .filter((p) => p.key);
+  const tagPairs = [];
+  const seenInputKeys = new Set();
+  for (const t of Array.isArray(postTags) ? postTags : []) {
+    const raw = String(t || "").replace(/^#+|#+$/g, "").trim();
+    const key = normalizeAutoRelayTopicKey(raw);
+    if (key && !seenInputKeys.has(key)) {
+      seenInputKeys.add(key);
+      tagPairs.push({ raw, key });
+    }
+  }
   if (!tagPairs.length) return null;
-
-  // 0. 正在待确认/倒计时中的同话题自动散列任务
-  prunePendingAutoRelays();
-  const pendingTopicKeys = new Set();
-  for (const pending of pendingAutoRelays.values()) {
-    if (!pending || typeof pending !== "object") continue;
-    const pTags = [
-      pending.verifiedTopic,
-      ...(Array.isArray(pending.topics) ? pending.topics : []),
-    ];
-    for (const pt of pTags) {
-      const k = normalizeAutoRelayTopicKey(pt);
-      if (k) pendingTopicKeys.add(k);
-    }
-  }
-  for (const pair of tagPairs) {
-    if (pendingTopicKeys.has(pair.key)) {
-      return { reason: "duplicate_topic", topic: pair.raw, sourceLabel: "待确认自动散列队列" };
-    }
-  }
 
   const stored = await chrome.storage.local.get([
     AUTO_RELAY_MUTED_TOPICS_KEY,
@@ -9535,39 +9531,6 @@ async function findAutoRelayExcludedTopic(postTags = [], now = Date.now()) {
     "hotsearchHistory",
   ]).catch(() => ({}));
 
-  // 1. 用户主动取消记住的话题（24小时有效）
-  const mutedList = Array.isArray(stored?.[AUTO_RELAY_MUTED_TOPICS_KEY]) ? stored[AUTO_RELAY_MUTED_TOPICS_KEY] : [];
-  const activeMutedKeys = new Set();
-  for (const entry of mutedList) {
-    if (!entry || typeof entry !== "object") continue;
-    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
-    if (k && now - Number(entry.mutedAt || 0) < AUTO_RELAY_MUTED_TOPIC_TTL_MS) {
-      activeMutedKeys.add(k);
-    }
-  }
-  for (const pair of tagPairs) {
-    if (activeMutedKeys.has(pair.key)) {
-      return { reason: "muted_topic", topic: pair.raw, sourceLabel: "已取消记住的话题(24h)" };
-    }
-  }
-
-  // 2. 24小时内已触发自动散列过的话题（防同话题重复散列）
-  const sentList = Array.isArray(stored?.[AUTO_RELAY_SENT_TOPICS_KEY]) ? stored[AUTO_RELAY_SENT_TOPICS_KEY] : [];
-  const activeSentKeys = new Set();
-  for (const entry of sentList) {
-    if (!entry || typeof entry !== "object") continue;
-    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
-    if (k && now - Number(entry.sentAt || 0) < AUTO_RELAY_SENT_TOPIC_TTL_MS) {
-      activeSentKeys.add(k);
-    }
-  }
-  for (const pair of tagPairs) {
-    if (activeSentKeys.has(pair.key)) {
-      return { reason: "duplicate_topic", topic: pair.raw, sourceLabel: "24h内已自动散列" };
-    }
-  }
-
-  // 3. 文档/定时/商业热搜/近期已发账本 本地真源
   const collectKeysFromTaskList = (list) => {
     const keys = new Set();
     if (!Array.isArray(list)) return keys;
@@ -9592,24 +9555,25 @@ async function findAutoRelayExcludedTopic(postTags = [], now = Date.now()) {
     return keys;
   };
 
-  const realLedger = (Array.isArray(stored?.publishLedger) ? stored.publishLedger : []).filter(
-    (item) => item && !item.dryRun && item.mode !== "安全演练"
+  // === 1. 严格一票否决（ANY）：商业 / 待发排期 / 手动取消，命中任意一个话题即跳过 ===
+  const mutedList = Array.isArray(stored?.[AUTO_RELAY_MUTED_TOPICS_KEY]) ? stored[AUTO_RELAY_MUTED_TOPICS_KEY] : [];
+  const activeMutedKeys = new Set();
+  for (const entry of mutedList) {
+    if (!entry || typeof entry !== "object") continue;
+    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
+    if (k && now - Number(entry.mutedAt || 0) < AUTO_RELAY_MUTED_TOPIC_TTL_MS) {
+      activeMutedKeys.add(k);
+    }
+  }
+  for (const pair of tagPairs) {
+    if (activeMutedKeys.has(pair.key)) {
+      return { reason: "muted_topic", topic: pair.raw, sourceLabel: "已取消记住的话题(24h)" };
+    }
+  }
+
+  const pendingScheduledTasks = (Array.isArray(stored?.scheduledTasks) ? stored.scheduledTasks : []).filter(
+    (item) => item && typeof item === "object" && item.status !== "done" && item.status !== "cancelled"
   );
-  const isDocOrScheduleLedger = (item) =>
-    Boolean(item.docUrl || item.fromSchedule || item.trigger === "定时触发" || (item.row != null && Number(item.row) > 0));
-
-  const docSources = [
-    { reason: "doc_topic", label: "定时管理", keys: collectKeysFromTaskList(stored?.scheduledTasks) },
-    { reason: "doc_topic", label: "云文档扫描缓存", keys: collectKeysFromTaskList(stored?.cachedScannedTasks) },
-    { reason: "doc_topic", label: "任务解析缓存", keys: collectKeysFromTaskList(stored?.cachedParsedTasks) },
-    {
-      reason: "doc_topic",
-      label: "文档/定时已发记录",
-      keys: collectKeysFromTaskList(realLedger.filter(isDocOrScheduleLedger)),
-    },
-  ];
-
-  // 商业热搜写表历史
   const bizHotKeys = new Set();
   const hsHistory = Array.isArray(stored?.hotsearchHistory) ? stored.hotsearchHistory : [];
   for (const item of hsHistory) {
@@ -9624,22 +9588,82 @@ async function findAutoRelayExcludedTopic(postTags = [], now = Date.now()) {
       }
     }
   }
-  docSources.push({ reason: "doc_topic", label: "热搜商业记录", keys: bizHotKeys });
 
-  // 近期已发账本（快捷直发 / 散列发布等非失败记录，防重复话题词）
-  docSources.push({
-    reason: "duplicate_topic",
-    label: "近期已发账本",
-    keys: collectKeysFromTaskList(realLedger.filter((item) => !isDocOrScheduleLedger(item) && item.status !== "error")),
-  });
-
-  for (const src of docSources) {
+  const strictSources = [
+    { reason: "doc_topic", label: "定时管理", keys: collectKeysFromTaskList(pendingScheduledTasks) },
+    { reason: "doc_topic", label: "云文档扫描缓存", keys: collectKeysFromTaskList(stored?.cachedScannedTasks) },
+    { reason: "doc_topic", label: "任务解析缓存", keys: collectKeysFromTaskList(stored?.cachedParsedTasks) },
+    { reason: "doc_topic", label: "热搜商业记录", keys: bizHotKeys },
+  ];
+  for (const src of strictSources) {
     if (!src.keys.size) continue;
     for (const pair of tagPairs) {
       if (src.keys.has(pair.key)) {
         return { reason: src.reason, topic: pair.raw, sourceLabel: src.label };
       }
     }
+  }
+
+  // === 2. 宽松排重（ALL + 24h窗口）：仅当博文所有话题都在近24h已发/待确认时拦截；有任意新话题即放行 ===
+  const recentTopicSourceMap = new Map();
+  const markRecentKey = (key, label) => {
+    if (key && !recentTopicSourceMap.has(key)) {
+      recentTopicSourceMap.set(key, label);
+    }
+  };
+
+  // 2a. 正在待确认/倒计时中的自动散列队列
+  prunePendingAutoRelays();
+  for (const pending of pendingAutoRelays.values()) {
+    if (!pending || typeof pending !== "object") continue;
+    const pTags = [
+      pending.verifiedTopic,
+      ...(Array.isArray(pending.topics) ? pending.topics : []),
+    ];
+    for (const pt of pTags) {
+      markRecentKey(normalizeAutoRelayTopicKey(pt), "待确认自动散列队列");
+    }
+  }
+
+  // 2b. 24小时内已触发自动散列过的话题
+  const sentList = Array.isArray(stored?.[AUTO_RELAY_SENT_TOPICS_KEY]) ? stored[AUTO_RELAY_SENT_TOPICS_KEY] : [];
+  for (const entry of sentList) {
+    if (!entry || typeof entry !== "object") continue;
+    const k = normalizeAutoRelayTopicKey(entry.key || entry.topic);
+    if (k && now - Number(entry.sentAt || 0) < AUTO_RELAY_SENT_TOPIC_TTL_MS) {
+      markRecentKey(k, "24h内已自动散列");
+    }
+  }
+
+  // 2c. 近24小时已发账本（区分文档/定时与快捷直发/散列，不再按 row > 0 误判快捷发博）
+  const recentRealLedger = (Array.isArray(stored?.publishLedger) ? stored.publishLedger : []).filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (item.dryRun || item.mode === "安全演练" || item.status === "error") return false;
+    const ts = Number(item.timestamp || item.createdAt || item.publishedAt || 0);
+    if (ts > 0 && now - ts >= AUTO_RELAY_SENT_TOPIC_TTL_MS) return false;
+    return true;
+  });
+  const isDocOrScheduleLedger = (item) =>
+    Boolean(String(item.docUrl || "").trim() || item.fromSchedule || item.scheduleId || item.trigger === "定时触发");
+
+  for (const k of collectKeysFromTaskList(recentRealLedger.filter(isDocOrScheduleLedger))) {
+    markRecentKey(k, "文档/定时已发记录");
+  }
+  for (const k of collectKeysFromTaskList(recentRealLedger.filter((item) => !isDocOrScheduleLedger(item)))) {
+    markRecentKey(k, "近期已发账本");
+  }
+
+  if (tagPairs.length > 0 && tagPairs.every((pair) => recentTopicSourceMap.has(pair.key))) {
+    const matchedLabels = Array.from(
+      new Set(tagPairs.map((pair) => recentTopicSourceMap.get(pair.key)).filter(Boolean))
+    );
+    const topics = tagPairs.map((p) => p.raw);
+    return {
+      reason: "duplicate_topic",
+      topic: topics.join("、"),
+      topics,
+      sourceLabel: matchedLabels.join("/") || "近期已发账本",
+    };
   }
   return null;
 }
@@ -9965,10 +9989,13 @@ async function handleAutoRelayDetected(payload = {}) {
     return { ok: true, ignored: true, reason: "no_topic", detail: "博文未包含 #话题#" };
   }
 
-  const excludedHit = await findAutoRelayExcludedTopic(postTags);
+  const excludedHit = await findAutoRelayExcludedTopic(postTags, Number(payload.now) || Date.now());
   if (excludedHit) {
+    const topicDisplay = Array.isArray(excludedHit.topics) && excludedHit.topics.length > 1
+      ? `全部话题（#${excludedHit.topics.join("#、#")}#）均`
+      : `博文话题 #${excludedHit.topic}# `;
     appendLog(
-      `[自动散列] 博文话题 #${excludedHit.topic}# 命中「${excludedHit.sourceLabel}」，已跳过自动散列`,
+      `[自动散列] ${topicDisplay}命中「${excludedHit.sourceLabel}」，已跳过自动散列`,
       "info"
     );
     return {
@@ -10009,8 +10036,8 @@ async function handleAutoRelayDetected(payload = {}) {
       silentMode: stored?.silentMode !== false,
     });
     if (dispatchRes?.ok) {
-      const sentTopic = String(topicHostCheck.topic || postTags[0] || "").trim();
-      if (sentTopic) await rememberAutoRelaySentTopic(sentTopic);
+      const sentTopics = Array.from(new Set([topicHostCheck.topic, ...postTags].filter(Boolean)));
+      if (sentTopics.length) await rememberAutoRelaySentTopic(sentTopics);
     }
     return {
       ok: true,
@@ -10069,8 +10096,10 @@ async function handleAutoRelayExecute(relayId, chosenPresetId = "") {
     silentMode: pending.silentMode,
   });
   if (dispatchRes?.ok) {
-    const sentTopic = String(pending.verifiedTopic || (Array.isArray(pending.topics) ? pending.topics[0] : "") || "").trim();
-    if (sentTopic) await rememberAutoRelaySentTopic(sentTopic);
+    const sentTopics = Array.from(
+      new Set([pending.verifiedTopic, ...(Array.isArray(pending.topics) ? pending.topics : [])].filter(Boolean))
+    );
+    if (sentTopics.length) await rememberAutoRelaySentTopic(sentTopics);
   }
   return dispatchRes;
 }
@@ -10158,7 +10187,7 @@ async function handlePrepareCardScatterRelay(payload = {}) {
     if (!dispatchRes?.ok) {
       return { ok: false, error: dispatchRes?.error || "立即散列调度失败" };
     }
-    if (postTags[0]) await rememberAutoRelaySentTopic(postTags[0]);
+    if (postTags.length) await rememberAutoRelaySentTopic(postTags);
     return {
       ok: true,
       firedImmediately: true,

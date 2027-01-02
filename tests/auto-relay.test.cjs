@@ -359,7 +359,7 @@ test('文档/定时/商业热搜/重复话题词自动跳过（含已发账本 f
     ['前端改写定时话题', 'doc_topic', '定时管理'],
     ['云文档扫描商业话题', 'doc_topic', '云文档扫描缓存'],
     ['任务解析商业话题', 'doc_topic', '任务解析缓存'],
-    ['文档已发商业话题', 'doc_topic', '文档/定时已发记录'],
+    ['文档已发商业话题', 'duplicate_topic', '文档/定时已发记录'],
     ['联通元景数字员工您的工作搭子', 'doc_topic', '热搜商业记录'],
     ['近期快捷直发过的话题', 'duplicate_topic', '近期已发账本'],
   ];
@@ -457,6 +457,126 @@ test('文档/定时/商业热搜/重复话题词自动跳过（含已发账本 f
   const afterExpire = await c.handleAutoRelayDetected({ bid: 'BM3', mid: '6203', author: '新浪热点', visibleType: 0 });
   assert.equal(afterExpire.ok, true);
   assert.equal(afterExpire.shouldPrompt, true);
+});
+
+test('多话题自动散列排重：有新话题词即放行、全部话题24h内发过才拦截、账本超24h失效、快捷发博row>0不误归文档、商业/待发定时仍一票否决', async () => {
+  const now = Date.now();
+  const { c, store } = setupSw({
+    autoRelayConfig: { enabled: true, sourceAccount: '新浪热点', presetId: 'p1', mode: 'countdown', delaySec: 8 },
+    quickPostAccountPresets: [
+      { id: 'p1', name: '默认散列组', accounts: ['新浪热点', '微资讯', '新浪民生'] },
+    ],
+    scheduledTasks: [
+      { id: 'sp1', content: '#待发商业排期词# 商业正文', status: 'pending' },
+      { id: 'sd1', content: '#已完成旧定时话题# 旧正文', status: 'done' },
+    ],
+    publishLedger: [
+      // 模拟快捷直发/散列写入（row: 1 但 docUrl 为空）
+      { id: 'lq1', docUrl: '', row: 1, fullContent: '#南大碎尸案# 此前快捷发过', mode: '散列发布', dryRun: false, timestamp: now - 2 * 60 * 60 * 1000 },
+      // 超过 24 小时的历史已发记录
+      { id: 'lold', docUrl: '', row: 1, fullContent: '#前天发过的旧话题# 旧闻', mode: '真实发布', dryRun: false, timestamp: now - 26 * 60 * 60 * 1000 },
+      // 24h 内已发文档记录
+      { id: 'ldoc', docUrl: 'https://docs.qq.com/sheet/xyz', row: 5, fullContent: '#已完成旧定时话题# 旧正文', mode: '真实发布', dryRun: false, timestamp: now - 3 * 60 * 60 * 1000 },
+    ],
+    hotsearchHistory: [
+      { id: 'hb1', topic: '#商业品牌主词#', topicType: '商业' },
+    ],
+  });
+
+  c.inspectTopicViaHttp = async () => ({ hostStatus: 'self', loginRequired: false });
+  c.startPipeline = async (cfg) => ({ published: cfg.selectedTasks.length });
+
+  // 1. 博文含新话题 + 第三话题带 24h 内发过的 #南大碎尸案# -> 有新话题词，必须放行
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#新进展主话题# #次级新话题# #南大碎尸案# 最新消息',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+    author: '新浪热点',
+    isRetweet: false,
+    visibleType: 0,
+    visibleListId: 0,
+  });
+  const rWithNew = await c.handleAutoRelayDetected({ bid: 'MN1', mid: '9101', author: '新浪热点', visibleType: 0, now });
+  assert.equal(rWithNew.ok, true);
+  assert.equal(rWithNew.shouldPrompt, true);
+
+  // 执行散列后，所有 3 个话题都应写入 __autoRelaySentTopics__
+  const execMulti = await c.handleAutoRelayExecute(rWithNew.relayId, 'p1');
+  assert.equal(execMulti.ok, true);
+  const sentKeys = (store.__autoRelaySentTopics__ || []).map((e) => e.topic);
+  assert.ok(sentKeys.includes('新进展主话题'));
+  assert.ok(sentKeys.includes('次级新话题'));
+  assert.ok(sentKeys.includes('南大碎尸案'));
+
+  // 2. 再次发布完全重复的多话题（即便拆开命中不同24h来源：已自动散列 + 文档已发记录）-> 0 个新话题，必须拦截
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#次级新话题# #已完成旧定时话题# 完全重复组合',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+    author: '新浪热点',
+    isRetweet: false,
+    visibleType: 0,
+    visibleListId: 0,
+  });
+  const rAllDup = await c.handleAutoRelayDetected({ bid: 'MN2', mid: '9102', author: '新浪热点', visibleType: 0, now });
+  assert.equal(rAllDup.ignored, true);
+  assert.equal(rAllDup.reason, 'duplicate_topic');
+  assert.equal(rAllDup.source, '24h内已自动散列/文档/定时已发记录');
+
+  // 3. 单独发布 #南大碎尸案#（来自 row:1 但 docUrl 为空的快捷发博）-> 准确归类为 24h内已自动散列/近期已发账本，不再误标文档/定时
+  store.__autoRelaySentTopics__ = [];
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#南大碎尸案# 单话题重复',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+    author: '新浪热点',
+    isRetweet: false,
+    visibleType: 0,
+    visibleListId: 0,
+  });
+  const rQuickDup = await c.handleAutoRelayDetected({ bid: 'MN3', mid: '9103', author: '新浪热点', visibleType: 0, now });
+  assert.equal(rQuickDup.ignored, true);
+  assert.equal(rQuickDup.reason, 'duplicate_topic');
+  assert.equal(rQuickDup.source, '近期已发账本');
+
+  // 4. 超过 24 小时的历史账本记录不再拦截
+  c.fetchWeiboStatusForCopyBridge = async () => ({
+    textRaw: '#前天发过的旧话题# 隔天新动态',
+    imageUrls: [],
+    isVideo: false,
+    isVote: false,
+    author: '新浪热点',
+    isRetweet: false,
+    visibleType: 0,
+    visibleListId: 0,
+  });
+  const rExpired = await c.handleAutoRelayDetected({ bid: 'MN4', mid: '9104', author: '新浪热点', visibleType: 0, now });
+  assert.equal(rExpired.ok, true);
+  assert.equal(rExpired.shouldPrompt, true);
+
+  // 5. 商业热搜词 / 待发定时任务 即使拼了全新副话题，仍严格一票否决（ANY）
+  for (const [idx, [textRaw, expectedSrc]] of [
+    ['#全新副话题1# #商业品牌主词# 推广', '热搜商业记录'],
+    ['#全新副话题2# #待发商业排期词# 活动', '定时管理'],
+  ].entries()) {
+    c.fetchWeiboStatusForCopyBridge = async () => ({
+      textRaw,
+      imageUrls: [],
+      isVideo: false,
+      isVote: false,
+      author: '新浪热点',
+      isRetweet: false,
+      visibleType: 0,
+      visibleListId: 0,
+    });
+    const rStrict = await c.handleAutoRelayDetected({ bid: `MS${idx}`, mid: `920${idx}`, author: '新浪热点', visibleType: 0, now });
+    assert.equal(rStrict.ignored, true);
+    assert.equal(rStrict.reason, 'doc_topic');
+    assert.equal(rStrict.source, expectedSrc);
+  }
 });
 
 test('暂无主持人且无其他账号发博（独家首发）直接放行，已有其他账号带精确话题发博则拦截，且自动忽略微博搜索补位的不相干旧博', async () => {
