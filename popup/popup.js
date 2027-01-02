@@ -9997,10 +9997,118 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("btnHsOpenDoc")?.addEventListener("click", () => {
-    const url = String(document.getElementById("hsDocUrl")?.value || cachedHotsearchConfig?.docUrl || "").trim();
+    let url = String(document.getElementById("hsDocUrl")?.value || cachedHotsearchConfig?.docUrl || "").trim();
+    const sheetId = String(document.getElementById("hsSheetId")?.value || cachedHotsearchConfig?.sheetId || "").trim();
     if (url.startsWith("http")) {
+      if (sheetId && !/[?&]tab=/.test(url)) {
+        url += `${url.includes("?") ? "&" : "?"}tab=${encodeURIComponent(sheetId)}`;
+      }
       chrome.tabs.create({ url });
     }
+  });
+
+  const setHsDocEditorOpen = (open) => {
+    const editor = document.getElementById("hsDocEditor");
+    const editBtn = document.getElementById("btnHsEditDoc");
+    if (!editor) return;
+    editor.style.display = open ? "flex" : "none";
+    if (editBtn) editBtn.textContent = open ? "收起" : "修改";
+    if (open) {
+      const urlInput = document.getElementById("hsDocUrl");
+      const sheetInput = document.getElementById("hsSheetId");
+      if (urlInput && cachedHotsearchConfig) urlInput.value = cachedHotsearchConfig.docUrl || "";
+      if (sheetInput && cachedHotsearchConfig) sheetInput.value = cachedHotsearchConfig.sheetId || "";
+      urlInput?.focus();
+    }
+  };
+
+  document.getElementById("btnHsEditDoc")?.addEventListener("click", () => {
+    const editor = document.getElementById("hsDocEditor");
+    const isOpen = editor && editor.style.display !== "none";
+    setHsDocEditorOpen(!isOpen);
+  });
+
+  document.getElementById("hsDocSummaryText")?.addEventListener("click", () => {
+    const editor = document.getElementById("hsDocEditor");
+    const isOpen = editor && editor.style.display !== "none";
+    if (!isOpen) setHsDocEditorOpen(true);
+  });
+
+  document.getElementById("btnHsCancelDocEdit")?.addEventListener("click", () => {
+    setHsDocEditorOpen(false);
+  });
+
+  document.getElementById("hsDocUrl")?.addEventListener("input", (e) => {
+    const raw = String(e.target?.value || "").trim();
+    const m = raw.match(/[?&]tab=([^&#]+)/i);
+    const sheetInput = document.getElementById("hsSheetId");
+    if (m && m[1] && sheetInput) {
+      try {
+        sheetInput.value = decodeURIComponent(m[1]).trim();
+      } catch (_) {
+        sheetInput.value = m[1].trim();
+      }
+    }
+  });
+
+  const saveHotsearchDocQuick = async () => {
+    const docUrl = String(document.getElementById("hsDocUrl")?.value || "").trim();
+    let sheetId = String(document.getElementById("hsSheetId")?.value || "").trim();
+    if (!docUrl || !/^https?:\/\//i.test(docUrl)) {
+      showToast("表格链接必须以 http:// 或 https:// 开头", "warn");
+      appendLog("[热搜写入] 表格链接必须以 http:// 或 https:// 开头", "warn");
+      return;
+    }
+    if (!sheetId) {
+      const m = docUrl.match(/[?&]tab=([^&#]+)/i);
+      if (m && m[1]) {
+        try { sheetId = decodeURIComponent(m[1]).trim(); } catch (_) { sheetId = m[1].trim(); }
+      }
+    }
+    const saveBtn = document.getElementById("btnHsSaveDoc");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+    }
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        action: "SAVE_HOTSEARCH_CONFIG",
+        config: { docUrl, sheetId },
+      });
+      if (resp?.ok) {
+        cachedHotsearchConfig = resp.config;
+        applyHotsearchConfigToForm(resp.config);
+        setHsDocEditorOpen(false);
+        showToast("目标表格已保存", "success");
+        appendLog(`[热搜写入] 目标表格已更新：${resp.config.docUrl}${resp.config.sheetId ? ` [${resp.config.sheetId}]` : ""}`, "success");
+      } else {
+        const msg = resp?.error || "未知错误";
+        showToast(`保存目标表格失败: ${msg}`, "error");
+        appendLog(`[热搜写入] 保存目标表格失败: ${msg}`, "error");
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      showToast(`保存目标表格异常: ${msg}`, "error");
+      appendLog(`[热搜写入] 保存目标表格异常: ${msg}`, "error");
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存表格";
+      }
+    }
+  };
+
+  document.getElementById("btnHsSaveDoc")?.addEventListener("click", saveHotsearchDocQuick);
+  ["hsDocUrl", "hsSheetId"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveHotsearchDocQuick();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setHsDocEditorOpen(false);
+      }
+    });
   });
 
   document.querySelectorAll(".hs-toggle-eye").forEach((btn) => {

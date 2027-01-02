@@ -781,7 +781,25 @@
             <button type="button" id="btnHsToggleConfig" class="btn-xs btn-outline">⚙️ 模型配置</button>
           </div>
         </div>
-        <div class="hs-doc-hint" id="hsDocSummaryText" style="max-width: 100%;">目标表：默认热搜表</div>
+        <div class="hs-doc-bar" id="hsDocBar">
+          <div class="hs-doc-bar-row">
+            <div class="hs-doc-hint" id="hsDocSummaryText" title="点击修改目标表格">目标表：默认热搜表</div>
+            <button type="button" id="btnHsEditDoc" class="btn-xs btn-outline hs-doc-edit-btn" title="修改目标腾讯文档链接与子表 ID">修改</button>
+          </div>
+          <div class="hs-doc-editor" id="hsDocEditor" style="display: none;">
+            <div class="hs-doc-editor-fields">
+              <input type="text" id="hsDocUrl" class="ui-input hs-doc-url-input" placeholder="腾讯文档链接 https://docs.qq.com/sheet/...">
+              <input type="text" id="hsSheetId" class="ui-input hs-doc-sheet-input" placeholder="子表ID (如 bvt6zy)" title="子表 Sheet ID（可选，留空自动取链接 tab= 参数或首个子表）">
+            </div>
+            <div class="hs-doc-editor-actions">
+              <span class="hs-doc-editor-tip">贴入带 ?tab= 的链接将自动提取子表 ID</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" id="btnHsCancelDocEdit" class="btn-xs btn-outline">取消</button>
+                <button type="button" id="btnHsSaveDoc" class="btn-xs btn-primary">保存表格</button>
+              </div>
+            </div>
+          </div>
+        </div>
         <div id="hsAutoBoardWatchBar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0 8px;padding:6px 9px;border-radius:9px;background:var(--surface-recessed, #F9F8F6);border:1px solid var(--border, rgba(24,24,27,0.085));font-size:11px;">
           <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;color:var(--text-main, #18181B);white-space:nowrap;" title="开启后：每3分钟静默扫微博主榜、实时上升与近期话题热搜记录，命中新浪热点近期发过且由新浪热点主持的话题时自动入列表或写表（更新时自动保护已标「商业」列、不降级主榜）">
             <input type="checkbox" id="hsAutoBoardWatchEnabled">
@@ -879,20 +897,6 @@
                   <input type="password" id="hsFallbackKey" class="ui-input flex-1" placeholder="输入兜底模型 API Key...">
                   <button type="button" class="btn-xs btn-outline hs-toggle-eye" data-target="hsFallbackKey" title="显示/隐藏 Key">👁</button>
                 </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="hs-config-group">
-            <div class="hs-config-group-title">目标腾讯文档</div>
-            <div class="hs-config-grid">
-              <div class="hs-field hs-field-full">
-                <label class="hs-label">腾讯文档链接</label>
-                <input type="text" id="hsDocUrl" class="ui-input" placeholder="https://docs.qq.com/sheet/...">
-              </div>
-              <div class="hs-field hs-field-full">
-                <label class="hs-label">子表 Sheet ID（可选，留空自动取链接 tab= 参数或首个子表）</label>
-                <input type="text" id="hsSheetId" class="ui-input" placeholder="如：bvt6zy">
               </div>
             </div>
           </div>

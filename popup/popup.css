@@ -3882,13 +3882,72 @@ details[open] > *:not(summary) {
   gap: 8px;
   flex-wrap: wrap;
 }
+.hs-doc-bar {
+  margin-top: 4px;
+}
+.hs-doc-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .hs-doc-hint {
   font-size: 11px;
   color: var(--text-sub);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 240px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.hs-doc-hint:hover {
+  color: var(--text-main);
+}
+.hs-doc-edit-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+.hs-doc-editor {
+  margin-top: 6px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.hs-doc-editor-fields {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hs-doc-url-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  height: 28px;
+  font-size: 11.5px;
+}
+.hs-doc-sheet-input {
+  flex: 0 1 120px;
+  min-width: 96px;
+  height: 28px;
+  font-size: 11.5px;
+}
+.hs-doc-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hs-doc-editor-tip {
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 .hs-config-drawer {
   margin-top: 10px;
