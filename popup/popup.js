@@ -10202,7 +10202,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         setStatus(`✓ ${nowTime()} ${msg}`, tone);
         showToast(msg, tone);
       } else {
-        const errMsg = resp?.error || "未知错误";
+        const errMsg = resp == null
+          ? "后台服务尚未重载新版本，请先在 chrome://extensions/ 点击扩展「重新加载」"
+          : (resp.error || "未知错误");
         setStatus(`✗ ${nowTime()} 整理今日失败: ${errMsg}`, "error");
         showToast(`整理今日失败: ${errMsg}`, "error");
       }
