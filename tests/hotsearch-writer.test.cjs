@@ -1796,7 +1796,7 @@ test("collectLocalHotsearchCandidateTopics 按时间倒序优先最新话题，�
 
     const manualMap = await hw.collectLocalHotsearchCandidateTopics(now, { manual: true });
     const keys = Array.from(manualMap.values());
-    assert.equal(maxPageFetched, 2);
+    assert.equal(maxPageFetched, 3);
     // 当天最新的两条（主榜历史 + 蔡磊社会榜）必须排在最前 2 位，不被 20 条旧账本挤到 15 名之后
     assert.equal(keys[0], "已删主榜补录测试");
     assert.equal(keys[1], "蔡磊已经近两年没有尝过饭菜的味道");
@@ -2091,4 +2091,86 @@ test("parseTopicDetailHotsearchData 识别 baseInfo.band_info 里的实时上升
     baseInfo: { band_info: [] },
   }, "新浪热点");
   assert.equal(plainParsed.hasHotsearchRecord, false);
+
+  // 兼容 ever_been_in_realtime_hot === "1" 及 baseInfo.claim_info / hot_source_user_info 主持人字段兜底
+  const everParsed = hw.parseTopicDetailHotsearchData({
+    baseClaimList: {},
+    hot_source_user_info: { screen_name: "新浪热点" },
+    baseData: { m_rank_pos_duration: { data: [] } },
+    baseInfo: {
+      claim_info: { screen_name: "新浪热点" },
+      band_info: {
+        hot_plus_band: { text: "", ori: { onband: 0, pos: 0, ever_been_in_realtime_hot: "1" } },
+      },
+    },
+  }, "新浪热点");
+  assert.equal(everParsed.hasHotsearchRecord, true);
+  assert.equal(everParsed.hostMatched, true);
+  assert.equal(everParsed.tier, "realtime");
+  assert.equal(everParsed.listType, "实时");
+});
+
+test("isFuzzySimilarHotsearchStem 兜底微博改词差 1~2 字匹配，且不误匹配无关话题", () => {
+  const s1 = hw.normalizeHotsearchFuzzyStem("美提醒公民切勿前往中东7国");
+  const s2 = hw.normalizeHotsearchFuzzyStem("美国提醒公民切勿前往中东7国");
+  const s3 = hw.normalizeHotsearchFuzzyStem("今日天气预报晴转多云");
+  assert.equal(hw.isFuzzySimilarHotsearchStem(s1, s2), true);
+  assert.equal(hw.isFuzzySimilarHotsearchStem(s1, s3), false);
+});
+
+test("collectLocalHotsearchCandidateTopics 提取转发博携带的话题且定时模式自动翻 2 页", async () => {
+  const prevChrome = global.chrome;
+  const prevFetch = global.fetch;
+  try {
+    const now = Date.now();
+    global.chrome = {
+      storage: {
+        local: {
+          get: async () => ({ topicPinConfig: { monitorUid: "2318910945" } }),
+        },
+      },
+    };
+    let pagesFetched = 0;
+    global.fetch = async (url) => {
+      pagesFetched += 1;
+      const isPg1 = String(url).includes("page=1");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: 1,
+          data: {
+            list: isPg1
+              ? [
+                  {
+                    created_at: new Date(now - 5 * 60 * 1000).toUTCString(),
+                    text_raw: "转发微博",
+                    retweeted_status: { text_raw: "【#转发带出的主持话题#】详情" },
+                  },
+                  ...Array.from({ length: 15 }, (_, i) => ({
+                    created_at: new Date(now - (10 + i) * 60 * 1000).toUTCString(),
+                    text_raw: `#普通博${i}#`,
+                  })),
+                ]
+              : [
+                  {
+                    created_at: new Date(now - 120 * 60 * 1000).toUTCString(),
+                    text_raw: "#定时模式第二页兜底话题#",
+                  },
+                ],
+          },
+        }),
+      };
+    };
+    const autoMap = await hw.collectLocalHotsearchCandidateTopics(now, { manual: false });
+    const vals = Array.from(autoMap.values());
+    assert.equal(pagesFetched, 2);
+    assert.ok(vals.includes("转发带出的主持话题"));
+    assert.ok(vals.includes("定时模式第二页兜底话题"));
+  } finally {
+    if (prevChrome === undefined) delete global.chrome;
+    else global.chrome = prevChrome;
+    if (prevFetch === undefined) delete global.fetch;
+    else global.fetch = prevFetch;
+  }
 });

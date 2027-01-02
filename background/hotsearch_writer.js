@@ -26,7 +26,7 @@ const DEFAULT_HOTSEARCH_CONFIG = {
   autoBoardWatch: {
     enabled: false,
     mode: "review", // "review" (待确认一键写热点/商业) | "auto" (带H列保护自动直写)
-    intervalMin: 4,
+    intervalMin: 3,
     hostAccountName: "新浪热点",
   },
 };
@@ -3529,7 +3529,7 @@ async function syncHotsearchBoardWatchAlarm(cfgInput = null, { force = false } =
       });
       if (existing) return;
     }
-    const intervalMin = Math.max(2, Math.min(30, Number(watch.intervalMin) || 4));
+    const intervalMin = Math.max(2, Math.min(30, Number(watch.intervalMin) || 3));
     await chrome.alarms.create(HOTSEARCH_BOARD_WATCH_ALARM, {
       delayInMinutes: intervalMin,
       periodInMinutes: intervalMin,
@@ -3663,13 +3663,13 @@ async function collectLocalHotsearchCandidateTopics(now = Date.now(), { manual =
     }
   }
 
-  // 补充拉取「新浪热点」主页最近 36 小时内微博的话题（手动抓榜最多翻 2 页覆盖全天，覆盖手机端/他机/插件启用前发的微博）
+  // 补充拉取「新浪热点」主页最近 36 小时内微博的话题（含转发博所带主持话题；定时翻 2 页、手动翻 3 页，避免高峰期被顶出第 1 页）
   const monitorUid = String(stored?.topicPinConfig?.monitorUid || "2318910945").trim();
   if (monitorUid && typeof fetch === "function") {
     try {
       const profileCutoff = now - 36 * 60 * 60 * 1000;
       const xsrfToken = typeof getWeiboXsrfTokenSafe === "function" ? await getWeiboXsrfTokenSafe().catch(() => "") : "";
-      const maxPages = manual ? 2 : 1;
+      const maxPages = manual ? 3 : 2;
       for (let page = 1; page <= maxPages; page++) {
         const resp = await fetch(
           `https://weibo.com/ajax/statuses/mymblog?uid=${encodeURIComponent(monitorUid)}&page=${page}&feature=0`,
@@ -3689,13 +3689,19 @@ async function collectLocalHotsearchCandidateTopics(now = Date.now(), { manual =
         if (!list.length) break;
         let hitCutoff = false;
         for (const post of list.slice(0, 20)) {
-          if (!post || typeof post !== "object" || post.retweeted_status) continue;
+          if (!post || typeof post !== "object") continue;
           const createdTs = Date.parse(String(post.created_at || ""));
           if (Number.isFinite(createdTs) && createdTs < profileCutoff) {
             hitCutoff = true;
             continue;
           }
-          addTextTags(post.text_raw || post.text || "", Number.isFinite(createdTs) ? createdTs : 0);
+          const tsVal = Number.isFinite(createdTs) ? createdTs : 0;
+          const mainText = post.text_raw || post.text || "";
+          addTextTags(mainText, tsVal);
+          // 转发博若主评语未带 #话题#，补充提取被转发原博里的话题入候选池（后续仍严格校验主持人 === 新浪热点）
+          if (post.retweeted_status && !/[#＃][^#＃\r\n]{1,60}?[#＃]/.test(String(mainText))) {
+            addTextTags(post.retweeted_status.text_raw || post.retweeted_status.text || "", tsVal);
+          }
         }
         if (hitCutoff || list.length < 15) break;
       }
@@ -3715,11 +3721,50 @@ async function collectLocalHotsearchCandidateStems(now = Date.now()) {
   return new Set(byStem.keys());
 }
 
+function isFuzzySimilarHotsearchStem(a, b) {
+  const s1 = String(a || "");
+  const s2 = String(b || "");
+  if (!s1 || !s2) return false;
+  if (s1 === s2) return true;
+  const minLen = Math.min(s1.length, s2.length);
+  const maxLen = Math.max(s1.length, s2.length);
+  if (minLen < 5 || maxLen - minLen > 3) return false;
+  // 包含关系（如「美提醒公民切勿前往中东7国」与「美国提醒公民切勿前往中东7国」或前后增减 1~2 字）
+  if (minLen >= 6 && (s1.includes(s2) || s2.includes(s1)) && minLen / maxLen >= 0.75) {
+    return true;
+  }
+  // 2-gram 重叠相似度（应对中间增删/替换 1~2 字的微博改词）
+  const toBigrams = (s) => {
+    const out = new Set();
+    for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+    return out;
+  };
+  const b1 = toBigrams(s1);
+  const b2 = toBigrams(s2);
+  let inter = 0;
+  for (const g of b1) {
+    if (b2.has(g)) inter += 1;
+  }
+  const union = b1.size + b2.size - inter;
+  return union > 0 && inter / union >= 0.62;
+}
+
+function hasFuzzyLocalTopicMatch(boardStem, localTopicMap) {
+  if (!boardStem || !localTopicMap || localTopicMap.size === 0) return false;
+  if (localTopicMap.has(boardStem)) return true;
+  for (const localStem of localTopicMap.keys()) {
+    if (isFuzzySimilarHotsearchStem(boardStem, localStem)) return true;
+  }
+  return false;
+}
+
 function parseTopicDetailHotsearchData(data, expectedHost = "新浪热点") {
   if (!data || typeof data !== "object") return null;
   const hostName = String(expectedHost || "新浪热点").trim() || "新浪热点";
   const detectedHost = String(
     data.baseClaimList?.cur_claim_info?.screen_name ||
+    data.baseInfo?.claim_info?.screen_name ||
+    data.hot_source_user_info?.screen_name ||
     data.hotSourceUserInfo?.screen_name ||
     ""
   ).trim();
@@ -3742,7 +3787,9 @@ function parseTopicDetailHotsearchData(data, expectedHost = "新浪热点") {
       const hotPlus = bandInfo.hot_plus_band && typeof bandInfo.hot_plus_band === "object"
         ? bandInfo.hot_plus_band
         : null;
+      const everRealtimeHot = String(hotPlus?.ori?.ever_been_in_realtime_hot ?? "") === "1";
       const isRealtimeRising = Boolean(
+        everRealtimeHot ||
         (rtBand && (Number(rtBand?.ori?.onband) === 1 || /实时上升/.test(String(rtBand?.text || "")))) ||
         (hotPlus && Number(hotPlus?.ori?.onband) === 1 && /实时上升/.test(String(hotPlus?.text || "")))
       );
@@ -3886,10 +3933,10 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
       }
     };
 
-    // 通道 1：当前实时主榜 + 实时上升（捕捉正在实时上升的词）
+    // 通道 1：当前实时主榜 + 实时上升（捕捉正在实时上升的词；支持 1~2 字改词弱匹配，后续仍严格校验主持人 === 新浪热点）
     if (boardRes.ok) {
       for (const item of boardRes.items) {
-        if (!localTopicMap.has(item.stem)) continue;
+        if (!hasFuzzyLocalTopicMatch(item.stem, localTopicMap)) continue;
         mergeHit({
           word: item.word,
           stem: item.stem,
@@ -4189,6 +4236,8 @@ if (typeof module !== "undefined" && module.exports) {
     toggleHotsearchRecordTopicTypeTask,
     updateHotsearchRecordFieldsTask,
     normalizeHotsearchFuzzyStem,
+    isFuzzySimilarHotsearchStem,
+    hasFuzzyLocalTopicMatch,
     fetchWeiboMobileHotBoards,
     collectLocalHotsearchCandidateTopics,
     collectLocalHotsearchCandidateStems,
