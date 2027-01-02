@@ -3731,6 +3731,33 @@ function parseTopicDetailHotsearchData(data, expectedHost = "新浪热点") {
     : [];
   const records = rawRecords.filter((e) => e && typeof e === "object" && subRankBeta.indexOf(e.cate) < 0);
   if (!records.length) {
+    // 兜底识别「实时上升」榜单状态（m.weibo.cn 仅展示前十几条实时上升，排名更靠后的词仅出现在 baseInfo.band_info）
+    const bandInfo = data.baseInfo?.band_info && !Array.isArray(data.baseInfo.band_info) && typeof data.baseInfo.band_info === "object"
+      ? data.baseInfo.band_info
+      : null;
+    if (bandInfo) {
+      const rtBand = bandInfo.real_time_plus_band && typeof bandInfo.real_time_plus_band === "object"
+        ? bandInfo.real_time_plus_band
+        : null;
+      const hotPlus = bandInfo.hot_plus_band && typeof bandInfo.hot_plus_band === "object"
+        ? bandInfo.hot_plus_band
+        : null;
+      const isRealtimeRising = Boolean(
+        (rtBand && (Number(rtBand?.ori?.onband) === 1 || /实时上升/.test(String(rtBand?.text || "")))) ||
+        (hotPlus && Number(hotPlus?.ori?.onband) === 1 && /实时上升/.test(String(hotPlus?.text || "")))
+      );
+      if (isRealtimeRising) {
+        return {
+          hostMatched,
+          detectedHost,
+          hasHotsearchRecord: true,
+          tier: "realtime",
+          boardType: "",
+          listType: "实时",
+          topPos: Number(rtBand?.ori?.pos || hotPlus?.ori?.pos || 0) || null,
+        };
+      }
+    }
     return { hostMatched, detectedHost, hasHotsearchRecord: false };
   }
 
@@ -3902,7 +3929,11 @@ async function runHotsearchAutoBoardWatchOnce({ manual = false, now = Date.now()
           boardType: detail.boardType,
           listType: detail.listType,
           hostVerified: Boolean(detail.hostMatched),
-          sourceLabel: detail.tier === "main" ? "自动抓榜·热搜记录(主榜)" : `自动抓榜·热搜记录(${detail.boardType})`,
+          sourceLabel: detail.tier === "main"
+            ? "自动抓榜·热搜记录(主榜)"
+            : detail.tier === "realtime"
+              ? "自动抓榜·热搜记录(实时上升)"
+              : `自动抓榜·热搜记录(${detail.boardType})`,
         });
       }
     };

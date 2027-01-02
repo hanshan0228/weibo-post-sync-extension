@@ -2066,3 +2066,29 @@ test("updateHotsearchRecordFieldsTask 支持原位修改话题词/主持人/清�
     else global.executeInTabDirect = prevExecDirect;
   }
 });
+
+test("parseTopicDetailHotsearchData 识别 baseInfo.band_info 里的实时上升状态，且普通无榜话题(band_info=[])不误判", () => {
+  const risingParsed = hw.parseTopicDetailHotsearchData({
+    baseClaimList: { cur_claim_info: { screen_name: "新浪热点" } },
+    baseData: { m_rank_pos_duration: { data: [] } },
+    baseInfo: {
+      band_info: {
+        hot_plus_band: { text: "热搜实时上升热点第86位", ori: { onband: 1, pos: 86 } },
+        real_time_plus_band: { text: "实时上升", ori: { onband: 1, pos: 14 } },
+      },
+    },
+  }, "新浪热点");
+  assert.equal(risingParsed.hasHotsearchRecord, true);
+  assert.equal(risingParsed.hostMatched, true);
+  assert.equal(risingParsed.tier, "realtime");
+  assert.equal(risingParsed.boardType, "");
+  assert.equal(risingParsed.listType, "实时");
+  assert.equal(risingParsed.topPos, 14);
+
+  const plainParsed = hw.parseTopicDetailHotsearchData({
+    baseClaimList: { cur_claim_info: { screen_name: "新浪热点" } },
+    baseData: { m_rank_pos_duration: { data: [] } },
+    baseInfo: { band_info: [] },
+  }, "新浪热点");
+  assert.equal(plainParsed.hasHotsearchRecord, false);
+});
