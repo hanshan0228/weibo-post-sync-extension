@@ -10156,6 +10156,68 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  document.getElementById("btnHsOrganizeToday")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnHsOrganizeToday");
+    const statusEl = document.getElementById("hsAutoBoardWatchStatus");
+    const setStatus = (text, tone = "info") => {
+      if (!statusEl) return;
+      statusEl.style.display = text ? "block" : "none";
+      statusEl.textContent = text || "";
+      const colorMap = {
+        success: "#16A34A",
+        warn: "#D97706",
+        error: "#DC2626",
+        info: "var(--text-muted, #71717A)",
+      };
+      statusEl.style.color = colorMap[tone] || colorMap.info;
+    };
+    const nowTime = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "整理中...";
+    }
+    setStatus("正在按榜单类型整理当天热搜...", "info");
+    try {
+      const resp = await chrome.runtime.sendMessage({ action: "ORGANIZE_TODAY_HOTSEARCH_ROWS" });
+      if (resp?.ok) {
+        const total = Number(resp.totalRows || 0);
+        const moved = Number(resp.movedCount || 0);
+        let msg = "";
+        let tone = "info";
+        if (resp.skippedReason === "merged_cells") {
+          tone = "warn";
+          msg = `${resp.date || "今日"}区域存在合并单元格，已安全跳过整理`;
+        } else if (resp.skippedReason === "no_today_rows" || total === 0) {
+          tone = "info";
+          msg = `表格末尾暂无${resp.date || "今日"}热搜记录，无需整理`;
+        } else if (moved === 0) {
+          tone = "success";
+          msg = `${resp.date || "今日"}共 ${total} 条热搜已按榜单整齐排列，无需移动`;
+        } else {
+          tone = "success";
+          const groups = Array.isArray(resp.groups) && resp.groups.length ? `（${resp.groups.join(" / ")}）` : "";
+          msg = `整理完成：${resp.date || "今日"}共 ${total} 条，已归组移动 ${moved} 行${groups}`;
+        }
+        setStatus(`✓ ${nowTime()} ${msg}`, tone);
+        showToast(msg, tone);
+      } else {
+        const errMsg = resp?.error || "未知错误";
+        setStatus(`✗ ${nowTime()} 整理今日失败: ${errMsg}`, "error");
+        showToast(`整理今日失败: ${errMsg}`, "error");
+      }
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      setStatus(`✗ ${nowTime()} 整理今日异常: ${errMsg}`, "error");
+      showToast(`整理今日异常: ${errMsg}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "整理今日";
+      }
+    }
+  });
+
   document.getElementById("btnHsResetConfig")?.addEventListener("click", async () => {
     if (typeof confirm === "function" && !confirm("确认恢复默认热搜写入配置吗？当前自定义的模型地址、API Key 和表格链接将被重置。")) {
       return;

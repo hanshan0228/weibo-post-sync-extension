@@ -15303,6 +15303,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === "ORGANIZE_TODAY_HOTSEARCH_ROWS") {
+    if (typeof organizeTodayHotsearchRowsTask !== "function") {
+      sendResponse({ ok: false, error: "热搜写表模块未加载" });
+      return false;
+    }
+    organizeTodayHotsearchRowsTask(request.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (request.action === "RESET_HOTSEARCH_CONFIG") {
     resetHotsearchConfig()
       .then((config) => sendResponse({ ok: true, config }))

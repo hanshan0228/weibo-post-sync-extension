@@ -2174,3 +2174,285 @@ test("collectLocalHotsearchCandidateTopics 提取转发博携带的话题且定�
     else global.fetch = prevFetch;
   }
 });
+
+test("directWriteHotsearchRowToDoc 按榜单类型自动插入当天对应分组，升榜/改榜自动原生搬行且保护人工列、历史日期与合并单元格", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+
+  function makeMockRowSheet(initialRows, mergeList = []) {
+    // rows: array of 10-col arrays (row0=0 is header)
+    const rows = initialRows.map((r) => Array.from({ length: 10 }, (_, c) => ({ text: String(r[c] ?? "") })));
+    const insertCalls = [];
+    const moveCalls = [];
+
+    class FakeGridRange {
+      constructor(opts) { Object.assign(this, opts); }
+    }
+    class FakeDimensionRange {
+      constructor(sheetId, startIndex, endIndex, dimensionType) {
+        this.sheetId = sheetId;
+        this.startIndex = startIndex;
+        this.endIndex = endIndex;
+        this.dimensionType = dimensionType;
+      }
+    }
+
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => Math.max(rows.length + 10, 50),
+      getColCount: () => 12,
+      mergeManager: { mergeList },
+      getCellDataAtPosition: (r, c) => (rows[r] && rows[r][c] ? rows[r][c] : null),
+    };
+
+    const app = {
+      workbook: {
+        isReadOnly: () => false,
+        worksheetManager: { sheetList: [sheet] },
+      },
+      e2eTools: {
+        GridRange: FakeGridRange,
+        DimensionRange: FakeDimensionRange,
+        getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+      },
+      behaviorApi: {
+        dimensionApi: {
+          insertRows: async (opts) => {
+            insertCalls.push(opts);
+            const item = opts.dimensionDataList[0];
+            const idx = item.index;
+            const count = item.count || 1;
+            const blanks = Array.from({ length: count }, () =>
+              Array.from({ length: 10 }, () => ({ text: "" }))
+            );
+            rows.splice(idx, 0, ...blanks);
+          },
+          moveDimension: async (opts) => {
+            moveCalls.push(opts);
+            const src = opts.from.startIndex;
+            const to = opts.to;
+            const [moved] = rows.splice(src, 1);
+            const insertAt = to > src ? to - 1 : to;
+            rows.splice(insertAt, 0, moved);
+          },
+        },
+        cellApi: {
+          setSingleValue: async (payload) => {
+            const r = payload.rowIndex;
+            const c = payload.colIndex;
+            while (rows.length <= r) {
+              rows.push(Array.from({ length: 10 }, () => ({ text: "" })));
+            }
+            rows[r][c] = { text: String(payload.text ?? "") };
+            return { ok: true };
+          },
+        },
+      },
+    };
+    return { rows, sheet, app, insertCalls, moveCalls };
+  }
+
+  try {
+    global.document = { hidden: true, visibilityState: "hidden" };
+    const env = makeMockRowSheet([
+      ["日期", "话题词", "主持人", "榜单类型", "最高位", "阅读", "讨论", "话题类型", "类型", "备注"],
+      // 昨天数据（绝不可动）
+      ["2027/1/1", "#昨天体育#", "新浪热点", "体育", "10", "", "", "热点", "热搜", "旧备注"],
+      ["2027/1/1", "#昨天主榜#", "新浪热点", "主榜", "3", "", "", "热点", "热搜", ""],
+      // 当天区块（row0=3..5）：主榜、体育(含人工填的E列)、实时(含人工填的E列)
+      ["2027/1/2", "#今日主榜1#", "新浪热点", "主榜", "5", "", "", "热点", "热搜", ""],
+      ["2027/1/2", "#今日体育1#", "新浪热点", "体育", "12", "1.2亿", "", "热点", "热搜", "人工笔记"],
+      ["2027/1/2", "#今日实时1#", "新浪热点", "", "上升3", "", "", "热点", "实时", ""],
+    ]);
+    global.window = { SpreadsheetApp: env.app };
+
+    // 1. 新增「社会」-> 自动插在主榜与体育之间（index=4），体育与实时连同人工数据整体下移
+    const rSoc = await hw.directWriteHotsearchRowToDoc("bvt6zy", [
+      "1月2日", "#今日社会1#", "新浪热点", "社会", "", "", "", "热点", "热搜",
+    ]);
+    assert.equal(rSoc.ok, true);
+    assert.equal(rSoc.row, 5); // 0-based index 4
+    assert.equal(env.insertCalls.length, 1);
+    assert.equal(env.insertCalls[0].direction, 1);
+    assert.equal(env.insertCalls[0].dimensionDataList[0].index, 4);
+    assert.equal(env.rows[4][1].text, "#今日社会1#");
+    assert.equal(env.rows[5][1].text, "#今日体育1#");
+    assert.equal(env.rows[5][4].text, "12");
+    assert.equal(env.rows[5][5].text, "1.2亿");
+    assert.equal(env.rows[5][9].text, "人工笔记");
+    // 昨天行完全未动
+    assert.equal(env.rows[1][1].text, "#昨天体育#");
+    assert.equal(env.rows[2][1].text, "#昨天主榜#");
+
+    // 2. 新增第二条「主榜」-> 插在 #今日主榜1# 后面（index=4），不会与社会混排
+    const rMain2 = await hw.directWriteHotsearchRowToDoc("bvt6zy", [
+      "1月2日", "#今日主榜2#", "新浪热点", "主榜", "", "", "", "热点", "热搜",
+    ]);
+    assert.equal(rMain2.ok, true);
+    assert.equal(rMain2.row, 5);
+    assert.deepEqual(
+      env.rows.slice(3, 8).map((r) => [r[1].text, r[3].text, r[8].text]),
+      [
+        ["#今日主榜1#", "主榜", "热搜"],
+        ["#今日主榜2#", "主榜", "热搜"],
+        ["#今日社会1#", "社会", "热搜"],
+        ["#今日体育1#", "体育", "热搜"],
+        ["#今日实时1#", "", "实时"],
+      ]
+    );
+
+    // 3. 新增「实时」-> 原本就在表尾，直接追加不触发 insertRows
+    const prevInsertCount = env.insertCalls.length;
+    const rRt2 = await hw.directWriteHotsearchRowToDoc("bvt6zy", [
+      "1月2日", "#今日实时2#", "新浪热点", "", "", "", "", "热点", "实时",
+    ]);
+    assert.equal(rRt2.ok, true);
+    assert.equal(rRt2.row, 9);
+    assert.equal(env.insertCalls.length, prevInsertCount);
+
+    // 4. 已有「实时」升上「主榜」-> 原地更新后自动 moveDimension 搬回主榜组末尾，保留原人工 E 列
+    const rUpgrade = await hw.directWriteHotsearchRowToDoc("bvt6zy", [
+      "1月2日", "#今日实时1#", "新浪热点", "主榜", "", "", "", "热点", "热搜",
+    ]);
+    assert.equal(rUpgrade.ok, true);
+    assert.equal(rUpgrade.isUpdate, true);
+    assert.equal(rUpgrade.reordered, true);
+    assert.equal(rUpgrade.row, 6); // 0-based index 5（紧跟 #今日主榜2# 之后）
+    assert.equal(env.rows[5][1].text, "#今日实时1#");
+    assert.equal(env.rows[5][4].text, "上升3"); // 人工列完整保留
+
+    // 5. 仅切换 H 列「热点⇄商业」(onlyColIndex=7) -> 不移动行
+    const prevMoves = env.moveCalls.length;
+    const rBiz = await hw.directWriteHotsearchRowToDoc(
+      "bvt6zy",
+      ["1月2日", "#今日主榜1#", "新浪热点", "主榜", "", "", "", "商业", "热搜"],
+      { onlyColIndex: 7, matchTopic: "#今日主榜1#" }
+    );
+    assert.equal(rBiz.ok, true);
+    assert.equal(env.moveCalls.length, prevMoves);
+
+    // 6. 当天区间存在合并单元格 -> 自动安全降级为表尾追加，绝不调用 insertRows
+    const envMerge = makeMockRowSheet(
+      [
+        ["日期", "话题词", "主持人", "榜单类型", "", "", "", "话题类型", "类型", ""],
+        ["2027/1/2", "#合并区体育#", "新浪热点", "体育", "", "", "", "热点", "热搜", ""],
+      ],
+      [{ startRowIndex: 1, endRowIndex: 1, startColIndex: 0, endColIndex: 0 }]
+    );
+    global.window = { SpreadsheetApp: envMerge.app };
+    const rMergeFallback = await hw.directWriteHotsearchRowToDoc("bvt6zy", [
+      "1月2日", "#合并区主榜#", "新浪热点", "主榜", "", "", "", "热点", "热搜",
+    ]);
+    assert.equal(rMergeFallback.ok, true);
+    assert.equal(rMergeFallback.row, 3); // 降级表尾
+    assert.equal(envMerge.insertCalls.length, 0);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});
+
+test("directOrganizeTodayHotsearchRows 稳定整理当天乱序榜单，不碰昨天数据并识别合并单元格护栏", async () => {
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+
+  try {
+    global.document = { hidden: true, visibilityState: "hidden" };
+    const rows = [
+      ["日期", "话题词", "主持人", "榜单类型", "最高位", "", "", "话题类型", "类型", ""],
+      // 昨天故意乱序：整理今日绝不能碰昨天
+      ["2027/1/1", "#昨天体育#", "新浪热点", "体育", "y1", "", "", "热点", "热搜", ""],
+      ["2027/1/1", "#昨天主榜#", "新浪热点", "主榜", "y2", "", "", "热点", "热搜", ""],
+      // 今天乱序：体育、实时、主榜1、社会、主榜2、体育2
+      ["2027/1/2", "#今天体育1#", "新浪热点", "体育", "e1", "", "", "热点", "热搜", ""],
+      ["2027/1/2", "#今天实时1#", "新浪热点", "", "e2", "", "", "热点", "实时", ""],
+      ["2027/1/2", "#今天主榜1#", "新浪热点", "主榜", "e3", "", "", "热点", "热搜", ""],
+      ["2027/1/2", "#今天社会1#", "新浪热点", "社会", "e4", "", "", "热点", "热搜", ""],
+      ["2027/1/2", "#今天主榜2#", "新浪热点", "主榜", "e5", "", "", "热点", "热搜", ""],
+      ["2027/1/2", "#今天体育2#", "新浪热点", "体育", "e6", "", "", "热点", "热搜", ""],
+    ].map((r) => r.map((v) => ({ text: v })));
+
+    class FakeDimensionRange {
+      constructor(sheetId, startIndex, endIndex, dimensionType) {
+        this.sheetId = sheetId;
+        this.startIndex = startIndex;
+        this.endIndex = endIndex;
+        this.dimensionType = dimensionType;
+      }
+    }
+    const moveCalls = [];
+    const sheet = {
+      getSheetId: () => "bvt6zy",
+      getSheetName: () => "2027",
+      getIsInitialized: () => true,
+      getRowCount: () => 50,
+      mergeManager: { mergeList: [{ startRowIndex: 0, endRowIndex: 0, startColIndex: 14, endColIndex: 15 }] },
+      getCellDataAtPosition: (r, c) => (rows[r] && rows[r][c] ? rows[r][c] : null),
+    };
+    global.window = {
+      SpreadsheetApp: {
+        workbook: { isReadOnly: () => false, worksheetManager: { sheetList: [sheet] } },
+        e2eTools: {
+          DimensionRange: FakeDimensionRange,
+          getCellEditValue: (_wb, _r, _c, _sid, cell) => cell?.text || "",
+        },
+        behaviorApi: {
+          dimensionApi: {
+            moveDimension: async (opts) => {
+              moveCalls.push(opts);
+              const src = opts.from.startIndex;
+              const to = opts.to;
+              assert.ok(to < src, "整理今日应只执行向上移动，避免索引偏移歧义");
+              const [moved] = rows.splice(src, 1);
+              rows.splice(to, 0, moved);
+            },
+          },
+        },
+      },
+    };
+
+    const res = await hw.directOrganizeTodayHotsearchRows("bvt6zy", "1月2日");
+    assert.equal(res.ok, true);
+    assert.equal(res.totalRows, 6);
+    assert.ok(res.movedCount > 0);
+    assert.deepEqual(res.groups, ["主榜", "社会", "体育", "实时"]);
+
+    // 昨天行顺序原封不动
+    assert.equal(rows[1][1].text, "#昨天体育#");
+    assert.equal(rows[2][1].text, "#昨天主榜#");
+
+    // 今天行已按 主榜 -> 社会 -> 体育 -> 实时 稳定归组，且人工 E 列随行完整保留
+    assert.deepEqual(
+      rows.slice(3, 9).map((r) => [r[1].text, r[3].text, r[4].text, r[8].text]),
+      [
+        ["#今天主榜1#", "主榜", "e3", "热搜"],
+        ["#今天主榜2#", "主榜", "e5", "热搜"],
+        ["#今天社会1#", "社会", "e4", "热搜"],
+        ["#今天体育1#", "体育", "e1", "热搜"],
+        ["#今天体育2#", "体育", "e6", "热搜"],
+        ["#今天实时1#", "", "e2", "实时"],
+      ]
+    );
+
+    // 再次整理应为 0 次移动
+    const res2 = await hw.directOrganizeTodayHotsearchRows("bvt6zy", "1月2日");
+    assert.equal(res2.ok, true);
+    assert.equal(res2.movedCount, 0);
+
+    // 合并单元格护栏：当天区块存在合并单元格时安全跳过
+    sheet.mergeManager.mergeList = [{ startRowIndex: 3, endRowIndex: 5, startColIndex: 0, endColIndex: 0 }];
+    const resMerge = await hw.directOrganizeTodayHotsearchRows("bvt6zy", "1月2日");
+    assert.equal(resMerge.ok, true);
+    assert.equal(resMerge.skippedReason, "merged_cells");
+    assert.equal(resMerge.movedCount, 0);
+  } finally {
+    if (prevWindow === undefined) delete global.window;
+    else global.window = prevWindow;
+    if (prevDocument === undefined) delete global.document;
+    else global.document = prevDocument;
+  }
+});

@@ -8,6 +8,7 @@ const DEFAULT_HOTSEARCH_CONFIG = {
   docUrl: "https://docs.qq.com/sheet/DTkd5dHl0VHdIYk9y",
   sheetId: "bvt6zy",
   businessDefault: false,
+  autoGroupTodayByBoard: true,
   ocrMode: "local_only",
   timeoutMs: 25000,
   primary: {
@@ -179,6 +180,7 @@ function normalizeHotsearchConfig(raw = {}) {
     docUrl,
     sheetId,
     businessDefault: Boolean(src.businessDefault),
+    autoGroupTodayByBoard: src.autoGroupTodayByBoard !== undefined ? Boolean(src.autoGroupTodayByBoard) : def.autoGroupTodayByBoard,
     ocrMode,
     timeoutMs,
     primary: {
@@ -404,6 +406,57 @@ function normalizeHotsearchListType(raw) {
   if (raw && raw.has_hotsearch) return "热搜";
   if (raw && hasKnownBoardKeyword(raw.board_type)) return "热搜";
   throw new HotsearchSkipError("既无『实时上升』也无『热搜』标签，跳过");
+}
+
+const HOTSEARCH_BOARD_GROUP_PRIORITY = {
+  主榜: 0,
+  社会: 10,
+  文娱: 20,
+  娱乐: 21,
+  体育: 30,
+  科技: 40,
+  财经: 50,
+  汽车: 60,
+  数码: 70,
+  游戏: 80,
+  电竞: 85,
+  美食: 90,
+  健康: 100,
+  旅游: 110,
+  生活: 120,
+  时尚: 130,
+  美妆: 140,
+  电影: 150,
+  剧集: 151,
+  综艺: 152,
+  音乐: 153,
+  动漫: 154,
+  ACG: 155,
+  教育: 160,
+  校园: 161,
+  军事: 170,
+  政务: 180,
+  搞笑: 190,
+  房产: 200,
+  育儿: 210,
+  母婴: 211,
+  知识: 220,
+  公益: 230,
+};
+
+function getHotsearchBoardGroupMeta(boardType, listType) {
+  const b = String(boardType || "").trim();
+  const l = String(listType || "").trim();
+  if (b) {
+    const rank = Object.prototype.hasOwnProperty.call(HOTSEARCH_BOARD_GROUP_PRIORITY, b)
+      ? HOTSEARCH_BOARD_GROUP_PRIORITY[b]
+      : 500;
+    return { key: b, label: b, rank };
+  }
+  if (l === "实时") {
+    return { key: "__realtime__", label: "实时", rank: 900 };
+  }
+  return { key: "__other__", label: "其他", rank: 950 };
 }
 
 function buildHotsearchRow(raw, options = {}) {
@@ -1620,6 +1673,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
     const keepTabOpen = Boolean(options && options.keepTabOpen);
     const preserveExistingCommercial = Boolean(options && options.preserveExistingCommercial);
     const preventBoardDowngrade = Boolean(options && options.preventBoardDowngrade);
+    const groupTodayByBoard = !(options && options.groupTodayByBoard === false);
     const onlyColIndex = Number.isInteger(options && options.onlyColIndex) ? options.onlyColIndex : -1;
     const onlyCols = Array.isArray(options && options.onlyCols)
       ? options.onlyCols.filter((c) => Number.isInteger(c) && c >= 0 && c <= 8)
@@ -1763,6 +1817,119 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       return m ? { truncated: true, prefix: m[1].replace(/[.…\s]+$/g, "") } : { truncated: false, prefix: String(stem || "") };
     };
 
+    const BOARD_GROUP_PRIORITY = {
+      主榜: 0,
+      社会: 10,
+      文娱: 20,
+      娱乐: 21,
+      体育: 30,
+      科技: 40,
+      财经: 50,
+      汽车: 60,
+      数码: 70,
+      游戏: 80,
+      电竞: 85,
+      美食: 90,
+      健康: 100,
+      旅游: 110,
+      生活: 120,
+      时尚: 130,
+      美妆: 140,
+      电影: 150,
+      剧集: 151,
+      综艺: 152,
+      音乐: 153,
+      动漫: 154,
+      ACG: 155,
+      教育: 160,
+      校园: 161,
+      军事: 170,
+      政务: 180,
+      搞笑: 190,
+      房产: 200,
+      育儿: 210,
+      母婴: 211,
+      知识: 220,
+      公益: 230,
+    };
+    const getBoardGroupMeta = (boardVal, listVal) => {
+      const b = String(boardVal || "").trim();
+      const l = String(listVal || "").trim();
+      if (b) {
+        const rank = Object.prototype.hasOwnProperty.call(BOARD_GROUP_PRIORITY, b)
+          ? BOARD_GROUP_PRIORITY[b]
+          : 500;
+        return { key: b, rank };
+      }
+      if (l === "实时") return { key: "__realtime__", rank: 900 };
+      return { key: "__other__", rank: 950 };
+    };
+    const parseMonthDayKey = (raw) => {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      let m = s.match(/^0?(\d{1,2})月0?(\d{1,2})日$/);
+      if (m) return `${Number(m[1])}-${Number(m[2])}`;
+      m = s.match(/^(?:\d{4}[/-])?0?(\d{1,2})[/-]0?(\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$/);
+      if (m) return `${Number(m[1])}-${Number(m[2])}`;
+      return "";
+    };
+    const readDateKey = (r) => {
+      const k1 = parseMonthDayKey(readCellText(r, 0));
+      if (k1) return k1;
+      const cell = targetSheet.getCellDataAtPosition(r, 0);
+      const disp = cell ? String(cell.formattedValue || cell.m || cell.text || "").trim() : "";
+      return parseMonthDayKey(disp);
+    };
+    const hasIntersectingMerge = (startRow0, endRow0) => {
+      try {
+        const mm = targetSheet.mergeManager;
+        if (!mm) return false;
+        let conflict = false;
+        const checkRange = (mr) => {
+          if (!mr || typeof mr !== "object") return;
+          const sr = Number(mr.startRowIndex ?? mr.startRow ?? -1);
+          const er = Number(mr.endRowIndex ?? mr.endRow ?? -1);
+          if (sr >= 0 && er >= 0 && sr <= endRow0 && er >= startRow0) {
+            conflict = true;
+          }
+        };
+        if (Array.isArray(mm.mergeList)) {
+          mm.mergeList.forEach(checkRange);
+        } else if (typeof mm.each === "function") {
+          mm.each(checkRange);
+        }
+        return conflict;
+      } catch (_) {
+        return false;
+      }
+    };
+    const findContiguousTailDateBlock = (targetDateKey, tailRow0) => {
+      if (!targetDateKey || tailRow0 < 1) return null;
+      if (readDateKey(tailRow0) !== targetDateKey) return null;
+      let startRow0 = tailRow0;
+      while (startRow0 > 1 && readDateKey(startRow0 - 1) === targetDateKey) {
+        startRow0 -= 1;
+      }
+      return { startRow0, endRow0: tailRow0 };
+    };
+    const computeInsertRow0InBlock = (startRow0, endRow0, incomingMeta, excludeRow0 = -1) => {
+      let lastSameGroupRow0 = -1;
+      let firstGreaterRankRow0 = -1;
+      for (let r = startRow0; r <= endRow0; r++) {
+        if (r === excludeRow0) continue;
+        const meta = getBoardGroupMeta(readCellText(r, 3), readCellText(r, 8));
+        if (meta.key === incomingMeta.key) {
+          lastSameGroupRow0 = r;
+        }
+        if (firstGreaterRankRow0 === -1 && meta.rank > incomingMeta.rank) {
+          firstGreaterRankRow0 = r;
+        }
+      }
+      if (lastSameGroupRow0 >= 0) return lastSameGroupRow0 + 1;
+      if (firstGreaterRankRow0 >= 0) return firstGreaterRankRow0;
+      return endRow0 + 1;
+    };
+
     // 扫描 A 列和 B 列：记录话题查重映射与第一个空行
     const bColEntries = [];
     let firstEmptyRow0 = -1;
@@ -1895,8 +2062,52 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       }
     } else {
       isUpdate = false;
-      // 始终追加到最后一条非空数据之后，避免表格中间偶然出现空行时把新热搜写进历史位置
-      targetRow0 = Math.max(1, lastNonEmptyRow0 + 1);
+      let insertedAtGroup = false;
+      if (groupTodayByBoard) {
+        const dimApi = app.behaviorApi && app.behaviorApi.dimensionApi;
+        const incomingDateKey = parseMonthDayKey(normalizedRow[0]);
+        const todayBlock = findContiguousTailDateBlock(incomingDateKey, lastNonEmptyRow0);
+        if (
+          todayBlock &&
+          dimApi &&
+          typeof dimApi.insertRows === "function" &&
+          !hasIntersectingMerge(todayBlock.startRow0, todayBlock.endRow0)
+        ) {
+          const incomingMeta = getBoardGroupMeta(normalizedRow[3], normalizedRow[8]);
+          const desiredRow0 = computeInsertRow0InBlock(todayBlock.startRow0, todayBlock.endRow0, incomingMeta);
+          if (desiredRow0 >= todayBlock.startRow0 && desiredRow0 <= todayBlock.endRow0) {
+            const prevTopicAtSlot = readCellText(desiredRow0, 1);
+            try {
+              await dimApi.insertRows({
+                sheetId: sid,
+                direction: 1, // InsertDirection.BEFORE
+                dimensionDataList: [{ index: desiredRow0, count: 1 }],
+              });
+              for (let waitIdx = 0; waitIdx < 5; waitIdx++) {
+                await yieldFast();
+                const slotEmpty = !readCellText(desiredRow0, 1) && !readCellText(desiredRow0, 0);
+                const shiftedOk = !prevTopicAtSlot || readCellText(desiredRow0 + 1, 1) === prevTopicAtSlot;
+                if (slotEmpty && shiftedOk) {
+                  insertedAtGroup = true;
+                  targetRow0 = desiredRow0;
+                  lastNonEmptyRow0 += 1;
+                  if (typeof targetSheet.getRowCount === "function") {
+                    rowCount = Math.max(rowCount, targetSheet.getRowCount());
+                  } else {
+                    rowCount += 1;
+                  }
+                  break;
+                }
+                if (waitIdx < 4) await new Promise((r) => setTimeout(r, 80));
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      if (!insertedAtGroup) {
+        // 默认追加到最后一条非空数据之后，避免表格中间偶然出现空行时把新热搜写进历史位置
+        targetRow0 = Math.max(1, lastNonEmptyRow0 + 1);
+      }
       if (targetRow0 >= rowCount) {
         try {
           if (typeof targetSheet.insertRows === "function") {
@@ -2022,6 +2233,7 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
         for (let r = targetRow0 - 1; r >= Math.max(1, targetRow0 - 30); r--) {
           candidateRows.push(r);
         }
+        if (targetRow0 + 1 < rowCount) candidateRows.push(targetRow0 + 1);
         if (targetRow0 > 31) candidateRows.push(1);
         let refBorderRow = -1;
         let refSide = null;
@@ -2263,11 +2475,77 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
       return false;
     };
 
+    const maybeRelocateUpdatedRowToGroup = async () => {
+      if (!isUpdate || !groupTodayByBoard) return false;
+      if (explicitCols && !explicitCols.includes(3) && !explicitCols.includes(8)) return false;
+      const dimApi = app.behaviorApi && app.behaviorApi.dimensionApi;
+      const DimRangeCtor = tools && tools.DimensionRange;
+      if (!dimApi || typeof dimApi.moveDimension !== "function" || typeof DimRangeCtor !== "function") {
+        return false;
+      }
+      const rowDateKey = readDateKey(targetRow0);
+      const todayBlock = findContiguousTailDateBlock(rowDateKey, lastNonEmptyRow0);
+      if (!todayBlock || targetRow0 < todayBlock.startRow0 || targetRow0 > todayBlock.endRow0) {
+        return false;
+      }
+      if (hasIntersectingMerge(todayBlock.startRow0, todayBlock.endRow0)) {
+        return false;
+      }
+      const curBoard = readCellText(targetRow0, 3);
+      const curList = readCellText(targetRow0, 8);
+      const curMeta = getBoardGroupMeta(curBoard, curList);
+      const prevMeta = targetRow0 > todayBlock.startRow0
+        ? getBoardGroupMeta(readCellText(targetRow0 - 1, 3), readCellText(targetRow0 - 1, 8))
+        : null;
+      const nextMeta = targetRow0 < todayBlock.endRow0
+        ? getBoardGroupMeta(readCellText(targetRow0 + 1, 3), readCellText(targetRow0 + 1, 8))
+        : null;
+      const prevRankOk = !prevMeta || prevMeta.rank <= curMeta.rank;
+      const nextRankOk = !nextMeta || nextMeta.rank >= curMeta.rank;
+      const adjacentSameGroup = Boolean((prevMeta && prevMeta.key === curMeta.key) || (nextMeta && nextMeta.key === curMeta.key));
+      const strictlyOrderedSingleton = (!prevMeta || prevMeta.rank < curMeta.rank) && (!nextMeta || nextMeta.rank > curMeta.rank);
+      if (prevRankOk && nextRankOk && (adjacentSameGroup || strictlyOrderedSingleton)) {
+        return false;
+      }
+      const destRow0 = computeInsertRow0InBlock(
+        todayBlock.startRow0,
+        todayBlock.endRow0,
+        curMeta,
+        targetRow0
+      );
+      if (destRow0 === targetRow0 || destRow0 === targetRow0 + 1) {
+        return false;
+      }
+      const movingTopic = readCellText(targetRow0, 1);
+      if (!movingTopic) return false;
+      try {
+        await dimApi.moveDimension({
+          sheetId: sid,
+          type: 1, // DimensionType.Row
+          from: new DimRangeCtor(sid, targetRow0, targetRow0, 1),
+          to: destRow0,
+        });
+        const landedRow0 = destRow0 > targetRow0 ? destRow0 - 1 : destRow0;
+        for (let waitIdx = 0; waitIdx < 6; waitIdx++) {
+          await yieldFast();
+          if (readCellText(landedRow0, 1) === movingTopic) {
+            targetRow0 = landedRow0;
+            await waitForCloudSaveAndConfirm([1]);
+            return true;
+          }
+          if (waitIdx < 5) await new Promise((r) => setTimeout(r, 80));
+        }
+      } catch (_) {}
+      return false;
+    };
+
     if (await tryTsvPaste()) {
+      const reordered = await maybeRelocateUpdatedRowToGroup();
       return {
         ok: true,
         row: targetRow0 + 1,
         isUpdate,
+        reordered,
         topic: normalizedRow[1],
         sheetName,
         provider: "ClipboardPaste",
@@ -2470,10 +2748,12 @@ async function directWriteHotsearchRowToDoc(targetSheetId, rowData, options = {}
         // 等待腾讯文档云端保存完成，防止最后一列 (I列 热搜) 尚未同步到服务端就被关闭后台标签页
         const rolledBack = await waitForCloudSaveAndConfirm(checkCols);
         if (rolledBack.length === 0) {
+          const reordered = await maybeRelocateUpdatedRowToGroup();
           return {
             ok: true,
             row: targetRow0 + 1,
             isUpdate,
+            reordered,
             topic: normalizedRow[1],
             sheetName,
             provider: "setSingleValue",
@@ -2722,6 +3002,7 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
                 keepTabOpen,
                 preserveExistingCommercial: Boolean(options?.preserveExistingCommercial),
                 preventBoardDowngrade: Boolean(options?.preventBoardDowngrade),
+                groupTodayByBoard: options?.groupTodayByBoard !== false,
                 ...(Number.isInteger(options?.onlyColIndex) ? { onlyColIndex: options.onlyColIndex } : {}),
                 ...(Array.isArray(options?.onlyCols) && options.onlyCols.length ? { onlyCols: options.onlyCols } : {}),
                 ...(Array.isArray(options?.allowClearCols) && options.allowClearCols.length ? { allowClearCols: options.allowClearCols } : {}),
@@ -2904,6 +3185,399 @@ async function writeHotsearchRowToDoc(docUrl, sheetId, rowData, options = {}) {
       await chrome.tabs.remove(removeId).catch(() => {});
     }
   }
+}
+
+async function directOrganizeTodayHotsearchRows(targetSheetId, targetDateStr, options = {}) {
+  try {
+    const keepTabOpen = Boolean(options && options.keepTabOpen);
+    const isBgTab = typeof document !== "undefined" && (document.hidden === true || document.visibilityState === "hidden");
+    const yieldFast = () => new Promise((resolve) => {
+      if (typeof MessageChannel === "function") {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(0);
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+
+    const app = window.SpreadsheetApp;
+    const wb = app && app.workbook;
+    const tools = app && app.e2eTools;
+    const list = (wb && wb.worksheetManager && wb.worksheetManager.sheetList) || [];
+    if (!wb || !tools || !list.length) {
+      return { ok: false, error: "腾讯文档运行时尚未就绪，请等待表格加载完成" };
+    }
+    let targetSheet = null;
+    if (targetSheetId) {
+      targetSheet = list.find((s) => s.getSheetId && s.getSheetId() === targetSheetId);
+      if (!targetSheet) {
+        return { ok: false, error: `未找到指定子表 [${targetSheetId}]，已阻断整理` };
+      }
+    } else {
+      targetSheet = list.find((s) => s.getIsInitialized && s.getIsInitialized()) || list[0];
+    }
+    if (!targetSheet || !app.behaviorApi || !app.behaviorApi.dimensionApi) {
+      return { ok: false, error: "腾讯文档行操作接口尚未就绪，请刷新表格后重试" };
+    }
+    const dimApi = app.behaviorApi.dimensionApi;
+    const DimRangeCtor = tools.DimensionRange;
+    if (typeof dimApi.moveDimension !== "function" || typeof DimRangeCtor !== "function") {
+      return { ok: false, error: "当前腾讯文档版本暂不支持原生行移动整理" };
+    }
+
+    const isReadOnly = Boolean(
+      (typeof wb.isReadOnly === "function" && wb.isReadOnly()) ||
+      (typeof wb.getIsReadOnly === "function" && wb.getIsReadOnly()) ||
+      (typeof targetSheet.isReadOnly === "function" && targetSheet.isReadOnly()) ||
+      wb.readOnly === true ||
+      targetSheet.readOnly === true
+    );
+    if (isReadOnly) {
+      return { ok: false, error: "当前腾讯文档处于只读/无编辑权限状态，已阻断整理" };
+    }
+
+    const sid = targetSheet.getSheetId();
+    const sheetName = targetSheet.getSheetName ? targetSheet.getSheetName() : sid;
+    const rowCount = typeof targetSheet.getRowCount === "function" ? targetSheet.getRowCount() : 5000;
+
+    const readCellText = (r, c) => {
+      const cell = targetSheet.getCellDataAtPosition(r, c);
+      if (!cell) return "";
+      try {
+        return String(tools.getCellEditValue(wb, r, c, sid, cell) ?? "").trim();
+      } catch (_) {
+        return String(cell.formattedValue || cell.text || cell.m || "").trim();
+      }
+    };
+    const parseMonthDayKey = (raw) => {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      let m = s.match(/^0?(\d{1,2})月0?(\d{1,2})日$/);
+      if (m) return `${Number(m[1])}-${Number(m[2])}`;
+      m = s.match(/^(?:\d{4}[/-])?0?(\d{1,2})[/-]0?(\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$/);
+      if (m) return `${Number(m[1])}-${Number(m[2])}`;
+      return "";
+    };
+    const readDateKey = (r) => {
+      const k1 = parseMonthDayKey(readCellText(r, 0));
+      if (k1) return k1;
+      const cell = targetSheet.getCellDataAtPosition(r, 0);
+      const disp = cell ? String(cell.formattedValue || cell.m || cell.text || "").trim() : "";
+      return parseMonthDayKey(disp);
+    };
+
+    const BOARD_GROUP_PRIORITY = {
+      主榜: 0,
+      社会: 10,
+      文娱: 20,
+      娱乐: 21,
+      体育: 30,
+      科技: 40,
+      财经: 50,
+      汽车: 60,
+      数码: 70,
+      游戏: 80,
+      电竞: 85,
+      美食: 90,
+      健康: 100,
+      旅游: 110,
+      生活: 120,
+      时尚: 130,
+      美妆: 140,
+      电影: 150,
+      剧集: 151,
+      综艺: 152,
+      音乐: 153,
+      动漫: 154,
+      ACG: 155,
+      教育: 160,
+      校园: 161,
+      军事: 170,
+      政务: 180,
+      搞笑: 190,
+      房产: 200,
+      育儿: 210,
+      母婴: 211,
+      知识: 220,
+      公益: 230,
+    };
+    const getBoardGroupMeta = (boardVal, listVal) => {
+      const b = String(boardVal || "").trim();
+      const l = String(listVal || "").trim();
+      if (b) {
+        const rank = Object.prototype.hasOwnProperty.call(BOARD_GROUP_PRIORITY, b)
+          ? BOARD_GROUP_PRIORITY[b]
+          : 500;
+        return { key: b, label: b, rank };
+      }
+      if (l === "实时") return { key: "__realtime__", label: "实时", rank: 900 };
+      return { key: "__other__", label: "其他", rank: 950 };
+    };
+
+    // 定位最后一条非空行
+    let lastNonEmptyRow0 = -1;
+    let consecutiveEmpty = 0;
+    for (let r = 0; r < rowCount; r++) {
+      if (readCellText(r, 1) || readCellText(r, 0)) {
+        lastNonEmptyRow0 = r;
+        consecutiveEmpty = 0;
+      } else {
+        consecutiveEmpty += 1;
+        if (r > 20 && consecutiveEmpty >= 60) break;
+      }
+    }
+
+    const targetDateKey = parseMonthDayKey(targetDateStr);
+    if (!targetDateKey || lastNonEmptyRow0 < 1 || readDateKey(lastNonEmptyRow0) !== targetDateKey) {
+      return {
+        ok: true,
+        sheetName,
+        date: String(targetDateStr || ""),
+        totalRows: 0,
+        movedCount: 0,
+        skippedReason: "no_today_rows",
+      };
+    }
+
+    let startRow0 = lastNonEmptyRow0;
+    while (startRow0 > 1 && readDateKey(startRow0 - 1) === targetDateKey) {
+      startRow0 -= 1;
+    }
+    const endRow0 = lastNonEmptyRow0;
+    const totalRows = endRow0 - startRow0 + 1;
+    if (totalRows <= 1) {
+      return { ok: true, sheetName, date: String(targetDateStr || ""), totalRows, movedCount: 0 };
+    }
+
+    // 合并单元格安全护栏
+    try {
+      const mm = targetSheet.mergeManager;
+      let hasMerge = false;
+      const checkRange = (mr) => {
+        if (!mr || typeof mr !== "object") return;
+        const sr = Number(mr.startRowIndex ?? mr.startRow ?? -1);
+        const er = Number(mr.endRowIndex ?? mr.endRow ?? -1);
+        if (sr >= 0 && er >= 0 && sr <= endRow0 && er >= startRow0) hasMerge = true;
+      };
+      if (mm) {
+        if (Array.isArray(mm.mergeList)) mm.mergeList.forEach(checkRange);
+        else if (typeof mm.each === "function") mm.each(checkRange);
+      }
+      if (hasMerge) {
+        return {
+          ok: true,
+          sheetName,
+          date: String(targetDateStr || ""),
+          totalRows,
+          movedCount: 0,
+          skippedReason: "merged_cells",
+        };
+      }
+    } catch (_) {}
+
+    const items = [];
+    const firstSeenByKey = new Map();
+    for (let r = startRow0; r <= endRow0; r++) {
+      const idx = r - startRow0;
+      const topic = readCellText(r, 1);
+      const meta = getBoardGroupMeta(readCellText(r, 3), readCellText(r, 8));
+      if (!firstSeenByKey.has(meta.key)) firstSeenByKey.set(meta.key, idx);
+      items.push({ id: idx, topic, key: meta.key, label: meta.label, rank: meta.rank });
+    }
+
+    const desired = [...items].sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      if (a.key !== b.key) return (firstSeenByKey.get(a.key) || 0) - (firstSeenByKey.get(b.key) || 0);
+      return a.id - b.id;
+    });
+
+    const currentIds = items.map((x) => x.id);
+    let movedCount = 0;
+    for (let targetPos = 0; targetPos < desired.length; targetPos++) {
+      const want = desired[targetPos];
+      const curPos = currentIds.indexOf(want.id);
+      if (curPos === targetPos || curPos < 0) continue;
+      const srcRow0 = startRow0 + curPos;
+      const destRow0 = startRow0 + targetPos;
+      await dimApi.moveDimension({
+        sheetId: sid,
+        type: 1, // DimensionType.Row
+        from: new DimRangeCtor(sid, srcRow0, srcRow0, 1),
+        to: destRow0,
+      });
+      let landedOk = false;
+      for (let w = 0; w < 6; w++) {
+        await yieldFast();
+        if (!want.topic || readCellText(destRow0, 1) === want.topic) {
+          landedOk = true;
+          break;
+        }
+        if (w < 5) await new Promise((r) => setTimeout(r, 80));
+      }
+      if (!landedOk) {
+        return {
+          ok: false,
+          sheetName,
+          date: String(targetDateStr || ""),
+          totalRows,
+          movedCount,
+          error: `整理第 ${srcRow0 + 1} 行 (${want.topic}) 到第 ${destRow0 + 1} 行未确认落盘，已中止后续移动`,
+        };
+      }
+      currentIds.splice(curPos, 1);
+      currentIds.splice(targetPos, 0, want.id);
+      movedCount += 1;
+    }
+
+    if (movedCount > 0 && typeof document !== "undefined" && document.querySelector) {
+      const saveWaitStart = Date.now();
+      while (Date.now() - saveWaitStart < 3000) {
+        const statusEl = document.querySelector('[class*="save-status"], [class*="sync-status"], [data-testid*="save-status"]');
+        const statusText = String(statusEl?.textContent || "").trim();
+        if (!statusText || !/正在保存|保存中|同步中/.test(statusText)) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (keepTabOpen) {
+        if (isBgTab) await yieldFast();
+        else await new Promise((r) => setTimeout(r, 250));
+      } else {
+        await new Promise((r) => setTimeout(r, 700));
+      }
+    }
+
+    const groupSummary = [];
+    for (const it of desired) {
+      if (!groupSummary.includes(it.label)) groupSummary.push(it.label);
+    }
+    return {
+      ok: true,
+      sheetName,
+      date: String(targetDateStr || ""),
+      totalRows,
+      movedCount,
+      startRow: startRow0 + 1,
+      endRow: endRow0 + 1,
+      groups: groupSummary,
+    };
+  } catch (err) {
+    return { ok: false, error: `整理今日榜单异常: ${err?.message || String(err)}` };
+  }
+}
+
+async function organizeTodayHotsearchRowsTask(payload = {}) {
+  const cfg = await getHotsearchConfig();
+  const cleanUrl = String(cfg.docUrl || "").trim();
+  if (!cleanUrl.startsWith("http")) {
+    throw new Error("请先配置有效的腾讯文档链接");
+  }
+  const effectiveSheetId = String(cfg.sheetId || "").trim() || extractSheetIdFromUrl(cleanUrl);
+  const targetDate = String(payload?.date || "").trim() || formatHotsearchToday();
+
+  return withHotsearchWriteLock(async () => {
+    let tempTabId = null;
+    let docTab = null;
+    let wasCreated = false;
+    let reusedBgTab = false;
+    const trackEphemeralTab = (id) => {
+      if (id != null && typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.add === "function") {
+        ephemeralDocTabIds.add(id);
+      }
+    };
+    const untrackEphemeralTab = (id) => {
+      if (id != null && typeof ephemeralDocTabIds !== "undefined" && typeof ephemeralDocTabIds.delete === "function") {
+        ephemeralDocTabIds.delete(id);
+      }
+    };
+    const resolveCurTabId = (id) => (id && typeof resolveLiveTabId === "function" ? resolveLiveTabId(id) : id);
+    const cleanBaseUrl = cleanUrl.split("?")[0];
+
+    try {
+      if (typeof managedBackgroundDocTabs !== "undefined" && typeof chrome?.tabs?.get === "function") {
+        const reusedBgId = managedBackgroundDocTabs.get(`tencent:${cleanBaseUrl}`);
+        if (reusedBgId) {
+          const liveBgId = resolveCurTabId(reusedBgId);
+          const bgTab = await chrome.tabs.get(liveBgId).catch(() => null);
+          if (bgTab?.id && !bgTab.discarded && bgTab.status === "complete" && /docs\.qq\.com/i.test(String(bgTab.url || ""))) {
+            docTab = bgTab;
+            reusedBgTab = true;
+            if (typeof scheduleBackgroundTencentTabCleanup === "function") {
+              await scheduleBackgroundTencentTabCleanup(`tencent:${cleanBaseUrl}`, bgTab.id).catch(() => {});
+            }
+          }
+        }
+      }
+      if (!docTab) {
+        docTab = await findOrCreateTab(cleanBaseUrl, cleanUrl, false, () => {
+          wasCreated = true;
+        });
+        if (wasCreated) {
+          tempTabId = docTab.id;
+          trackEphemeralTab(tempTabId);
+        }
+      }
+      if (reusedBgTab) {
+        docTab = { ...docTab, id: resolveCurTabId(docTab.id) };
+      } else {
+        const loadedTab = await waitForTabLoaded(docTab.id, 15000, Boolean(wasCreated || docTab?.discarded || docTab?.status === "unloaded")).catch(() => null);
+        if (loadedTab?.id) docTab = loadedTab;
+        await new Promise((r) => setTimeout(r, wasCreated ? 450 : 150));
+        docTab = { ...docTab, id: resolveCurTabId(docTab.id) };
+      }
+
+      const runOrganize = async () => {
+        const keepTabOpen = Boolean(!tempTabId);
+        let res = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          res = await executeInTabDirect(
+            resolveCurTabId(docTab.id),
+            directOrganizeTodayHotsearchRows,
+            [effectiveSheetId, targetDate, { keepTabOpen }],
+            "MAIN",
+            cleanUrl,
+            false,
+            null,
+            30000
+          );
+          const errText = String(res?.error || "");
+          if (res?.ok || (!errText.includes("尚未就绪") && !errText.includes("未找到指定子表"))) break;
+          if (attempt < 9) await new Promise((r) => setTimeout(r, 600));
+        }
+        if (!res?.ok) throw new Error(res?.error || "整理今日榜单失败");
+        return res;
+      };
+
+      const lockedTabId = resolveCurTabId(docTab.id);
+      const res = typeof withTencentTabWriteLock === "function"
+        ? await withTencentTabWriteLock(lockedTabId, runOrganize)
+        : await runOrganize();
+
+      if (res.movedCount > 0) {
+        hotsearchLog(
+          `已按榜单类型整理 ${res.date} 热搜（共 ${res.totalRows} 条，移动 ${res.movedCount} 行：${(res.groups || []).join(" / ")}）`,
+          "success"
+        );
+      } else if (res.skippedReason === "merged_cells") {
+        hotsearchLog(`检测到 ${res.date} 区域存在合并单元格，已安全跳过整理`, "warn");
+      } else if (res.skippedReason === "no_today_rows") {
+        hotsearchLog(`表格末尾暂无 ${res.date} 热搜记录，无需整理`, "info");
+      } else {
+        hotsearchLog(`${res.date} 共 ${res.totalRows} 条热搜已按榜单类型整齐排列，无需移动`, "info");
+      }
+      return res;
+    } finally {
+      if (tempTabId) {
+        const removeId = resolveCurTabId(tempTabId);
+        untrackEphemeralTab(tempTabId);
+        untrackEphemeralTab(removeId);
+        await chrome.tabs.remove(removeId).catch(() => {});
+      }
+    }
+  });
 }
 
 async function processHotsearchImageTask(payload = {}) {
@@ -4217,6 +4891,7 @@ if (typeof module !== "undefined" && module.exports) {
     normalizeHotsearchTopic,
     normalizeHotsearchBoardType,
     normalizeHotsearchListType,
+    getHotsearchBoardGroupMeta,
     buildHotsearchRow,
     parseHotsearchText,
     extractJsonFromModelOutput,
@@ -4233,6 +4908,8 @@ if (typeof module !== "undefined" && module.exports) {
     computeHotsearchFingerprint,
     directWriteHotsearchRowToDoc,
     writeHotsearchRowToDoc,
+    directOrganizeTodayHotsearchRows,
+    organizeTodayHotsearchRowsTask,
     toggleHotsearchRecordTopicTypeTask,
     updateHotsearchRecordFieldsTask,
     normalizeHotsearchFuzzyStem,
